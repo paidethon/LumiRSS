@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Lumi Podcast Fixture</title>
+    <link>https://podcast.example.com/</link>
+    <description>Podcast and HLS enclosure parsing fixture.</description>
+    <language>en-us</language>
+    <itunes:image href="https://cdn.example.com/show-art.jpg"/>
+    <item>
+      <title>Episode 42 — Stream-to-knowledge deep dive</title>
+      <link>https://podcast.example.com/episodes/42</link>
+      <guid isPermaLink="true">https://podcast.example.com/episodes/42</guid>
+      <pubDate>Mon, 02 Feb 2026 08:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Long-form audio episode with iTunes metadata.</p>]]></description>
+      <enclosure url="https://cdn.example.com/ep42.mp3" type="audio/mpeg" length="48234496"/>
+      <itunes:duration>01:05:30</itunes:duration>
+      <itunes:image href="https://cdn.example.com/ep42.jpg"/>
+    </item>
+    <item>
+      <title>Live HLS master playlist</title>
+      <link>https://stream.example.com/live</link>
+      <guid>tag:podcast.example.com,2026:live-hls</guid>
+      <pubDate>Mon, 02 Feb 2026 09:00:00 GMT</pubDate>
+      <description>Video stream via Apple HLS master playlist.</description>
+      <enclosure url="https://stream.example.com/live/master.m3u8" type="application/vnd.apple.mpegurl"/>
+    </item>
+  </channel>
+</rss>

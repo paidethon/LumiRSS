@@ -2,24 +2,35 @@ export * from "./generated";
 
 import type {
   ActivateInviteRequest,
+  ApplyFilterRulesRequest,
+  ApplyFilterRulesResponse,
   AuthSuccessResponse,
   BootstrapStatus,
   CommitBatchResponse,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DocumentStreamPage,
+  DocumentStreamQuery,
   DocumentView,
   DomainCommand,
+  FilterRule,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PreviewCaptureRequest,
+  PreviewCaptureResponse,
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
   SearchHit,
   SetupRequest,
+  SiteCatalogEntry,
+  SiteDiscoverRequest,
+  SiteDiscoverResponse,
+  SubscribeCaptureRequest,
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
@@ -36,8 +47,16 @@ export interface LumiTransport {
   registerPublic(req: SetupRequest): Promise<AuthSuccessResponse>;
   logout(): Promise<void>;
   getWorkspace(): Promise<WorkspaceSnapshot>;
+  queryDocumentStream?(req: DocumentStreamQuery): Promise<DocumentStreamPage>;
+  getDocument?(documentId: string): Promise<DocumentView | null>;
   commitEvents(commands: DomainCommand[]): Promise<CommitBatchResponse>;
   subscribeSource(req: SubscribeSourceRequest): Promise<SubscribeSourceResponse>;
+  discoverSite?(req: SiteDiscoverRequest): Promise<SiteDiscoverResponse>;
+  previewCapture?(req: PreviewCaptureRequest): Promise<PreviewCaptureResponse>;
+  subscribeCapture?(req: SubscribeCaptureRequest): Promise<SubscribeSourceResponse>;
+  listSiteCatalog?(): Promise<SiteCatalogEntry[]>;
+  listFilterRules?(): Promise<FilterRule[]>;
+  applyFilterRules?(req?: ApplyFilterRulesRequest): Promise<ApplyFilterRulesResponse>;
   refreshSources(req?: RefreshSourcesRequest): Promise<RefreshSourcesResponse>;
   extractDocument(documentId: string): Promise<DocumentView>;
   importOpml(req: OpmlImportRequest): Promise<OpmlImportResponse>;

@@ -19,6 +19,7 @@ pub enum ErrorCode {
     FetchFailed,
     ParseFailed,
     RateLimited,
+    UpgradeRequired,
     SchemaMismatch,
     StorageError,
     Internal,
@@ -46,6 +47,8 @@ pub enum LumiError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+pub const PUBLIC_SSRF_BLOCKED_MESSAGE: &str = "Target URL is blocked by SSRF security policy";
 
 impl LumiError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -80,7 +83,11 @@ impl LumiError {
                 retryable,
             } => ApiErrorPayload {
                 code: *code,
-                message: message.clone(),
+                message: if *code == ErrorCode::SsrfBlocked {
+                    PUBLIC_SSRF_BLOCKED_MESSAGE.to_string()
+                } else {
+                    message.clone()
+                },
                 retryable: *retryable,
             },
             Self::Sqlite(_) | Self::Io(_) => ApiErrorPayload {

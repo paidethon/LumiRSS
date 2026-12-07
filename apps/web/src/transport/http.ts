@@ -1,13 +1,18 @@
 import type {
   ActivateInviteRequest,
   ApiErrorPayload,
+  ApplyFilterRulesRequest,
+  ApplyFilterRulesResponse,
   AuthSuccessResponse,
   BootstrapStatus,
   CommitBatchResponse,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DocumentStreamPage,
+  DocumentStreamQuery,
   DocumentView,
   DomainCommand,
+  FilterRule,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
@@ -15,11 +20,17 @@ import type {
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PreviewCaptureRequest,
+  PreviewCaptureResponse,
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
   SearchHit,
   SetupRequest,
+  SiteCatalogEntry,
+  SiteDiscoverRequest,
+  SiteDiscoverResponse,
+  SubscribeCaptureRequest,
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
@@ -119,6 +130,78 @@ export class HttpTransport implements LumiTransport {
 
   getWorkspace(): Promise<WorkspaceSnapshot> {
     return requestJson<WorkspaceSnapshot>("/workspace");
+  }
+
+  queryDocumentStream(req: DocumentStreamQuery): Promise<DocumentStreamPage> {
+    return requestJson<DocumentStreamPage>("/documents/stream", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async getDocument(documentId: string): Promise<DocumentView | null> {
+    const response = await fetch(
+      `/api/v1/documents/detail?id=${encodeURIComponent(documentId)}`,
+      {
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      let payload: ApiErrorPayload = {
+        code: "internal",
+        message: `HTTP ${response.status}`,
+        retryable: response.status >= 500,
+      };
+      try {
+        payload = (await response.json()) as ApiErrorPayload;
+      } catch {
+        // preserve fallback payload
+      }
+      throw new TransportError(payload);
+    }
+    return (await response.json()) as DocumentView;
+  }
+
+  discoverSite(req: SiteDiscoverRequest): Promise<SiteDiscoverResponse> {
+    return requestJson<SiteDiscoverResponse>("/sources/discover", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  previewCapture(req: PreviewCaptureRequest): Promise<PreviewCaptureResponse> {
+    return requestJson<PreviewCaptureResponse>("/sources/preview-capture", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  subscribeCapture(req: SubscribeCaptureRequest): Promise<SubscribeSourceResponse> {
+    return requestJson<SubscribeSourceResponse>("/sources/subscribe-capture", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listSiteCatalog(): Promise<SiteCatalogEntry[]> {
+    return requestJson<SiteCatalogEntry[]>("/sources/catalog");
+  }
+
+  listFilterRules(): Promise<FilterRule[]> {
+    return requestJson<FilterRule[]>("/rules");
+  }
+
+  applyFilterRules(
+    req: ApplyFilterRulesRequest = { rule_ids: null },
+  ): Promise<ApplyFilterRulesResponse> {
+    return requestJson<ApplyFilterRulesResponse>("/rules/apply", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
   }
 
   commitEvents(commands: DomainCommand[]): Promise<CommitBatchResponse> {

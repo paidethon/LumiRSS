@@ -1,39 +1,51 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   BootstrapStatus,
   DocumentView,
   LumiTransport,
+  MediaAttachment,
   OpmlExportResponse,
   OpmlImportResponse,
   RefreshSourcesRequest,
+  StreamCursor,
   RefreshSourcesResponse,
   Source,
-  SourceKind,
   SourceRefreshOutcome,
   SyncStatusSnapshot,
-  ViewMode,
 } from "@lumi/contracts";
-import { Badge, Button, IconButton, ModalDialog, StatusBanner, TextField } from "@lumi/ui";
+import {
+  Badge,
+  Button,
+  CleanMediaPlayerBar,
+  IconButton,
+  ModalDialog,
+  StatusBanner,
+  TextField,
+  isSafeMediaHttpUrl,
+} from "@lumi/ui";
 import { resolveBlockIndexForSentence, sanitizeArticleHtml, sliceCoordinateSentences } from "./lib/sanitize";
 import { useUiStore, type StreamFilter, type ThemeScheme } from "./store/ui-store";
 import { isTauriRuntime } from "./transport";
+import { DiscoveryCaptureModal, type AddSourceTab } from "./views/DiscoveryCaptureModal";
+import { FilterRulesModal } from "./views/FilterRulesModal";
+import { MultiModalStreamPane, ReaderMediaActions } from "./views/MultiModalStreamPane";
+import {
+  STREAM_PAGE_LIMIT,
+  dedupeStreamRows,
+  documentHasReadableBody,
+  mediaProgressCursor,
+  preferReadableDocument,
+  resolveStreamViewMode,
+  rowFromDocument,
+  rowFromStreamItem,
+  toStreamFilterKind,
+  type StreamRow,
+} from "./views/stream-model";
 
 export interface AppProps {
   transport: LumiTransport;
 }
-
-const SOURCE_KINDS: readonly SourceKind[] = [
-  "rss",
-  "atom",
-  "json_feed",
-  "website_cms",
-  "xpath",
-  "newsletter",
-  "book",
-];
-
-const VIEW_MODES: readonly ViewMode[] = ["article", "gallery", "social", "media", "briefing"];
 
 type NoticeTone = "success" | "warning" | "danger" | "info";
 
@@ -249,6 +261,10 @@ function WorkspaceShell({
     activeSentenceIndex,
     theme,
     einkMode,
+    sortMode,
+    collapseStories,
+    viewModeFilter,
+    activeMedia,
     setFilter,
     setSelectedSubscriptionId,
     selectDocument,
@@ -256,26 +272,37 @@ function WorkspaceShell({
     setActiveSentenceIndex,
     setTheme,
     setEinkMode,
+    setSortMode,
+    setCollapseStories,
+    setViewModeFilter,
+    setActiveMedia,
   } = useUiStore();
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [addOpen, setAddOpen] = useState(false);
+  const [addTab, setAddTab] = useState<AddSourceTab>("direct");
+  const [addSession, setAddSession] = useState(0);
+  const [filterRulesOpen, setFilterRulesOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [opmlOpen, setOpmlOpen] = useState(false);
   const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState("");
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
-  const [addError, setAddError] = useState<string | null>(null);
   const [refreshAction, setRefreshAction] = useState<"current" | "all" | null>(null);
 
-  const [newSubTitle, setNewSubTitle] = useState("");
-  const [newSubUrl, setNewSubUrl] = useState("");
-  const [newSubFolder, setNewSubFolder] = useState("默认分组");
-  const [newSubKind, setNewSubKind] = useState<SourceKind>("rss");
-  const [newSubView, setNewSubView] = useState<ViewMode>("article");
-
   const showRemoteSync = boot.habitat === "desktop_local" || transport.kind === "tauri";
+  const canStream = typeof transport.queryDocumentStream === "function";
+  const activeMediaRef = useRef(activeMedia);
+  if (activeMedia) {
+    activeMediaRef.current = activeMedia;
+  }
+
+  const openAdd = (tab: AddSourceTab): void => {
+    setAddTab(tab);
+    setAddSession((current) => current + 1);
+    setAddOpen(true);
+  };
 
   const workspaceQuery = useQuery({
     queryKey: ["workspace"],
@@ -295,11 +322,37 @@ function WorkspaceShell({
     enabled: showRemoteSync,
   });
 
+  const streamQuery = useInfiniteQuery({
+    queryKey: ["document-stream", selectedSubscriptionId, filter, sortMode, collapseStories, viewModeFilter],
+    initialPageParam: null as StreamCursor | null,
+    queryFn: ({ pageParam }) => {
+      if (typeof transport.queryDocumentStream !== "function") {
+        return Promise.reject(new Error("queryDocumentStream unavailable"));
+      }
+      return transport.queryDocumentStream({
+        source_id: null,
+        subscription_id: selectedSubscriptionId,
+        folder: null,
+        view_mode: viewModeFilter,
+        filter: toStreamFilterKind(filter),
+        sort_mode: sortMode,
+        collapse_stories: collapseStories,
+        limit: STREAM_PAGE_LIMIT,
+        cursor: pageParam,
+      });
+    },
+    getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
+    enabled: canStream,
+  });
+
   const commitMutation = useMutation({
     mutationFn: (commands: Parameters<typeof transport.commitEvents>[0]) =>
       transport.commitEvents(commands),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["workspace"] });
+      void queryClient.invalidateQueries({ queryKey: ["document-stream"] });
+      void queryClient.invalidateQueries({ queryKey: ["document"] });
+      void queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
     },
   });
 
@@ -310,46 +363,12 @@ function WorkspaceShell({
     },
   });
 
-  const subscribeMutation = useMutation({
-    mutationFn: (req: Parameters<typeof transport.subscribeSource>[0]) =>
-      transport.subscribeSource(req),
-    onSuccess: (res) => {
-      setAddError(null);
-      setNewSubTitle("");
-      setNewSubUrl("");
-      setAddOpen(false);
-      setPageNotice({
-        tone: "success",
-        message: `已订阅《${res.source.title}》，拉取入库 ${res.refresh.ingested_count} 篇文章`,
-      });
-      void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-    },
-    onError: (err) => {
-      setAddError(errorText(err));
-    },
-  });
-
-  const manualSourceMutation = useMutation({
-    mutationFn: (commands: Parameters<typeof transport.commitEvents>[0]) =>
-      transport.commitEvents(commands),
-    onSuccess: () => {
-      setAddError(null);
-      setNewSubTitle("");
-      setNewSubUrl("");
-      setAddOpen(false);
-      setPageNotice({ tone: "success", message: "已保存订阅源" });
-      void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-    },
-    onError: (err) => {
-      setAddError(errorText(err));
-    },
-  });
-
   const refreshMutation = useMutation({
     mutationFn: (req: RefreshSourcesRequest) => transport.refreshSources(req),
     onSuccess: (res) => {
       setPageNotice(describeRefresh(res));
       void queryClient.invalidateQueries({ queryKey: ["workspace"] });
+      void queryClient.invalidateQueries({ queryKey: ["document-stream"] });
     },
     onError: (err) => {
       setPageNotice({ tone: "danger", message: errorText(err) });
@@ -431,13 +450,57 @@ function WorkspaceShell({
     });
   }, [snapshot, selectedSubscriptionId, filter]);
 
-  const activeDoc: DocumentView | null = useMemo(() => {
+  const streamRows = useMemo(() => {
+    if (canStream) {
+      const pages = streamQuery.data?.pages ?? [];
+      const rows: StreamRow[] = [];
+      for (const page of pages) {
+        for (const item of page.items) {
+          rows.push(rowFromStreamItem(item));
+        }
+      }
+      return dedupeStreamRows(rows);
+    }
+    return filteredDocs.map((doc) =>
+      rowFromDocument(
+        doc,
+        snapshot?.sources.find((source) => source.id === doc.source_id)?.title ?? null,
+      ),
+    );
+  }, [canStream, streamQuery.data, filteredDocs, snapshot]);
+
+  const legacyActiveDoc: DocumentView | null = useMemo(() => {
     if (!snapshot) return null;
     if (selectedDocId) {
-      return snapshot.documents.find((d) => d.id === selectedDocId) ?? null;
+      return snapshot.documents.find((doc) => doc.id === selectedDocId) ?? null;
     }
     return filteredDocs[0] ?? null;
   }, [snapshot, selectedDocId, filteredDocs]);
+
+  const streamFocusId = canStream ? (selectedDocId ?? streamRows[0]?.id ?? null) : null;
+  const snapshotFocusDoc =
+    snapshot && streamFocusId
+      ? (snapshot.documents.find((doc) => doc.id === streamFocusId) ?? null)
+      : null;
+  const shouldLoadDocument = Boolean(
+    canStream &&
+      streamFocusId &&
+      typeof transport.getDocument === "function" &&
+      !documentHasReadableBody(snapshotFocusDoc),
+  );
+
+  const fullDocQuery = useQuery({
+    queryKey: ["document", streamFocusId],
+    enabled: shouldLoadDocument,
+    queryFn: () => {
+      if (!streamFocusId || typeof transport.getDocument !== "function") return Promise.resolve(null);
+      return transport.getDocument(streamFocusId);
+    },
+  });
+
+  const activeDoc: DocumentView | null = canStream
+    ? preferReadableDocument(snapshotFocusDoc, fullDocQuery.data ?? null)
+    : legacyActiveDoc;
 
   const docAnnotations = useMemo(() => {
     if (!snapshot || !activeDoc) return [];
@@ -456,6 +519,33 @@ function WorkspaceShell({
     if (!activeDoc) return "";
     return sanitizeArticleHtml(activeDoc.content_html);
   }, [activeDoc]);
+
+  const commitDocumentEvents = commitMutation.mutate;
+  const saveMediaProgress = useCallback(
+    (positionMs: number, durationMs: number) => {
+      const media = activeMediaRef.current;
+      if (!media) return;
+      commitDocumentEvents([
+        {
+          op: "set_document_state",
+          document_id: media.documentId,
+          is_read: null,
+          is_starred: null,
+          read_later: null,
+          progress_observed_at: Date.now(),
+          cursor: mediaProgressCursor(positionMs, durationMs),
+        },
+      ]);
+    },
+    [commitDocumentEvents],
+  );
+
+  const refreshReadingSurfaces = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["workspace"] });
+    void queryClient.invalidateQueries({ queryKey: ["document-stream"] });
+    void queryClient.invalidateQueries({ queryKey: ["document"] });
+    void queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
+  }, [queryClient]);
 
   if (workspaceQuery.isLoading) {
     return (
@@ -480,12 +570,16 @@ function WorkspaceShell({
   }
 
   const unreadCount = snapshot.documents.filter((d) => !d.state.is_read).length;
-  const selectedSourceId = selectedSubscriptionId
-    ? snapshot.subscriptions.find((s) => s.id === selectedSubscriptionId)?.source_id ?? null
+  const selectedSubscription = selectedSubscriptionId
+    ? snapshot.subscriptions.find((sub) => sub.id === selectedSubscriptionId) ?? null
     : null;
-  const isLiveFeed = isLiveFeedKind(newSubKind);
-  const savingSubscription = subscribeMutation.isPending || manualSourceMutation.isPending;
+  const selectedSourceId = selectedSubscription?.source_id ?? null;
+  const resolvedViewMode = resolveStreamViewMode(viewModeFilter, selectedSubscription?.view_mode);
   const syncStatus = syncStatusQuery.data;
+  const streamLoading = canStream && streamQuery.isLoading;
+  const streamErrorMessage = canStream && streamQuery.isError ? errorText(streamQuery.error) : null;
+  const hasMore = canStream && streamQuery.hasNextPage === true;
+  const loadingMore = canStream && streamQuery.isFetchingNextPage;
 
   const startRefresh = (action: "current" | "all") => {
     if (refreshMutation.isPending) return;
@@ -513,8 +607,34 @@ function WorkspaceShell({
     ]);
   };
 
+  const startMedia = (
+    documentId: string,
+    documentTitle: string,
+    sourceTitle: string | null,
+    attachment: MediaAttachment,
+    initialPositionMs: number,
+  ): void => {
+    selectDocument(documentId);
+    setActiveMedia({
+      documentId,
+      documentTitle,
+      sourceTitle,
+      attachment,
+      initialPositionMs,
+    });
+  };
+
   return (
-    <div className="lumi-shell">
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100vh",
+        minHeight: 0,
+        background: "var(--lumi-bg-canvas)",
+      }}
+    >
+    <div className="lumi-shell" style={{ flex: "1 1 auto", minHeight: 0, height: "auto" }}>
       <aside
         aria-label="订阅导航栏"
         style={{
@@ -540,15 +660,7 @@ function WorkspaceShell({
             <IconButton label="全局全文搜索" onClick={() => setSearchOpen(true)}>
               ⌕
             </IconButton>
-            <IconButton
-              label="新增订阅源"
-              onClick={() => {
-                setAddError(null);
-                subscribeMutation.reset();
-                manualSourceMutation.reset();
-                setAddOpen(true);
-              }}
-            >
+            <IconButton label="新增订阅源" onClick={() => openAdd("direct")}>
               ＋
             </IconButton>
           </div>
@@ -595,6 +707,12 @@ function WorkspaceShell({
           </div>
           <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setOpmlOpen(true)}>
             OPML 导入/导出
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => openAdd("discover")}>
+            智能发现 / 网页抓取
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setFilterRulesOpen(true)}>
+            过滤规则
           </Button>
           {snapshot.subscriptions.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)" }}>暂无订阅源</div>
@@ -720,131 +838,36 @@ function WorkspaceShell({
         </div>
       </aside>
 
-      <section
-        aria-label="信息流列表"
-        className="lumi-pane-stream"
-        style={{
-          background: "var(--lumi-bg-surface)",
-          borderRight: "1px solid var(--lumi-border)",
-          overflowY: "auto",
-          display: "flex",
-          flexDirection: "column",
+      <MultiModalStreamPane
+        rows={streamRows}
+        activeId={activeDoc?.id ?? streamFocusId}
+        viewMode={resolvedViewMode}
+        sortMode={sortMode}
+        collapseStories={collapseStories}
+        hasMore={hasMore}
+        loading={streamLoading}
+        loadingMore={loadingMore}
+        refreshPending={refreshMutation.isPending}
+        refreshAction={refreshAction}
+        showRefreshAll={selectedSourceId !== null}
+        notice={pageNotice}
+        errorMessage={streamErrorMessage}
+        onDismissNotice={() => setPageNotice(null)}
+        onRefreshCurrent={() => startRefresh("current")}
+        onRefreshAll={() => startRefresh("all")}
+        onSortMode={setSortMode}
+        onCollapseStories={setCollapseStories}
+        onViewMode={setViewModeFilter}
+        onSelect={selectDocument}
+        onLoadMore={() => {
+          void streamQuery.fetchNextPage();
         }}
-      >
-        <header
-          style={{
-            padding: "12px 14px",
-            borderBottom: "1px solid var(--lumi-border)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-            }}
-          >
-            <span style={{ fontSize: 13, fontWeight: 700 }}>快流筛选 ({filteredDocs.length})</span>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <Button
-                size="sm"
-                disabled={refreshMutation.isPending}
-                aria-busy={refreshMutation.isPending && refreshAction !== "all"}
-                onClick={() => startRefresh("current")}
-              >
-                {refreshMutation.isPending && refreshAction !== "all" ? "刷新中…" : "刷新订阅"}
-              </Button>
-              {selectedSourceId ? (
-                <Button
-                  size="sm"
-                  disabled={refreshMutation.isPending}
-                  aria-busy={refreshMutation.isPending && refreshAction === "all"}
-                  onClick={() => startRefresh("all")}
-                >
-                  {refreshMutation.isPending && refreshAction === "all" ? "刷新中…" : "刷新全部"}
-                </Button>
-              ) : null}
-            </div>
-          </div>
-          {pageNotice ? (
-            <StatusBanner
-              tone={pageNotice.tone}
-              message={pageNotice.message}
-              onDismiss={() => setPageNotice(null)}
-            />
-          ) : null}
-        </header>
-
-        {filteredDocs.length === 0 ? (
-          <div style={{ padding: 24, fontSize: 13, color: "var(--lumi-fg-muted)" }}>
-            当前筛选条件下暂无条目。
-          </div>
-        ) : (
-          filteredDocs.map((doc) => {
-            const isSelected = activeDoc?.id === doc.id;
-            return (
-              <button
-                key={doc.id}
-                type="button"
-                className="lumi-focusable"
-                onClick={() => selectDocument(doc.id)}
-                style={{
-                  textAlign: "left",
-                  padding: "14px",
-                  border: "none",
-                  borderBottom: "1px solid var(--lumi-border)",
-                  background: isSelected ? "var(--lumi-accent-soft)" : "transparent",
-                  color: "var(--lumi-fg-primary)",
-                  cursor: "pointer",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  {!doc.state.is_read ? (
-                    <span
-                      aria-label="未读"
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: "50%",
-                        background: "var(--lumi-accent)",
-                        flexShrink: 0,
-                      }}
-                    />
-                  ) : null}
-                  <span style={{ fontWeight: doc.state.is_read ? 500 : 700, fontSize: 14 }}>
-                    {doc.title}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--lumi-fg-secondary)",
-                    display: "-webkit-box",
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: "vertical",
-                    overflow: "hidden",
-                  }}
-                >
-                  {doc.summary}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--lumi-fg-muted)", display: "flex", gap: 8 }}>
-                  <span>{doc.kind === "library_item" ? "📚 书架馆藏" : "⚡ 快流条目"}</span>
-                  {doc.state.is_starred ? <span>★ 已星标</span> : null}
-                  {doc.state.read_later_at !== null ? <span>⏳ 稍后读</span> : null}
-                </div>
-              </button>
-            );
-          })
-        )}
-      </section>
+        onPlayMedia={(row, attachment) => {
+          const snap = snapshot.documents.find((doc) => doc.id === row.id);
+          const position = snap?.state.cursor?.media_position_ms ?? row.mediaPositionMs;
+          startMedia(row.id, row.title, row.sourceTitle, attachment, position ?? 0);
+        }}
+      />
 
       <main
         aria-label="精读阅读器"
@@ -855,9 +878,17 @@ function WorkspaceShell({
         }}
       >
         {!activeDoc ? (
-          <div style={{ color: "var(--lumi-fg-muted)", fontSize: 14 }}>
-            从左侧选择一篇文章或电子书章节开始阅读。
-          </div>
+          canStream && (streamLoading || fullDocQuery.isFetching) ? (
+            <div role="status" style={{ color: "var(--lumi-fg-muted)", fontSize: 14 }}>
+              正在载入全文…
+            </div>
+          ) : canStream && streamFocusId ? (
+            <div style={{ color: "var(--lumi-fg-muted)", fontSize: 14 }}>未能载入这篇文章。</div>
+          ) : (
+            <div style={{ color: "var(--lumi-fg-muted)", fontSize: 14 }}>
+              从左侧选择一篇文章或电子书章节开始阅读。
+            </div>
+          )
         ) : (
           <article style={{ maxWidth: 700, margin: "0 auto" }}>
             <div
@@ -931,6 +962,21 @@ function WorkspaceShell({
                 {activeDoc.state.read_later_at !== null ? "⏳ 已在稍后读" : "加入稍后读"}
               </Button>
 
+              <ReaderMediaActions
+                attachments={activeDoc.attachments ?? []}
+                onPlay={(attachment) => {
+                  const sourceTitle =
+                    snapshot.sources.find((source) => source.id === activeDoc.source_id)?.title ?? null;
+                  startMedia(
+                    activeDoc.id,
+                    activeDoc.title,
+                    sourceTitle,
+                    attachment,
+                    activeDoc.state.cursor?.media_position_ms ?? 0,
+                  );
+                }}
+              />
+
               {activeDoc.kind !== "library_item" ? (
                 <Button
                   size="sm"
@@ -985,13 +1031,15 @@ function WorkspaceShell({
               <span>
                 {activeDoc.author ? `${activeDoc.author} · ` : ""}
                 坐标单元：{activeDoc.coordinates?.block_offsets.length ?? 1} 段 / {sentences.length} 句
-                {activeDoc.canonical_url ? (
+                {activeDoc.canonical_url &&
+                isSafeMediaHttpUrl(activeDoc.canonical_url, { blockPrivateIpLiterals: true }) ? (
                   <>
                     {" · "}
                     <a
                       href={activeDoc.canonical_url}
                       target="_blank"
                       rel="noopener noreferrer"
+                      referrerPolicy="no-referrer"
                       style={{ color: "var(--lumi-accent)" }}
                     >
                       查看源网页
@@ -1192,118 +1240,38 @@ function WorkspaceShell({
         </div>
       </ModalDialog>
 
-      <ModalDialog
+      <DiscoveryCaptureModal
+        key={addSession}
         open={addOpen}
+        initialTab={addTab}
         onOpenChange={setAddOpen}
-        title="新增订阅源与视图绑定"
-        description="rss / atom / json_feed 会立即验证并拉取；其余类型只写入本地订阅关系"
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (savingSubscription) return;
-            const feedUrl = newSubUrl.trim();
-            const title = newSubTitle.trim();
-            if (!feedUrl) {
-              setAddError("请填写源地址");
-              return;
-            }
-            if (isLiveFeed) {
-              setAddError(null);
-              subscribeMutation.mutate({
-                feed_url: feedUrl,
-                title: title || null,
-                folder: newSubFolder.trim() || "默认分组",
-                view_mode: newSubView,
-              });
-              return;
-            }
-            if (!title) {
-              setAddError("请填写源名称");
-              return;
-            }
-            setAddError(null);
-            const srcId = `src_${crypto.randomUUID()}`;
-            const subId = `sub_${crypto.randomUUID()}`;
-            manualSourceMutation.mutate([
-              {
-                op: "upsert_source",
-                id: srcId,
-                kind: newSubKind,
-                title,
-                site_url: null,
-                feed_url: feedUrl,
-              },
-              {
-                op: "upsert_subscription",
-                id: subId,
-                source_id: srcId,
-                folder: newSubFolder.trim() || "默认分组",
-                title_override: null,
-                view_mode: newSubView,
-                is_muted: false,
-                is_paused: false,
-                sort_order: snapshot.subscriptions.length + 1,
-              },
-            ]);
-          }}
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-        >
-          <TextField
-            label={isLiveFeed ? "源名称（选填）" : "源名称"}
-            value={newSubTitle}
-            onChange={(e) => setNewSubTitle(e.target.value)}
-            placeholder={isLiveFeed ? "留空则自动探测 Feed 标题" : "例如：Rust Weekly / 少数派"}
-            required={!isLiveFeed}
-          />
-          <TextField
-            label="源地址（RSS / Atom / JSON / 网页目录 URL）"
-            value={newSubUrl}
-            onChange={(e) => setNewSubUrl(e.target.value)}
-            placeholder="https://example.com/feed.xml"
-            required
-          />
-          <TextField
-            label="所属分组目录"
-            value={newSubFolder}
-            onChange={(e) => setNewSubFolder(e.target.value)}
-          />
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {SOURCE_KINDS.map((kind) => (
-              <Button
-                key={kind}
-                size="sm"
-                variant={newSubKind === kind ? "primary" : "secondary"}
-                onClick={() => setNewSubKind(kind)}
-              >
-                {kind}
-              </Button>
-            ))}
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {VIEW_MODES.map((mode) => (
-              <Button
-                key={mode}
-                size="sm"
-                variant={newSubView === mode ? "primary" : "secondary"}
-                onClick={() => setNewSubView(mode)}
-              >
-                视图: {mode}
-              </Button>
-            ))}
-          </div>
-          {addError ? <StatusBanner tone="danger" message={addError} /> : null}
-          <Button type="submit" variant="primary" disabled={savingSubscription}>
-            {savingSubscription
-              ? isLiveFeed
-                ? "正在验证并拉取订阅源…"
-                : "正在保存…"
-              : isLiveFeed
-                ? "订阅并拉取"
-                : "保存订阅"}
-          </Button>
-        </form>
-      </ModalDialog>
+        transport={transport}
+        nextSortOrder={snapshot.subscriptions.length + 1}
+        onSubscribed={(res) => {
+          setAddOpen(false);
+          setPageNotice({
+            tone: "success",
+            message: `已订阅《${res.source.title}》，拉取入库 ${res.refresh.ingested_count} 篇文章`,
+          });
+          refreshReadingSurfaces();
+        }}
+        onManualSaved={() => {
+          setAddOpen(false);
+          setPageNotice({ tone: "success", message: "已保存订阅源" });
+          refreshReadingSurfaces();
+        }}
+      />
+
+      {filterRulesOpen ? (
+        <FilterRulesModal
+          open={filterRulesOpen}
+          onOpenChange={setFilterRulesOpen}
+          transport={transport}
+          sources={snapshot.sources.map((source) => ({ id: source.id, title: source.title }))}
+          fallbackRules={snapshot.filter_rules ?? []}
+          onChanged={refreshReadingSurfaces}
+        />
+      ) : null}
 
       {opmlOpen ? (
         <OpmlModal
@@ -1333,6 +1301,16 @@ function WorkspaceShell({
           allowPublicRegistration={boot.allow_public_registration}
         />
       ) : null}
+    </div>
+    {activeMedia ? (
+      <CleanMediaPlayerBar
+        attachment={activeMedia.attachment}
+        documentTitle={activeMedia.documentTitle}
+        initialPositionMs={activeMedia.initialPositionMs}
+        onSaveProgress={saveMediaProgress}
+        onClose={() => setActiveMedia(null)}
+      />
+    ) : null}
     </div>
   );
 }
@@ -1788,10 +1766,6 @@ function AdminConsoleModal({
   );
 }
 
-function isLiveFeedKind(kind: SourceKind): boolean {
-  return kind === "rss" || kind === "atom" || kind === "json_feed";
-}
-
 function sentenceAnchor(doc: DocumentView, sentenceIndex: number, sentenceCount: number): {
   chapter: number;
   blockIndex: number;
@@ -1800,6 +1774,7 @@ function sentenceAnchor(doc: DocumentView, sentenceIndex: number, sentenceCount:
     block_index: number;
     sentence_index: number;
     scroll_ratio: number;
+    media_position_ms: number | null;
   };
 } {
   const blockIndex = resolveBlockIndexForSentence(doc.coordinates, sentenceIndex);
@@ -1812,6 +1787,7 @@ function sentenceAnchor(doc: DocumentView, sentenceIndex: number, sentenceCount:
       block_index: blockIndex,
       sentence_index: sentenceIndex,
       scroll_ratio: sentenceIndex / Math.max(1, sentenceCount - 1),
+      media_position_ms: null,
     },
   };
 }

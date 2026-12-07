@@ -531,8 +531,8 @@ impl DesktopSyncCoordinator {
         let mut push_cursor = peer.last_pushed_local_seq;
         for _ in 0..MAX_PAGES_PER_CYCLE {
             let store_push = Arc::clone(&self.store);
-            let (batch, max_scanned_seq) = tokio::task::spawn_blocking(move || {
-                store_push.pull_local_events_for_push(
+            let (batch, raw_commands, max_scanned_seq) = tokio::task::spawn_blocking(move || {
+                store_push.pull_local_events_with_raw_for_push(
                     DEFAULT_SYNC_PEER_KEY,
                     push_cursor,
                     SYNC_PAGE_LIMIT,
@@ -557,7 +557,19 @@ impl DesktopSyncCoordinator {
                 let batch_len = batch.len();
                 let push_resp = self
                     .http
-                    .push(&base_url, token, &SyncPushRequest { events: batch })
+                    .push(
+                        &base_url,
+                        token,
+                        &SyncPushRequest {
+                            protocol_version: crate::models::PROTOCOL_VERSION,
+                            events: batch,
+                            raw_commands: if raw_commands.is_empty() {
+                                None
+                            } else {
+                                Some(raw_commands)
+                            },
+                        },
+                    )
                     .await?;
                 if !push_resp.rejected.is_empty() {
                     tracing::warn!(
@@ -626,12 +638,14 @@ impl DesktopSyncCoordinator {
             let epoch_str = page.store_epoch.clone();
             let head_seq = page.head_seq;
             let events = page.events;
+            let raw_commands = page.raw_commands;
             let accepted = tokio::task::spawn_blocking(move || {
-                store_apply.apply_pulled_batch_and_advance_cursor(
+                store_apply.apply_pulled_batch_with_raw_and_advance_cursor(
                     DEFAULT_SYNC_PEER_KEY,
                     &epoch_str,
                     head_seq,
                     &events,
+                    raw_commands.as_ref(),
                     batch_max_seq,
                     now_ms(),
                 )

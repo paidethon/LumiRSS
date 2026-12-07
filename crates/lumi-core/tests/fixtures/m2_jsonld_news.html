@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>亚太科技简报 — JSON-LD Fixture</title>
+  <meta property="og:title" content="亚太科技简报">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://news.example.com/og/briefing.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "ItemList",
+    "name": "今日要闻",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "item": {
+          "@type": "NewsArticle",
+          "headline": "量子网络试点在沪启动 Quantum network pilot launches in Shanghai",
+          "url": "https://news.example.com/2026/quantum-network-shanghai",
+          "datePublished": "2026-02-01T08:30:00+08:00",
+          "image": "https://cdn.example.com/news/quantum-sh.jpg"
+        }
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "item": {
+          "@type": "NewsArticle",
+          "headline": "Rust 团队发布异步运行时路线图 Rust team publishes async runtime roadmap",
+          "url": "https://news.example.com/2026/rust-async-roadmap",
+          "datePublished": "2026-02-01T09:15:00Z",
+          "image": "https://cdn.example.com/news/rust-async.jpg"
+        }
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "item": {
+          "@type": "NewsArticle",
+          "headline": "高雄港智慧物流升级完成 Kaohsiung port completes smart logistics upgrade",
+          "url": "https://news.example.com/2026/kaohsiung-logistics",
+          "datePublished": "2026-02-01T10:00:00+08:00",
+          "image": "https://cdn.example.com/news/kaohsiung.jpg"
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <h1>亚太科技简报</h1>
+  <p>Structured news items are embedded as Schema.org ItemList JSON-LD for capture discovery.</p>
+</body>
+</html>

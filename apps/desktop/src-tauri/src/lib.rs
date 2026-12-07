@@ -2,18 +2,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumi_core::{
+    capture::list_site_catalog,
+    discovery::DiscoveryOptions,
     error::ApiErrorPayload,
     fetcher::FetchConfig,
     ingest::IngestionCoordinator,
     models::{
-        BootstrapStatus, CommitBatchRequest, CommitBatchResponse, ConfigureSyncRequest,
-        DocumentView, EventActor, ExtractDocumentRequest, OpmlExportResponse, OpmlImportRequest,
-        OpmlImportResponse, RebuildReport, RefreshSourcesRequest, RefreshSourcesResponse,
-        RuntimeHabitat, SearchHit, SubscribeSourceRequest, SubscribeSourceResponse,
-        SyncStatusSnapshot, UserRole, UserSummary, WorkspaceSnapshot, APP_VERSION,
-        PROTOCOL_VERSION,
+        ApplyFilterRulesRequest, ApplyFilterRulesResponse, BootstrapStatus, CommitBatchRequest,
+        CommitBatchResponse, ConfigureSyncRequest, DocumentStreamPage, DocumentStreamQuery,
+        DocumentView, EventActor, ExtractDocumentRequest, FilterRule, OpmlExportResponse,
+        OpmlImportRequest, OpmlImportResponse, PreviewCaptureRequest, PreviewCaptureResponse,
+        RebuildReport, RefreshSourcesRequest, RefreshSourcesResponse, RuntimeHabitat, SearchHit,
+        SiteCatalogEntry, SiteDiscoverRequest, SiteDiscoverResponse, SubscribeCaptureRequest,
+        SubscribeSourceRequest, SubscribeSourceResponse, SyncStatusSnapshot, UserRole, UserSummary,
+        WorkspaceSnapshot, APP_VERSION, PROTOCOL_VERSION,
     },
-    net::SsrfGuard,
+    net::{AllowlistPolicy, SsrfGuard},
     secrets::SecretVault,
     sync::DesktopSyncCoordinator,
     UserStore,
@@ -65,6 +69,133 @@ async fn lumi_workspace(
             ))
         })?
         .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_query_documents(
+    state: State<'_, DesktopStoreState>,
+    req: DocumentStreamQuery,
+) -> Result<DocumentStreamPage, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.query_document_stream(&req))
+        .await
+        .map_err(|e| {
+            ipc_err(lumi_core::LumiError::new(
+                lumi_core::ErrorCode::Internal,
+                e.to_string(),
+            ))
+        })?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_get_document(
+    state: State<'_, DesktopStoreState>,
+    document_id: String,
+) -> Result<Option<DocumentView>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.get_document(&document_id))
+        .await
+        .map_err(|e| {
+            ipc_err(lumi_core::LumiError::new(
+                lumi_core::ErrorCode::Internal,
+                e.to_string(),
+            ))
+        })?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_discover_site(
+    state: State<'_, DesktopStoreState>,
+    req: SiteDiscoverRequest,
+) -> Result<SiteDiscoverResponse, ApiErrorPayload> {
+    state
+        .ingestor
+        .discover_site(
+            req,
+            DiscoveryOptions {
+                configured_rsshub_base_url: None,
+                allow_client_rsshub_override: true,
+            },
+        )
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_preview_capture(
+    state: State<'_, DesktopStoreState>,
+    req: PreviewCaptureRequest,
+) -> Result<PreviewCaptureResponse, ApiErrorPayload> {
+    state
+        .ingestor
+        .preview_capture(req, AllowlistPolicy::PermitOperatorAllowlist)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_subscribe_capture(
+    state: State<'_, DesktopStoreState>,
+    req: SubscribeCaptureRequest,
+) -> Result<SubscribeSourceResponse, ApiErrorPayload> {
+    let resp = state
+        .ingestor
+        .subscribe_capture(
+            "local",
+            Arc::clone(&state.store),
+            req,
+            AllowlistPolicy::PermitOperatorAllowlist,
+        )
+        .await
+        .map_err(ipc_err)?;
+    state.sync.notify_local_mutation();
+    Ok(resp)
+}
+
+#[tauri::command]
+fn lumi_list_site_catalog() -> Vec<SiteCatalogEntry> {
+    list_site_catalog()
+}
+
+#[tauri::command]
+async fn lumi_list_filter_rules(
+    state: State<'_, DesktopStoreState>,
+) -> Result<Vec<FilterRule>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_filter_rules())
+        .await
+        .map_err(|e| {
+            ipc_err(lumi_core::LumiError::new(
+                lumi_core::ErrorCode::Internal,
+                e.to_string(),
+            ))
+        })?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_apply_filter_rules(
+    state: State<'_, DesktopStoreState>,
+    req: Option<ApplyFilterRulesRequest>,
+) -> Result<ApplyFilterRulesResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let sync = Arc::clone(&state.sync);
+    let request = req.unwrap_or_default();
+    let resp = tokio::task::spawn_blocking(move || store.apply_filter_rules(&request))
+        .await
+        .map_err(|e| {
+            ipc_err(lumi_core::LumiError::new(
+                lumi_core::ErrorCode::Internal,
+                e.to_string(),
+            ))
+        })?
+        .map_err(ipc_err)?;
+    if resp.applied_commands > 0 {
+        sync.notify_local_mutation();
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -295,6 +426,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             lumi_bootstrap,
             lumi_workspace,
+            lumi_query_documents,
+            lumi_get_document,
+            lumi_discover_site,
+            lumi_preview_capture,
+            lumi_subscribe_capture,
+            lumi_list_site_catalog,
+            lumi_list_filter_rules,
+            lumi_apply_filter_rules,
             lumi_commit_events,
             lumi_subscribe_source,
             lumi_refresh_sources,

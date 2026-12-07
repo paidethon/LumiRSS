@@ -249,6 +249,9 @@ mod tests {
                 content_html: "<p>Top secret memo.</p>".into(),
                 plain_text: "Top secret memo.".into(),
                 published_at: 1_700_000_123_000,
+                published_at_estimated: None,
+                attachments: None,
+                thread_parent_id: None,
             }],
         };
         let c_res = app
@@ -662,6 +665,7 @@ mod tests {
                     read_later: None,
                     progress_observed_at: None,
                     cursor: None,
+                    rule_id: None,
                 }],
             )
             .unwrap();

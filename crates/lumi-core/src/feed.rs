@@ -16,12 +16,96 @@ use url::Url;
 use crate::coordinates::normalize_plain_text;
 use crate::db::user::CandidateFeedDocument;
 use crate::error::{ErrorCode, LumiError, LumiResult};
-use crate::models::SourceKind;
+use crate::models::{MediaAttachment, MediaKind, SourceKind};
 use crate::readability::{clean_html_fragment, make_excerpt, sanitize_link_url};
 
 const MAX_FEED_ENTRIES: usize = 200;
 const MAX_XML_CONTAINER_DEPTH: usize = 32;
 const MAX_XML_ELEMENT_DEPTH: usize = 256;
+const MAX_ATTACHMENTS_PER_ENTRY: usize = 32;
+
+pub fn parse_itunes_duration_secs(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 && secs <= (u32::MAX as f64) {
+            return Some(secs.round() as u32);
+        }
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            let m = mm.trim().parse::<u32>().ok()?;
+            let s = ss.trim().split('.').next()?.parse::<u32>().ok()?;
+            m.checked_mul(60)?.checked_add(s)
+        }
+        [hh, mm, ss] => {
+            let h = hh.trim().parse::<u32>().ok()?;
+            let m = mm.trim().parse::<u32>().ok()?;
+            let s = ss.trim().split('.').next()?.parse::<u32>().ok()?;
+            h.checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s)
+        }
+        _ => None,
+    }
+}
+
+fn extract_inline_html_images(
+    cleaned_html: &str,
+    base: Option<&Url>,
+    attachments: &mut Vec<MediaAttachment>,
+) {
+    if cleaned_html.is_empty() || attachments.len() >= MAX_ATTACHMENTS_PER_ENTRY {
+        return;
+    }
+    let Ok(img_sel) = scraper::Selector::parse("img[src]") else {
+        return;
+    };
+    let fragment = scraper::Html::parse_fragment(cleaned_html);
+    for img in fragment.select(&img_sel).take(MAX_ATTACHMENTS_PER_ENTRY) {
+        if attachments.len() >= MAX_ATTACHMENTS_PER_ENTRY {
+            break;
+        }
+        let Some(raw_src) = img.value().attr("src") else {
+            continue;
+        };
+        let Some(url) = sanitize_media_url(raw_src, base) else {
+            continue;
+        };
+        if attachments.iter().any(|a| a.url == url) {
+            continue;
+        }
+        let title = img
+            .value()
+            .attr("alt")
+            .and_then(polish_label)
+            .map(|s| s.chars().take(256).collect());
+        let width = img
+            .value()
+            .attr("width")
+            .and_then(|w| w.trim().parse::<u32>().ok())
+            .filter(|w| *w > 0 && *w <= 16_384);
+        let height = img
+            .value()
+            .attr("height")
+            .and_then(|h| h.trim().parse::<u32>().ok())
+            .filter(|h| *h > 0 && *h <= 16_384);
+        attachments.push(MediaAttachment {
+            url,
+            mime_type: None,
+            kind: MediaKind::Image,
+            title,
+            duration_secs: None,
+            byte_length: None,
+            width,
+            height,
+            thumbnail_url: None,
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ParsedFeed {
@@ -74,6 +158,20 @@ pub fn compute_feed_content_hash(
     content_html: &str,
     plain_text: &str,
 ) -> String {
+    compute_feed_content_hash_v2(title, canonical_url, content_html, plain_text, &[], None)
+}
+
+/// Backward-compatible v2 content hash: produces the exact v1 SHA-256 digest whenever
+/// `attachments` is empty and `thread_parent_id` is `None`, avoiding spurious mass re-ingests
+/// while ensuring attachment or threading updates are captured on poll.
+pub fn compute_feed_content_hash_v2(
+    title: &str,
+    canonical_url: Option<&str>,
+    content_html: &str,
+    plain_text: &str,
+    attachments: &[MediaAttachment],
+    thread_parent_id: Option<&str>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
     hasher.update(b"\0");
@@ -82,7 +180,81 @@ pub fn compute_feed_content_hash(
     hasher.update(content_html.as_bytes());
     hasher.update(b"\0");
     hasher.update(plain_text.as_bytes());
+    if !attachments.is_empty() {
+        if let Ok(att_json) = serde_json::to_string(attachments) {
+            hasher.update(b"\0att:");
+            hasher.update(att_json.as_bytes());
+        }
+    }
+    if let Some(parent) = thread_parent_id.filter(|s| !s.is_empty()) {
+        hasher.update(b"\0thr:");
+        hasher.update(parent.as_bytes());
+    }
     hex::encode(hasher.finalize())
+}
+
+pub fn sanitize_media_url(raw: &str, base: Option<&Url>) -> Option<String> {
+    let resolved = sanitize_link_url(raw, base)?;
+    let parsed = Url::parse(&resolved).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if resolved.len() > 2048 {
+        return None;
+    }
+    Some(resolved)
+}
+
+pub fn classify_media_kind(url: &str, mime_type: Option<&str>) -> MediaKind {
+    let mime = mime_type.unwrap_or("").trim().to_ascii_lowercase();
+    let lower_url = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+
+    if mime == "application/vnd.apple.mpegurl"
+        || mime == "application/x-mpegurl"
+        || lower_url.ends_with(".m3u8")
+    {
+        return MediaKind::HlsStream;
+    }
+    if mime.starts_with("audio/")
+        || lower_url.ends_with(".mp3")
+        || lower_url.ends_with(".m4a")
+        || lower_url.ends_with(".aac")
+        || lower_url.ends_with(".ogg")
+        || lower_url.ends_with(".opus")
+        || lower_url.ends_with(".wav")
+        || lower_url.ends_with(".flac")
+    {
+        return MediaKind::Audio;
+    }
+    if mime.starts_with("video/")
+        || lower_url.ends_with(".mp4")
+        || lower_url.ends_with(".webm")
+        || lower_url.ends_with(".mov")
+        || lower_url.ends_with(".m4v")
+    {
+        return MediaKind::Video;
+    }
+    if mime.starts_with("image/")
+        || lower_url.ends_with(".jpg")
+        || lower_url.ends_with(".jpeg")
+        || lower_url.ends_with(".png")
+        || lower_url.ends_with(".webp")
+        || lower_url.ends_with(".gif")
+        || lower_url.ends_with(".avif")
+    {
+        return MediaKind::Image;
+    }
+    MediaKind::Attachment
 }
 
 pub fn parse_flexible_timestamp_ms(raw: &str) -> Option<i64> {
@@ -289,6 +461,10 @@ struct RawItem {
     published: Option<String>,
     updated: Option<String>,
     enclosure: Option<String>,
+    attachments: Vec<MediaAttachment>,
+    itunes_duration_secs: Option<u32>,
+    item_thumbnail_url: Option<String>,
+    in_reply_to_ref: Option<String>,
     base: Option<Url>,
 }
 
@@ -306,6 +482,10 @@ impl RawItem {
             published: None,
             updated: None,
             enclosure: None,
+            attachments: Vec::new(),
+            itunes_duration_secs: None,
+            item_thumbnail_url: None,
+            in_reply_to_ref: None,
             base,
         }
     }
@@ -317,6 +497,7 @@ impl RawItem {
             || has_text(self.content_encoded.as_deref())
             || has_text(self.content.as_deref())
             || has_text(self.summary.as_deref())
+            || !self.attachments.is_empty()
     }
 
     fn raw_date(&self) -> Option<&str> {
@@ -386,10 +567,9 @@ fn finalize_entry(
         .as_deref()
         .and_then(polish_label)
         .filter(|value| !value.is_empty());
-    let published_at = item
-        .raw_date()
-        .and_then(parse_flexible_timestamp_ms)
-        .unwrap_or(fetched_at_ms);
+    let raw_date = item.raw_date().and_then(parse_flexible_timestamp_ms);
+    let published_at_estimated = raw_date.is_none();
+    let published_at = raw_date.unwrap_or(fetched_at_ms);
     let guid = item
         .guid
         .as_deref()
@@ -405,11 +585,49 @@ fn finalize_entry(
         format!("fallback:{title}|{date}|{third}")
     };
     let id = deterministic_document_id(source_id, &unique_key);
-    let feed_content_hash = compute_feed_content_hash(
+    let mut attachments = item.attachments;
+    for att in &mut attachments {
+        if matches!(
+            att.kind,
+            MediaKind::Audio | MediaKind::Video | MediaKind::HlsStream
+        ) {
+            if att.duration_secs.is_none() {
+                att.duration_secs = item.itunes_duration_secs;
+            }
+            if att.thumbnail_url.is_none() {
+                att.thumbnail_url = item.item_thumbnail_url.clone();
+            }
+        }
+    }
+    extract_inline_html_images(&cleaned.content_html, clean_base.as_ref(), &mut attachments);
+    if attachments.is_empty() {
+        if let Some(thumb) = item.item_thumbnail_url {
+            attachments.push(MediaAttachment {
+                url: thumb,
+                mime_type: None,
+                kind: MediaKind::Image,
+                title: None,
+                duration_secs: None,
+                byte_length: None,
+                width: None,
+                height: None,
+                thumbnail_url: None,
+            });
+        }
+    }
+    let thread_parent_id = item
+        .in_reply_to_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|parent_ref| deterministic_document_id(source_id, parent_ref));
+    let feed_content_hash = compute_feed_content_hash_v2(
         &title,
         canonical_url.as_deref(),
         &cleaned.content_html,
         &cleaned.plain_text,
+        &attachments,
+        thread_parent_id.as_deref(),
     );
     Some(CandidateFeedDocument {
         id,
@@ -420,6 +638,9 @@ fn finalize_entry(
         content_html: cleaned.content_html,
         plain_text: cleaned.plain_text,
         published_at,
+        published_at_estimated,
+        attachments,
+        thread_parent_id,
         feed_content_hash,
     })
 }
@@ -502,14 +723,61 @@ fn json_item_to_raw(item: &serde_json::Map<String, Value>, base: Option<&Url>) -
     raw.published = json_string(item.get("date_published"));
     raw.updated = json_string(item.get("date_modified"));
     raw.author = json_author(item);
-    if let Some(url) = item
-        .get("attachments")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .and_then(|entry| entry.get("url"))
-        .and_then(json_value_string)
-    {
-        raw.enclosure = sanitize_link_url(&url, base);
+    if let Some(att_list) = item.get("attachments").and_then(Value::as_array) {
+        for entry in att_list.iter().take(MAX_ATTACHMENTS_PER_ENTRY) {
+            let Some(url_raw) = entry.get("url").and_then(json_value_string) else {
+                continue;
+            };
+            if let Some(clean_url) = sanitize_media_url(&url_raw, base) {
+                set_first(&mut raw.enclosure, clean_url.clone());
+                if !raw.attachments.iter().any(|a| a.url == clean_url) {
+                    let mime_type = json_string(entry.get("mime_type"));
+                    let kind = classify_media_kind(&clean_url, mime_type.as_deref());
+                    let title = json_string(entry.get("title"));
+                    let byte_length = entry
+                        .get("size_in_bytes")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.min(9_007_199_254_740_991));
+                    let duration_secs = entry
+                        .get("duration_in_seconds")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
+                    raw.attachments.push(MediaAttachment {
+                        url: clean_url,
+                        mime_type,
+                        kind,
+                        title,
+                        duration_secs,
+                        byte_length,
+                        width: None,
+                        height: None,
+                        thumbnail_url: None,
+                    });
+                }
+            }
+        }
+    }
+    for img_key in ["image", "banner_image"] {
+        if let Some(img_raw) = json_string(item.get(img_key)) {
+            if let Some(clean_img) = sanitize_media_url(&img_raw, base) {
+                set_first(&mut raw.item_thumbnail_url, clean_img.clone());
+                if raw.attachments.len() < MAX_ATTACHMENTS_PER_ENTRY
+                    && !raw.attachments.iter().any(|a| a.url == clean_img)
+                {
+                    raw.attachments.push(MediaAttachment {
+                        url: clean_img,
+                        mime_type: None,
+                        kind: MediaKind::Image,
+                        title: None,
+                        duration_secs: None,
+                        byte_length: None,
+                        width: None,
+                        height: None,
+                        thumbnail_url: None,
+                    });
+                }
+            }
+        }
     }
     if raw.base.is_none() {
         raw.base = raw
@@ -718,6 +986,8 @@ impl ParseState {
             "link" => self.read_link(reader, buf, attrs, empty, base.as_ref()),
             "enclosure" => self.read_enclosure(reader, buf, attrs, empty, base.as_ref()),
             "content" => self.read_content(reader, buf, attrs, empty, base.as_ref()),
+            "thumbnail" | "image" => self.read_thumbnail(reader, buf, attrs, empty, base.as_ref()),
+            "in-reply-to" => self.read_in_reply_to(reader, buf, attrs, empty, base.as_ref()),
             "author" | "contributor" => self.read_author(reader, buf, local, empty),
             _ => self.read_simple(reader, buf, local, empty),
         }
@@ -732,7 +1002,7 @@ impl ParseState {
         base: Option<&Url>,
     ) -> LumiResult<()> {
         if let Some(href) = attr_value(attrs, "href") {
-            self.note_link(href, attr_value(attrs, "rel"), false, base);
+            self.note_link(href, attr_value(attrs, "rel"), attrs, false, base);
             if !empty {
                 skip_element(reader, buf)?;
             }
@@ -740,7 +1010,7 @@ impl ParseState {
         }
         if !empty {
             let text = consume_text(reader, buf)?;
-            self.note_link(text.trim(), None, true, base);
+            self.note_link(text.trim(), None, attrs, true, base);
         }
         Ok(())
     }
@@ -753,8 +1023,51 @@ impl ParseState {
         empty: bool,
         base: Option<&Url>,
     ) -> LumiResult<()> {
-        if let Some(url) = attr_value(attrs, "url") {
-            self.note_enclosure(url, base);
+        if let Some(url) = attr_value(attrs, "url").or_else(|| attr_value(attrs, "href")) {
+            self.note_media_attachment(url, attrs, base);
+        }
+        if !empty {
+            skip_element(reader, buf)?;
+        }
+        Ok(())
+    }
+
+    fn read_thumbnail(
+        &mut self,
+        reader: &mut Reader<&[u8]>,
+        buf: &mut Vec<u8>,
+        attrs: &[(String, String)],
+        empty: bool,
+        base: Option<&Url>,
+    ) -> LumiResult<()> {
+        if let Some(raw_url) = attr_value(attrs, "url").or_else(|| attr_value(attrs, "href")) {
+            if let Some(clean) = sanitize_media_url(raw_url, base) {
+                if let Some(item) = self.open_items.last_mut() {
+                    set_first(&mut item.item_thumbnail_url, clean);
+                }
+            }
+        }
+        if !empty {
+            skip_element(reader, buf)?;
+        }
+        Ok(())
+    }
+
+    fn read_in_reply_to(
+        &mut self,
+        reader: &mut Reader<&[u8]>,
+        buf: &mut Vec<u8>,
+        attrs: &[(String, String)],
+        empty: bool,
+        base: Option<&Url>,
+    ) -> LumiResult<()> {
+        let parent_ref = attr_value(attrs, "ref")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| attr_value(attrs, "href").and_then(|h| sanitize_link_url(h, base)));
+        if let (Some(pref), Some(item)) = (parent_ref, self.open_items.last_mut()) {
+            set_first(&mut item.in_reply_to_ref, pref);
         }
         if !empty {
             skip_element(reader, buf)?;
@@ -774,7 +1087,7 @@ impl ParseState {
         let inline = ty.contains("html") || ty == "text" || ty == "text/plain";
         if let Some(url) = attr_value(attrs, "url") {
             if !inline {
-                self.note_enclosure(url, base);
+                self.note_media_attachment(url, attrs, base);
                 if !empty {
                     skip_element(reader, buf)?;
                 }
@@ -847,6 +1160,9 @@ impl ParseState {
                 "encoded" => set_first(&mut item.content_encoded, text),
                 "pubdate" | "published" | "date" => set_first(&mut item.published, text),
                 "updated" | "modified" => set_first(&mut item.updated, text),
+                "duration" if item.itunes_duration_secs.is_none() => {
+                    item.itunes_duration_secs = parse_itunes_duration_secs(&text);
+                }
                 _ => {}
             }
             return;
@@ -856,7 +1172,14 @@ impl ParseState {
         }
     }
 
-    fn note_link(&mut self, href: &str, rel: Option<&str>, from_text: bool, base: Option<&Url>) {
+    fn note_link(
+        &mut self,
+        href: &str,
+        rel: Option<&str>,
+        attrs: &[(String, String)],
+        from_text: bool,
+        base: Option<&Url>,
+    ) {
         let Some(abs) = sanitize_link_url(href, base) else {
             return;
         };
@@ -873,27 +1196,90 @@ impl ParseState {
                     );
                 }
             }
-            RelClass::Enclosure => self.note_enclosure_abs(abs),
+            RelClass::Enclosure => self.note_media_attachment(&abs, attrs, base),
+            RelClass::ReplyParent => {
+                if let Some(item) = self.open_items.last_mut() {
+                    let pref = attr_value(attrs, "ref")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(abs);
+                    set_first(&mut item.in_reply_to_ref, pref);
+                }
+            }
             RelClass::Skip => {}
         }
     }
 
-    fn note_enclosure(&mut self, url: &str, base: Option<&Url>) {
-        if let Some(abs) = sanitize_link_url(url, base) {
-            self.note_enclosure_abs(abs);
+    fn note_media_attachment(
+        &mut self,
+        raw_url: &str,
+        attrs: &[(String, String)],
+        base: Option<&Url>,
+    ) {
+        let Some(abs) = sanitize_media_url(raw_url, base) else {
+            return;
+        };
+        let Some(item) = self.open_items.last_mut() else {
+            return;
+        };
+        set_first(&mut item.enclosure, abs.clone());
+        if item.attachments.len() >= MAX_ATTACHMENTS_PER_ENTRY
+            || item.attachments.iter().any(|a| a.url == abs)
+        {
+            return;
         }
-    }
+        let mime_type = attr_value(attrs, "type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+        let medium = attr_value(attrs, "medium")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut kind = classify_media_kind(&abs, mime_type.as_deref());
+        if kind == MediaKind::Attachment {
+            kind = match medium.as_str() {
+                "image" => MediaKind::Image,
+                "audio" => MediaKind::Audio,
+                "video" => MediaKind::Video,
+                _ => MediaKind::Attachment,
+            };
+        }
+        let title = attr_value(attrs, "title")
+            .and_then(polish_label)
+            .map(|s| s.chars().take(256).collect());
+        let byte_length = attr_value(attrs, "length")
+            .or_else(|| attr_value(attrs, "filesize"))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .map(|n| n.min(9_007_199_254_740_991));
+        let duration_secs = attr_value(attrs, "duration").and_then(parse_itunes_duration_secs);
+        let width = attr_value(attrs, "width")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0 && *n <= 16_384);
+        let height = attr_value(attrs, "height")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0 && *n <= 16_384);
 
-    fn note_enclosure_abs(&mut self, url: String) {
-        if let Some(item) = self.open_items.last_mut() {
-            set_first(&mut item.enclosure, url);
-        }
+        item.attachments.push(MediaAttachment {
+            url: abs,
+            mime_type,
+            kind,
+            title,
+            duration_secs,
+            byte_length,
+            width,
+            height,
+            thumbnail_url: None,
+        });
     }
 }
 
 enum RelClass {
     Alternate,
     Enclosure,
+    ReplyParent,
     Skip,
 }
 
@@ -905,6 +1291,7 @@ fn classify_rel(rel: Option<&str>, from_text: bool) -> RelClass {
     match value.as_str() {
         "" | "alternate" => RelClass::Alternate,
         "enclosure" => RelClass::Enclosure,
+        "in-reply-to" => RelClass::ReplyParent,
         _ => RelClass::Skip,
     }
 }
@@ -919,7 +1306,10 @@ fn assign_alternate(slot: &mut Option<String>, locked: &mut bool, url: String, f
 }
 
 fn is_structural(local: &str) -> bool {
-    matches!(local, "feed" | "rss" | "rdf" | "channel" | "item" | "entry")
+    matches!(
+        local,
+        "feed" | "rss" | "rdf" | "channel" | "item" | "entry" | "group"
+    )
 }
 
 fn is_shared_leaf(local: &str) -> bool {
@@ -944,6 +1334,10 @@ fn is_item_leaf(local: &str) -> bool {
             | "modified"
             | "date"
             | "enclosure"
+            | "duration"
+            | "thumbnail"
+            | "image"
+            | "in-reply-to"
     )
 }
 
@@ -1400,13 +1794,17 @@ mod tests {
         assert_eq!(doc.id, deterministic_document_id("src_test", "guid-1"));
         assert_eq!(doc.id, again.entries[0].id);
         assert_eq!(doc.feed_content_hash, again.entries[0].feed_content_hash);
+        assert_eq!(doc.attachments.len(), 1);
+        assert_eq!(doc.attachments[0].kind, MediaKind::Audio);
         assert_eq!(
             doc.feed_content_hash,
-            compute_feed_content_hash(
+            compute_feed_content_hash_v2(
                 &doc.title,
                 doc.canonical_url.as_deref(),
                 &doc.content_html,
                 &doc.plain_text,
+                &doc.attachments,
+                doc.thread_parent_id.as_deref(),
             )
         );
     }

@@ -110,7 +110,12 @@ async fn dispatch_due_tick(
             continue;
         };
         if !due.is_empty() {
-            per_tenant_queues.push((user.id, store, due.into_iter()));
+            let policy = if user.role == lumi_core::models::UserRole::Admin {
+                lumi_core::net::AllowlistPolicy::PermitOperatorAllowlist
+            } else {
+                lumi_core::net::AllowlistPolicy::PublicOnly
+            };
+            per_tenant_queues.push((user.id, store, policy, due.into_iter()));
         }
     }
 
@@ -119,7 +124,7 @@ async fn dispatch_due_tick(
             break;
         }
         let mut dispatched_any_in_round = false;
-        for (uid, store, queue) in &mut per_tenant_queues {
+        for (uid, store, policy, queue) in &mut per_tenant_queues {
             let Ok(permit) = Arc::clone(worker_sem).try_acquire_owned() else {
                 return Ok(());
             };
@@ -131,9 +136,13 @@ async fn dispatch_due_tick(
             let ingestor = Arc::clone(&state.ingestor);
             let scope = uid.clone();
             let st = Arc::clone(store);
+            let tenant_policy = *policy;
             active_workers.spawn(async move {
                 let _permit = permit;
-                if let Some(outcome) = ingestor.refresh_scheduled_target(&scope, st, target).await {
+                if let Some(outcome) = ingestor
+                    .refresh_scheduled_target_with_policy(&scope, st, target, tenant_policy)
+                    .await
+                {
                     debug!(
                         "lumid scheduled poll finished: source={} outcome={:?} ingested={}",
                         outcome.source_id, outcome.outcome, outcome.ingested_count

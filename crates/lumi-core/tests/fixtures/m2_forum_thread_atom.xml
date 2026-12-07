@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:thr="http://purl.org/syndication/thread/1.0"
+      xml:base="https://forum.example.com/threads/">
+  <title>Forum Thread Fixture</title>
+  <link href="https://forum.example.com/threads/42.atom" rel="self"/>
+  <link href="https://forum.example.com/threads/42" rel="alternate"/>
+  <updated>2026-02-03T12:00:00Z</updated>
+  <id>tag:forum.example,2026:thread-42</id>
+  <entry>
+    <title>Root post — architecture question</title>
+    <link rel="alternate" href="https://forum.example.com/threads/42#post-1"/>
+    <id>tag:forum.example,2026:post-1</id>
+    <updated>2026-02-03T11:00:00Z</updated>
+    <published>2026-02-03T11:00:00Z</published>
+    <author><name>Root Author</name></author>
+    <content type="html">&lt;p&gt;How should we model threaded Atom replies?&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Reply to root</title>
+    <link rel="alternate" href="https://forum.example.com/threads/42#reply-1"/>
+    <id>tag:forum.example,2026:reply-1</id>
+    <updated>2026-02-03T11:30:00Z</updated>
+    <published>2026-02-03T11:30:00Z</published>
+    <author><name>First Replier</name></author>
+    <thr:in-reply-to ref="tag:forum.example,2026:post-1"/>
+    <content type="html">&lt;p&gt;Use thr:in-reply-to pointing at the parent entry id.&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Nested reply</title>
+    <link rel="alternate" href="https://forum.example.com/threads/42#reply-2"/>
+    <id>tag:forum.example,2026:reply-2</id>
+    <updated>2026-02-03T12:00:00Z</updated>
+    <published>2026-02-03T12:00:00Z</published>
+    <author><name>Second Replier</name></author>
+    <thr:in-reply-to ref="tag:forum.example,2026:reply-1"/>
+    <content type="html">&lt;p&gt;Nested reply references the first reply id.&lt;/p&gt;</content>
+  </entry>
+</feed>

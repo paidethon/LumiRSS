@@ -3,21 +3,27 @@ use std::sync::Arc;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Query, State},
-    http::{header, HeaderMap, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use lumi_core::{
+    capture::list_site_catalog,
+    discovery::DiscoveryOptions,
     models::{
-        ActivateInviteRequest, CommitBatchRequest, CreateInviteRequest, EventActor,
-        ExtractDocumentRequest, LoginRequest, OpmlImportRequest, RefreshSourcesRequest,
-        SetupRequest, SubscribeSourceRequest, SyncPushRequest, UpdateRegistrationPolicyRequest,
-        UserRole, UserSummary, APP_VERSION,
+        ActivateInviteRequest, ApplyFilterRulesRequest, CommitBatchRequest, CreateInviteRequest,
+        DocumentStreamQuery, EventActor, ExtractDocumentRequest, LoginRequest, OpmlImportRequest,
+        PreviewCaptureRequest, RefreshSourcesRequest, SetupRequest, SiteDiscoverRequest,
+        StreamCursor, StreamFilterKind, StreamSortMode, SubscribeCaptureRequest,
+        SubscribeSourceRequest, SyncPushRequest, UpdateRegistrationPolicyRequest, UserRole,
+        UserSummary, ViewMode, APP_VERSION, PROTOCOL_VERSION,
     },
+    net::AllowlistPolicy,
     ErrorCode, LumiError, LumiResult,
 };
 
@@ -52,12 +58,18 @@ impl IntoResponse for HttpError {
             ErrorCode::ValidationFailed | ErrorCode::InvalidInvite => StatusCode::BAD_REQUEST,
             ErrorCode::ParseFailed => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
             ErrorCode::FetchFailed => StatusCode::BAD_GATEWAY,
             ErrorCode::SchemaMismatch | ErrorCode::StorageError | ErrorCode::Internal => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (status, Json(self.0.to_payload())).into_response()
+        let mut payload = self.0.to_payload();
+        if payload.code == ErrorCode::SsrfBlocked {
+            tracing::warn!(detail = %payload.message, "SSRF guard blocked outbound target");
+            payload.message = "Target URL is blocked by SSRF security policy".to_string();
+        }
+        (status, Json(payload)).into_response()
     }
 }
 
@@ -90,8 +102,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/workspace", get(workspace_snapshot_handler))
         .route("/events/commit", post(commit_events_handler))
         .route("/sources/subscribe", post(subscribe_source_handler))
+        .route("/sources/discover", post(discover_site_handler))
+        .route("/sources/preview-capture", post(preview_capture_handler))
+        .route(
+            "/sources/subscribe-capture",
+            post(subscribe_capture_handler),
+        )
+        .route("/sources/catalog", get(list_site_catalog_handler))
         .route("/sources/refresh", post(refresh_sources_handler))
+        .route(
+            "/documents/stream",
+            get(query_document_stream_get_handler).post(query_document_stream_post_handler),
+        )
+        .route("/documents/detail", get(get_document_detail_handler))
         .route("/documents/extract", post(extract_document_handler))
+        .route("/rules", get(list_filter_rules_handler))
+        .route("/rules/apply", post(apply_filter_rules_handler))
         .route("/opml/export", get(opml_export_handler))
         .route("/sync/pull", get(sync_pull_handler))
         .route("/search", get(search_handler))
@@ -104,6 +130,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api/v1", api)
         .fallback(static_asset_fallback)
+        .layer(SetResponseHeaderLayer::overriding(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; media-src 'self' https: http: blob:; connect-src 'self' https: http:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ))
         .with_state(state)
 }
 
@@ -296,13 +332,205 @@ async fn subscribe_source_handler(
     Json(req): Json<SubscribeSourceRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
     let st_open = Arc::clone(&state);
     let uid = user.id.clone();
     let store = run_blocking(move || st_open.user_store(&uid)).await?;
     let resp = state
         .ingestor
-        .subscribe_and_fetch(&user.id, store, req)
+        .subscribe_and_fetch_with_policy(&user.id, store, req, policy)
         .await?;
+    Ok(Json(resp))
+}
+
+fn tenant_allowlist_policy(user: &UserSummary) -> AllowlistPolicy {
+    if user.role == UserRole::Admin {
+        AllowlistPolicy::PermitOperatorAllowlist
+    } else {
+        AllowlistPolicy::PublicOnly
+    }
+}
+
+async fn discover_site_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SiteDiscoverRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
+    let configured_rsshub = std::env::var("LUMID_RSSHUB_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resp = state
+        .ingestor
+        .discover_site_with_policy(
+            req,
+            DiscoveryOptions {
+                configured_rsshub_base_url: configured_rsshub,
+                allow_client_rsshub_override: false,
+            },
+            policy,
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn preview_capture_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewCaptureRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
+    let resp = state.ingestor.preview_capture(req, policy).await?;
+    Ok(Json(resp))
+}
+
+async fn subscribe_capture_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SubscribeCaptureRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
+    let st_open = Arc::clone(&state);
+    let uid = user.id.clone();
+    let store = run_blocking(move || st_open.user_store(&uid)).await?;
+    let resp = state
+        .ingestor
+        .subscribe_capture(&user.id, store, req, policy)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn list_site_catalog_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let _ = require_user_async(&state, Method::GET, &headers).await?;
+    Ok(Json(list_site_catalog()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamGetParams {
+    source_id: Option<String>,
+    subscription_id: Option<String>,
+    folder: Option<String>,
+    view_mode: Option<String>,
+    filter: Option<String>,
+    sort_mode: Option<String>,
+    collapse_stories: Option<bool>,
+    limit: Option<u32>,
+    cursor_published_at: Option<i64>,
+    cursor_document_id: Option<String>,
+    cursor_offset: Option<u32>,
+}
+
+async fn query_document_stream_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<StreamGetParams>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let filter = match p.filter.as_deref() {
+        Some("unread") => StreamFilterKind::Unread,
+        Some("starred") => StreamFilterKind::Starred,
+        Some("read_later" | "later") => StreamFilterKind::ReadLater,
+        Some("library") => StreamFilterKind::Library,
+        _ => StreamFilterKind::All,
+    };
+    let sort_mode = match p.sort_mode.as_deref() {
+        Some("anti_bubble") => StreamSortMode::AntiBubble,
+        _ => StreamSortMode::Chronological,
+    };
+    let cursor = match (p.cursor_published_at, p.cursor_document_id) {
+        (Some(published_at), Some(document_id)) if !document_id.is_empty() => Some(StreamCursor {
+            published_at,
+            document_id,
+            offset: p.cursor_offset,
+        }),
+        _ => None,
+    };
+    let query = DocumentStreamQuery {
+        source_id: p.source_id,
+        subscription_id: p.subscription_id,
+        folder: p.folder,
+        view_mode: p.view_mode.as_deref().map(ViewMode::parse),
+        filter,
+        sort_mode,
+        collapse_stories: p.collapse_stories.unwrap_or(false),
+        limit: p.limit,
+        cursor,
+    };
+    let page = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.query_document_stream(&query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
+async fn query_document_stream_post_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(query): Json<DocumentStreamQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let page = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.query_document_stream(&query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
+#[derive(Debug, Deserialize)]
+struct DocumentDetailQuery {
+    id: String,
+}
+
+async fn get_document_detail_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DocumentDetailQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let doc_id = q.id;
+    let doc = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.get_document(&doc_id)
+    })
+    .await?
+    .ok_or_else(|| LumiError::new(ErrorCode::NotFound, "Document not found"))?;
+    Ok(Json(doc))
+}
+
+async fn list_filter_rules_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let rules = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.list_filter_rules()
+    })
+    .await?;
+    Ok(Json(rules))
+}
+
+async fn apply_filter_rules_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<ApplyFilterRulesRequest>>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.apply_filter_rules(&req)
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -312,11 +540,15 @@ async fn refresh_sources_handler(
     body: Option<Json<RefreshSourcesRequest>>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let st_open = Arc::clone(&state);
     let uid = user.id.clone();
     let store = run_blocking(move || st_open.user_store(&uid)).await?;
-    let resp = state.ingestor.refresh_sources(&user.id, store, req).await?;
+    let resp = state
+        .ingestor
+        .refresh_sources_with_policy(&user.id, store, req, policy)
+        .await?;
     Ok(Json(resp))
 }
 
@@ -326,12 +558,13 @@ async fn extract_document_handler(
     Json(req): Json<ExtractDocumentRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
     let st_open = Arc::clone(&state);
     let uid = user.id;
     let store = run_blocking(move || st_open.user_store(&uid)).await?;
     let doc = state
         .ingestor
-        .extract_document_full_text(store, &req.document_id)
+        .extract_document_full_text_with_policy(store, &req.document_id, policy)
         .await?;
     Ok(Json(doc))
 }
@@ -342,10 +575,14 @@ async fn opml_import_handler(
     Json(req): Json<OpmlImportRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
     let st_open = Arc::clone(&state);
     let uid = user.id.clone();
     let store = run_blocking(move || st_open.user_store(&uid)).await?;
-    let resp = state.ingestor.import_opml(&user.id, store, req).await?;
+    let resp = state
+        .ingestor
+        .import_opml_with_policy(&user.id, store, req, policy)
+        .await?;
     Ok(Json(resp))
 }
 
@@ -390,9 +627,19 @@ async fn sync_push_handler(
     Json(req): Json<SyncPushRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    if req.protocol_version < PROTOCOL_VERSION {
+        return Err(LumiError::new(
+            ErrorCode::UpgradeRequired,
+            format!(
+                "Client sync protocol v{} is older than required server protocol v{}",
+                req.protocol_version, PROTOCOL_VERSION
+            ),
+        )
+        .into());
+    }
     let resp = run_blocking(move || {
         let store = state.user_store(&user.id)?;
-        store.apply_remote_events(&req.events)
+        store.apply_remote_events_with_raw(&req.events, req.raw_commands.as_ref())
     })
     .await?;
     Ok(Json(resp))

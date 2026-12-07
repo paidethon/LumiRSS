@@ -65,6 +65,9 @@
   --lumi-accent: #000000 !important;
   --lumi-accent-fg: #ffffff !important;
   --lumi-accent-soft: #e5e5e5 !important;
+  --lumi-focus-ring: #000000 !important;
+  --lumi-danger: #000000 !important;
+  --lumi-success: #000000 !important;
 }
 
 [data-eink="true"] *,

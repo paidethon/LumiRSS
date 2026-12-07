@@ -25,6 +25,7 @@ ipnet = "2.10"
 parking_lot = "0.12"
 quick-xml = "0.37"
 rand = "0.8"
+regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "deflate"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = { version = "8.5", features = ["interpolate-folder-path"] }

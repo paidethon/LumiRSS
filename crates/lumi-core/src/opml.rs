@@ -575,6 +575,8 @@ mod tests {
             subscriptions: Vec::new(),
             documents: Vec::new(),
             annotations: Vec::new(),
+            capture_rules: None,
+            filter_rules: None,
         }
     }
 

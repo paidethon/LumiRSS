@@ -16,13 +16,13 @@
 - [x] `lumid` multi-tenant round-robin 24/7 scheduler; REST `/api/v1/sources/*`, `/api/v1/documents/extract`, `/api/v1/opml/*` + matching Tauri IPC
 - [x] Desktop ↔ `lumid` HLC LWW bidirectional delta event sync (`origin_peer`, tombstones); byte-bounded multi-page catch-up (≤900 KiB); `source_fetch_states` / `sync_peers` preserved outside projection rebuild
 
-## M2 — Universal Site Capture & Multi-Modal Views (Next)
+## M2 — Universal Site Capture & Multi-Modal Views (Completed)
 
-- [ ] Zero-RSSHub CMS & Site Catalog auto-discovery engine + declarative CSS/XPath rules + RSSHub bridge
-- [ ] Gallery masonry view, threaded forum view, HLS/DASH clean media & podcast player
-- [ ] On-device TF-IDF / Bigram anti-bubble rerank, cross-source story deduplication, `IF-THEN` filter rules
+- [x] Four-stage `SiteDiscoveryEngine` (`DirectFeed` → `HtmlAlternateLink` → CMS heuristics / JSON-LD → `SiteCatalog` + declarative heuristics) with operator-only `LUMID_RSSHUB_BASE_URL` fixed-slug RSSHub bridge; declarative CSS `SiteCaptureRule` + embedded `SiteCatalog`; `SourceKind::WebCapture` scheduled like live feeds
+- [x] Gallery masonry view, threaded forum view (source-scoped `thread_parent_id` + cycle-safe query-time `thread_root_id`), clean audio/video/podcast/HLS player with `ReadingCursor.media_position_ms` LWW cross-device resume (playback sync without auto-marking `is_read`)
+- [x] On-device CJK Bigram / Latin stemmer TF-IDF anti-bubble rerank, 64-bit SimHash cross-source story deduplication, ReDoS-safe linear-time `IF-THEN` filter rules (command-expanded at ingest & manual apply), and `(published_at, id)` keyset cursor stream pagination (`AntiBubble` + `Chronological` sort modes)
 
-## M3 — Bookshelf Unification, Offline Translation & E2EE Sync
+## M3 — Bookshelf Unification, Offline Translation & E2EE Sync (Next)
 
 - [ ] `foliate-js` integration for EPUB / PDF / Markdown / IMAP Newsletters sharing the unified coordinate model
 - [ ] Paragraph-level bilingual translation (offline neural + BYOK DeepL/LLM) & inline dictionary/vocabulary deck

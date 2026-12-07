@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Declarative Capture Fixture</title>
+  <base href="https://capture.example.org/list/">
+</head>
+<body>
+  <h1>Community Posts</h1>
+  <section class="posts">
+    <article class="post-card" id="post-1">
+      <h2 class="title"><a href="/2026/first-post">First fixture post</a></h2>
+      <span class="author">Avery Lin</span>
+      <time datetime="2026-01-20T14:00:00Z">Jan 20, 2026</time>
+      <p class="summary">Opening essay on declarative selectors and URL resolution.</p>
+      <img src="https://cdn.example.org/images/post-1.jpg" alt="cover">
+    </article>
+    <article class="post-card" id="post-2">
+      <h2 class="title"><a href="https://capture.example.org/2026/second-post">Second post with absolute link</a></h2>
+      <span class="author">Blake Park</span>
+      <time datetime="2026-01-21T09:30:00Z">Jan 21, 2026</time>
+      <p class="summary">Verifies base URL handling and bilingual summaries 双语摘要.</p>
+      <img src="/images/post-2.png" alt="thumb">
+    </article>
+    <article class="post-card" id="post-3">
+      <h2 class="title"><a href="/2026/nested-wrapper">Outer card with nested duplicate</a></h2>
+      <span class="author">Casey Wu</span>
+      <time datetime="2026-01-22T16:45:00Z">Jan 22, 2026</time>
+      <p class="summary">Outer summary must not double-count an inner post-card container.</p>
+      <img src="javascript:evil()" alt="blocked">
+      <article class="post-card" id="post-3-inner">
+        <h2 class="title"><a href="/2026/inner-should-skip">Inner nested card</a></h2>
+        <span class="author">Nested Author</span>
+        <time datetime="2026-01-22T17:00:00Z">Jan 22, 2026</time>
+        <p class="summary">This inner card must be skipped as a duplicate nested match.</p>
+        <img src="https://cdn.example.org/images/inner.jpg" alt="inner">
+      </article>
+    </article>
+  </section>
+</body>
+</html>

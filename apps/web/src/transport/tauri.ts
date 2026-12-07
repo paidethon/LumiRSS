@@ -1,13 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActivateInviteRequest,
+  ApplyFilterRulesRequest,
+  ApplyFilterRulesResponse,
   AuthSuccessResponse,
   BootstrapStatus,
   CommitBatchResponse,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DocumentStreamPage,
+  DocumentStreamQuery,
   DocumentView,
   DomainCommand,
+  FilterRule,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
@@ -15,11 +20,17 @@ import type {
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PreviewCaptureRequest,
+  PreviewCaptureResponse,
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
   SearchHit,
   SetupRequest,
+  SiteCatalogEntry,
+  SiteDiscoverRequest,
+  SiteDiscoverResponse,
+  SubscribeCaptureRequest,
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
@@ -56,6 +67,40 @@ export class TauriIpcTransport implements LumiTransport {
 
   getWorkspace(): Promise<WorkspaceSnapshot> {
     return invoke<WorkspaceSnapshot>("lumi_workspace");
+  }
+
+  queryDocumentStream(req: DocumentStreamQuery): Promise<DocumentStreamPage> {
+    return invoke<DocumentStreamPage>("lumi_query_documents", { req });
+  }
+
+  getDocument(documentId: string): Promise<DocumentView | null> {
+    return invoke<DocumentView | null>("lumi_get_document", { documentId });
+  }
+
+  discoverSite(req: SiteDiscoverRequest): Promise<SiteDiscoverResponse> {
+    return invoke<SiteDiscoverResponse>("lumi_discover_site", { req });
+  }
+
+  previewCapture(req: PreviewCaptureRequest): Promise<PreviewCaptureResponse> {
+    return invoke<PreviewCaptureResponse>("lumi_preview_capture", { req });
+  }
+
+  subscribeCapture(req: SubscribeCaptureRequest): Promise<SubscribeSourceResponse> {
+    return invoke<SubscribeSourceResponse>("lumi_subscribe_capture", { req });
+  }
+
+  listSiteCatalog(): Promise<SiteCatalogEntry[]> {
+    return invoke<SiteCatalogEntry[]>("lumi_list_site_catalog");
+  }
+
+  listFilterRules(): Promise<FilterRule[]> {
+    return invoke<FilterRule[]>("lumi_list_filter_rules");
+  }
+
+  applyFilterRules(
+    req: ApplyFilterRulesRequest = { rule_ids: null },
+  ): Promise<ApplyFilterRulesResponse> {
+    return invoke<ApplyFilterRulesResponse>("lumi_apply_filter_rules", { req });
   }
 
   commitEvents(commands: DomainCommand[]): Promise<CommitBatchResponse> {

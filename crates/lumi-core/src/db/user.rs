@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -8,13 +8,23 @@ use uuid::Uuid;
 
 use crate::coordinates::{build_coordinates, reanchor_quote_coordinates};
 use crate::db::{ensure_schema_kind, now_ms, open_wal_connection};
-use crate::error::{ErrorCode, LumiError, LumiResult};
+use crate::error::{ErrorCode, LumiError, LumiResult, PUBLIC_SSRF_BLOCKED_MESSAGE};
 use crate::fetcher::{compute_backoff_until, compute_next_poll_at};
+use crate::intelligence::{
+    cluster_cross_source_stories, compute_document_simhash, rerank_anti_bubble, RankableDocument,
+};
 use crate::models::{
-    Annotation, CommitBatchResponse, DocumentCoordinates, DocumentKind, DocumentState,
-    DocumentView, DomainCommand, DomainEvent, EventActor, ReadingCursor, RebuildReport, SearchHit,
-    Source, SourceFetchStatus, SourceKind, Subscription, SyncPullResponse, SyncPushResponse,
-    SyncRejectedEvent, ViewMode, WorkspaceSnapshot,
+    Annotation, ApplyFilterRulesRequest, ApplyFilterRulesResponse, CommitBatchResponse,
+    DocumentCoordinates, DocumentKind, DocumentState, DocumentStreamItem, DocumentStreamPage,
+    DocumentStreamQuery, DocumentView, DomainCommand, DomainEvent, EventActor, FilterRule,
+    MediaAttachment, ReadingCursor, RebuildReport, RuleValidationState, SearchHit, SiteCaptureRule,
+    Source, SourceCaptureRuleRecord, SourceFetchStatus, SourceKind, StoryClusterSummary,
+    StreamCursor, StreamFilterKind, StreamSortMode, Subscription, SyncPullResponse,
+    SyncPushResponse, SyncRejectedEvent, ViewMode, WorkspaceSnapshot, PROTOCOL_VERSION,
+};
+use crate::rules::{
+    plan_ingest_rule_commands, plan_manual_rule_commands, validate_filter_rule_input,
+    CompiledFilterRuleSet, RuleEvalContext,
 };
 
 const MAX_HLC_FUTURE_DRIFT_MS: i64 = 5 * 60 * 1_000;
@@ -28,6 +38,7 @@ pub struct ScheduledFeedTarget {
     pub title: String,
     pub site_url: Option<String>,
     pub feed_url: String,
+    pub capture_rule: Option<SiteCaptureRule>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub backoff_until: Option<i64>,
@@ -44,6 +55,9 @@ pub struct CandidateFeedDocument {
     pub content_html: String,
     pub plain_text: String,
     pub published_at: i64,
+    pub published_at_estimated: bool,
+    pub attachments: Vec<MediaAttachment>,
+    pub thread_parent_id: Option<String>,
     pub feed_content_hash: String,
 }
 
@@ -94,6 +108,7 @@ impl UserStore {
     pub fn open(path: impl AsRef<Path>) -> LumiResult<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let conn = open_wal_connection(&path_buf)?;
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         ensure_schema_kind(&conn, "user")?;
         Self::migrate(&conn)?;
         let store = Self {
@@ -107,6 +122,7 @@ impl UserStore {
     pub fn open_empty(path: impl AsRef<Path>) -> LumiResult<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let conn = open_wal_connection(&path_buf)?;
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         ensure_schema_kind(&conn, "user")?;
         Self::migrate(&conn)?;
         Ok(Self {
@@ -218,7 +234,58 @@ impl UserStore {
                 entity_kind TEXT NOT NULL,
                 entity_id TEXT NOT NULL,
                 deleted_hlc INTEGER NOT NULL,
+                deleted_event_id TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (entity_kind, entity_id)
+            );
+
+            -- M2 declarative CSS site capture rules (intentionally NO FK to `sources` so
+            -- out-of-order multi-peer event replay never fails on FK constraints).
+            CREATE TABLE IF NOT EXISTS source_capture_rules (
+                source_id TEXT PRIMARY KEY NOT NULL,
+                rule_json TEXT NOT NULL,
+                catalog_id TEXT,
+                updated_at INTEGER NOT NULL,
+                updated_event_id TEXT NOT NULL DEFAULT ''
+            );
+
+            -- M2 event-sourced IF-THEN filter & automation rules.
+            CREATE TABLE IF NOT EXISTS filter_rules (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                rule_json TEXT NOT NULL,
+                validation_state TEXT NOT NULL DEFAULT 'valid',
+                invalid_reason TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                updated_event_id TEXT NOT NULL DEFAULT ''
+            );
+
+            -- M2 per-document view_mode override (decoupled so SetDocumentViewMode survives
+            -- re-ingest and out-of-order sync arrival cleanly).
+            CREATE TABLE IF NOT EXISTS document_view_overrides (
+                document_id TEXT PRIMARY KEY NOT NULL,
+                view_mode TEXT,
+                updated_hlc INTEGER NOT NULL,
+                updated_event_id TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS document_library_promotions (
+                document_id TEXT PRIMARY KEY NOT NULL,
+                promoted_hlc INTEGER NOT NULL,
+                promoted_event_id TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS document_extracted_contents (
+                document_id TEXT PRIMARY KEY NOT NULL,
+                title TEXT,
+                author TEXT,
+                summary TEXT,
+                content_html TEXT NOT NULL,
+                plain_text TEXT NOT NULL,
+                updated_hlc INTEGER NOT NULL,
+                updated_event_id TEXT NOT NULL DEFAULT ''
             );
 
             -- Operational HTTP cache & scheduler backoff state (intentionally NO foreign key
@@ -309,6 +376,94 @@ impl UserStore {
             "cursor_hlc",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column_exists(
+            conn,
+            "deleted_tombstones",
+            "deleted_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "documents",
+            "attachments_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column_exists(conn, "documents", "thread_parent_id", "TEXT")?;
+        ensure_column_exists(
+            conn,
+            "documents",
+            "published_at_estimated",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column_exists(conn, "documents", "simhash", "INTEGER")?;
+        ensure_column_exists(
+            conn,
+            "sources",
+            "updated_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "subscriptions",
+            "updated_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "documents",
+            "ingest_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "read_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "starred_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "later_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "cursor_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(conn, "document_states", "text_obs", "INTEGER")?;
+        ensure_column_exists(conn, "document_states", "media_obs", "INTEGER")?;
+        ensure_column_exists(conn, "document_states", "media_position_ms", "INTEGER")?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "media_hlc",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_states",
+            "media_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(conn, "document_states", "media_scroll_ratio", "REAL")?;
+        ensure_column_exists(
+            conn,
+            "annotations",
+            "updated_event_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_documents_keyset ON documents(published_at DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_documents_source_keyset ON documents(source_id, published_at DESC, id DESC);",
+        )?;
 
         let epoch: Option<String> = conn
             .query_row(
@@ -371,6 +526,9 @@ impl UserStore {
                 content_html: welcome_html.into(),
                 plain_text: welcome_plain.into(),
                 published_at: now,
+                published_at_estimated: None,
+                attachments: None,
+                thread_parent_id: None,
             },
         ];
         self.commit_events(EventActor::Scheduler, &commands)?;
@@ -389,6 +547,26 @@ impl UserStore {
         actor: EventActor,
         commands: &[DomainCommand],
     ) -> LumiResult<CommitBatchResponse> {
+        if actor == EventActor::User {
+            for cmd in commands {
+                match cmd {
+                    DomainCommand::UpsertFilterRule {
+                        name,
+                        scope,
+                        conditions,
+                        actions,
+                        ..
+                    } => {
+                        validate_filter_rule_input(name, scope, conditions, actions)?;
+                    }
+                    DomainCommand::UpsertSourceCaptureRule { rule, .. } => {
+                        crate::capture::validate_capture_rule(rule)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let applied_events = append_commands_in_tx(&tx, actor, commands, false)?;
@@ -431,6 +609,7 @@ impl UserStore {
         )?;
 
         let mut events = Vec::new();
+        let mut raw_commands = BTreeMap::new();
         let mut used_bytes = 0usize;
         let mut cursor = after_seq;
 
@@ -456,10 +635,18 @@ impl UserStore {
                     break;
                 }
                 cursor = seq;
-                let Ok(command) = serde_json::from_str::<DomainCommand>(&cmd_json) else {
-                    continue;
+                let command = match serde_json::from_str::<DomainCommand>(&cmd_json) {
+                    Ok(cmd) => cmd,
+                    Err(_)
+                        if serde_json::from_str::<serde_json::Value>(&cmd_json)
+                            .is_ok_and(|v| v.is_object()) =>
+                    {
+                        DomainCommand::Unknown
+                    }
+                    Err(_) => continue,
                 };
                 used_bytes = used_bytes.saturating_add(approx_len);
+                raw_commands.insert(event_id.clone(), cmd_json);
                 events.push(DomainEvent {
                     seq,
                     event_id,
@@ -476,8 +663,14 @@ impl UserStore {
 
         Ok(SyncPullResponse {
             store_epoch,
+            protocol_version: PROTOCOL_VERSION,
             head_seq: head,
             events,
+            raw_commands: if raw_commands.is_empty() {
+                None
+            } else {
+                Some(raw_commands)
+            },
         })
     }
 
@@ -488,6 +681,18 @@ impl UserStore {
         limit: usize,
         max_bytes: usize,
     ) -> LumiResult<(Vec<DomainEvent>, i64)> {
+        let (events, _, max_seq) =
+            self.pull_local_events_with_raw_for_push(peer_key, after_local_seq, limit, max_bytes)?;
+        Ok((events, max_seq))
+    }
+
+    pub fn pull_local_events_with_raw_for_push(
+        &self,
+        peer_key: &str,
+        after_local_seq: i64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> LumiResult<(Vec<DomainEvent>, BTreeMap<String, String>, i64)> {
         let bounded = limit.clamp(1, 500) as i64;
         let byte_budget = max_bytes.max(16 * 1024);
         let conn = self.conn.lock();
@@ -511,6 +716,7 @@ impl UserStore {
         })?;
 
         let mut events = Vec::new();
+        let mut raw_commands = BTreeMap::new();
         let mut max_scanned_seq = after_local_seq;
         let mut used_bytes = 0usize;
 
@@ -525,6 +731,7 @@ impl UserStore {
                 continue;
             };
             used_bytes = used_bytes.saturating_add(approx_len);
+            raw_commands.insert(event_id.clone(), cmd_json);
             events.push(DomainEvent {
                 seq,
                 event_id,
@@ -534,11 +741,19 @@ impl UserStore {
             });
         }
 
-        Ok((events, max_scanned_seq))
+        Ok((events, raw_commands, max_scanned_seq))
     }
 
     pub fn apply_remote_events(&self, incoming: &[DomainEvent]) -> LumiResult<SyncPushResponse> {
-        self.apply_remote_events_from_peer(Some("remote"), incoming)
+        self.apply_remote_events_from_peer_with_raw(Some("remote"), incoming, None)
+    }
+
+    pub fn apply_remote_events_with_raw(
+        &self,
+        incoming: &[DomainEvent],
+        raw_commands: Option<&BTreeMap<String, String>>,
+    ) -> LumiResult<SyncPushResponse> {
+        self.apply_remote_events_from_peer_with_raw(Some("remote"), incoming, raw_commands)
     }
 
     pub fn apply_remote_events_from_peer(
@@ -546,10 +761,19 @@ impl UserStore {
         origin_peer: Option<&str>,
         incoming: &[DomainEvent],
     ) -> LumiResult<SyncPushResponse> {
+        self.apply_remote_events_from_peer_with_raw(origin_peer, incoming, None)
+    }
+
+    pub fn apply_remote_events_from_peer_with_raw(
+        &self,
+        origin_peer: Option<&str>,
+        incoming: &[DomainEvent],
+        raw_commands: Option<&BTreeMap<String, String>>,
+    ) -> LumiResult<SyncPushResponse> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_ms();
-        let (accepted, rejected) = apply_remote_batch_in_tx(&tx, origin_peer, incoming, now)?;
+        let (accepted, rejected) =
+            apply_remote_batch_in_tx(&tx, origin_peer, incoming, raw_commands)?;
         let store_epoch = read_store_epoch_on_conn(&tx)?;
         let head_seq: Option<i64> =
             tx.query_row("SELECT MAX(seq) FROM domain_events", [], |r| r.get(0))?;
@@ -557,6 +781,7 @@ impl UserStore {
 
         Ok(SyncPushResponse {
             store_epoch,
+            protocol_version: PROTOCOL_VERSION,
             head_seq: head_seq.unwrap_or(0),
             accepted,
             rejected,
@@ -573,6 +798,11 @@ impl UserStore {
         tx.execute_batch(
             "DELETE FROM documents_fts;
              DELETE FROM deleted_tombstones;
+             DELETE FROM document_extracted_contents;
+             DELETE FROM document_library_promotions;
+             DELETE FROM document_view_overrides;
+             DELETE FROM filter_rules;
+             DELETE FROM source_capture_rules;
              DELETE FROM annotations;
              DELETE FROM document_coordinates;
              DELETE FROM document_states;
@@ -598,8 +828,15 @@ impl UserStore {
             })?;
             let collected: Vec<_> = rows.collect::<Result<Vec<_>, _>>()?;
             for (seq, event_id, hlc_ts, actor_str, cmd_json) in collected {
-                let Ok(command) = serde_json::from_str::<DomainCommand>(&cmd_json) else {
-                    continue;
+                let command = match serde_json::from_str::<DomainCommand>(&cmd_json) {
+                    Ok(cmd) => cmd,
+                    Err(_)
+                        if serde_json::from_str::<serde_json::Value>(&cmd_json)
+                            .is_ok_and(|v| v.is_object()) =>
+                    {
+                        DomainCommand::Unknown
+                    }
+                    Err(_) => continue,
                 };
                 let ev = DomainEvent {
                     seq,
@@ -608,8 +845,18 @@ impl UserStore {
                     actor: EventActor::parse(&actor_str),
                     command,
                 };
-                apply_event(&tx, &ev)?;
-                replayed += 1;
+                tx.execute_batch("SAVEPOINT sp_rebuild_event;")?;
+                match apply_event(&tx, &ev) {
+                    Ok(()) => {
+                        tx.execute_batch("RELEASE SAVEPOINT sp_rebuild_event;")?;
+                        replayed += 1;
+                    }
+                    Err(_) => {
+                        tx.execute_batch(
+                            "ROLLBACK TO SAVEPOINT sp_rebuild_event; RELEASE SAVEPOINT sp_rebuild_event;",
+                        )?;
+                    }
+                }
             }
         }
 
@@ -651,7 +898,7 @@ impl UserStore {
                     f.source_id IS NOT NULL
              FROM sources s
              LEFT JOIN source_fetch_states f ON f.source_id = s.id
-             ORDER BY s.title ASC",
+             ORDER BY s.title ASC, s.id ASC",
         )?;
         let sources = src_stmt
             .query_map([], |r| {
@@ -702,7 +949,7 @@ impl UserStore {
 
         let mut sub_stmt = conn.prepare(
             "SELECT id, source_id, folder, title_override, view_mode, is_muted, is_paused, sort_order, created_at, updated_at
-             FROM subscriptions ORDER BY sort_order ASC, created_at ASC",
+             FROM subscriptions ORDER BY sort_order ASC, created_at ASC, id ASC",
         )?;
         let subscriptions = sub_stmt
             .query_map([], |r| {
@@ -752,10 +999,13 @@ impl UserStore {
                     d.summary, d.content_html, d.plain_text, d.has_extracted_content,
                     d.published_at, d.created_at,
                     COALESCE(s.is_read, 0), COALESCE(s.is_starred, 0),
-                    s.read_later_at, s.progress_observed_at, s.cursor_json
+                    s.read_later_at, s.progress_observed_at, s.cursor_json,
+                    COALESCE(d.attachments_json, '[]'), d.thread_parent_id,
+                    v.view_mode
              FROM documents d
              LEFT JOIN document_states s ON s.document_id = d.id
-             ORDER BY d.published_at DESC, d.created_at DESC",
+             LEFT JOIN document_view_overrides v ON v.document_id = d.id
+             ORDER BY d.published_at DESC, d.id DESC",
         )?;
         let doc_rows = doc_stmt.query_map([], |r| {
             Ok((
@@ -776,34 +1026,65 @@ impl UserStore {
                 r.get::<_, Option<i64>>(14)?,
                 r.get::<_, Option<i64>>(15)?,
                 r.get::<_, Option<String>>(16)?,
+                r.get::<_, String>(17)?,
+                r.get::<_, Option<String>>(18)?,
+                r.get::<_, Option<String>>(19)?,
             ))
         })?;
 
-        let mut documents = Vec::new();
+        let mut parent_map: HashMap<String, String> = HashMap::new();
+        let mut raw_docs = Vec::new();
         for row in doc_rows {
-            let (
-                id,
-                source_id,
-                kind_str,
-                canonical_url,
-                title,
-                author,
-                summary,
-                content_html,
-                plain_text,
-                has_extracted_content,
-                published_at,
-                created_at,
-                is_read,
-                is_starred,
-                read_later_at,
-                progress_observed_at,
-                cursor_json,
-            ) = row?;
+            let tup = row?;
+            if let Some(ref pid) = tup.18 {
+                if !pid.is_empty() {
+                    parent_map.insert(tup.0.clone(), pid.clone());
+                }
+            }
+            raw_docs.push(tup);
+        }
+
+        let mut documents = Vec::with_capacity(raw_docs.len());
+        for (
+            id,
+            source_id,
+            kind_str,
+            canonical_url,
+            title,
+            author,
+            summary,
+            content_html,
+            plain_text,
+            has_extracted_content,
+            published_at,
+            created_at,
+            is_read,
+            is_starred,
+            read_later_at,
+            progress_observed_at,
+            cursor_json,
+            attachments_json,
+            thread_parent_id,
+            view_mode_raw,
+        ) in raw_docs
+        {
             let cursor: Option<ReadingCursor> = match cursor_json {
-                Some(raw) => Some(serde_json::from_str(&raw)?),
+                Some(raw) => serde_json::from_str(&raw).ok(),
                 None => None,
             };
+            let parsed_atts: Vec<MediaAttachment> =
+                serde_json::from_str(&attachments_json).unwrap_or_default();
+            let attachments = if parsed_atts.is_empty() {
+                None
+            } else {
+                Some(parsed_atts)
+            };
+            let thread_root_id = if thread_parent_id.is_some() {
+                Some(resolve_thread_root(&id, &parent_map))
+            } else {
+                None
+            };
+            let view_mode_override = view_mode_raw.as_deref().map(ViewMode::parse);
             let coordinates = coords_map.remove(&id);
             documents.push(DocumentView {
                 id: id.clone(),
@@ -827,13 +1108,17 @@ impl UserStore {
                     cursor,
                 },
                 coordinates,
+                attachments,
+                thread_parent_id,
+                thread_root_id,
+                view_mode_override,
             });
         }
 
         let mut ann_stmt = conn.prepare(
             "SELECT id, document_id, chapter_index, start_block, start_sentence,
                     end_block, end_sentence, quote_text, note_text, color, created_at, updated_at
-             FROM annotations ORDER BY created_at DESC",
+             FROM annotations ORDER BY created_at DESC, id DESC",
         )?;
         let annotations = ann_stmt
             .query_map([], |r| {
@@ -854,12 +1139,727 @@ impl UserStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let capture_rules = read_capture_rules_on_conn(&conn)?;
+        let filter_rules = read_filter_rules_on_conn(&conn)?;
+
         Ok(WorkspaceSnapshot {
             head_seq: head_seq.unwrap_or(0),
             sources,
             subscriptions,
             documents,
             annotations,
+            capture_rules: Some(capture_rules),
+            filter_rules: Some(filter_rules),
+        })
+    }
+
+    pub fn list_capture_rules(&self) -> LumiResult<Vec<SourceCaptureRuleRecord>> {
+        let conn = self.conn.lock();
+        read_capture_rules_on_conn(&conn)
+    }
+
+    pub fn get_capture_rule(&self, source_id: &str) -> LumiResult<Option<SourceCaptureRuleRecord>> {
+        let conn = self.conn.lock();
+        let row: Option<(String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT rule_json, catalog_id, updated_at
+                 FROM source_capture_rules WHERE source_id = ?1",
+                [source_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((rule_json, catalog_id, updated_at)) = row else {
+            return Ok(None);
+        };
+        let Ok(rule) = serde_json::from_str::<SiteCaptureRule>(&rule_json) else {
+            return Ok(None);
+        };
+        Ok(Some(SourceCaptureRuleRecord {
+            source_id: source_id.to_string(),
+            rule,
+            catalog_id,
+            updated_at,
+        }))
+    }
+
+    pub fn list_filter_rules(&self) -> LumiResult<Vec<FilterRule>> {
+        let conn = self.conn.lock();
+        read_filter_rules_on_conn(&conn)
+    }
+
+    /// Evaluates active (or explicitly requested) IF-THEN filter rules against existing
+    /// documents outside the SQLite write lock and commits diff-only state/view commands
+    /// in bounded 500-command chunks.
+    pub fn apply_filter_rules(
+        &self,
+        req: &ApplyFilterRulesRequest,
+    ) -> LumiResult<ApplyFilterRulesResponse> {
+        let all_rules = self.list_filter_rules()?;
+        let filtered_rules: Vec<FilterRule> = match &req.rule_ids {
+            Some(ids) if !ids.is_empty() => all_rules
+                .into_iter()
+                .filter(|r| ids.iter().any(|wanted| wanted == &r.id))
+                .collect(),
+            _ => all_rules,
+        };
+        let compiled = CompiledFilterRuleSet::compile(&filtered_rules);
+        if compiled.is_empty() {
+            return Ok(ApplyFilterRulesResponse {
+                evaluated_documents: 0,
+                matched_documents: 0,
+                applied_commands: 0,
+                head_seq: self.head_seq()?,
+            });
+        }
+
+        type EvalDocRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            bool,
+            bool,
+            bool,
+            Option<ViewMode>,
+        );
+        let rows: Vec<EvalDocRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.source_id,
+                        (SELECT sub.folder FROM subscriptions sub
+                         WHERE sub.source_id = d.source_id
+                         ORDER BY sub.sort_order ASC, sub.created_at ASC LIMIT 1),
+                        d.canonical_url, d.title, d.summary, d.plain_text, d.author,
+                        COALESCE(s.is_read, 0), COALESCE(s.is_starred, 0),
+                        s.read_later_at IS NOT NULL,
+                        v.view_mode
+                 FROM documents d
+                 LEFT JOIN document_states s ON s.document_id = d.id
+                 LEFT JOIN document_view_overrides v ON v.document_id = d.id
+                 ORDER BY d.published_at DESC, d.id DESC
+                 LIMIT 5000",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                    r.get::<_, i64>(9)? != 0,
+                    r.get::<_, bool>(10)?,
+                    r.get::<_, Option<String>>(11)?
+                        .as_deref()
+                        .map(ViewMode::parse),
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let evaluated_documents = rows.len();
+        let mut matched_documents = 0usize;
+        let mut pending_commands: Vec<DomainCommand> = Vec::new();
+
+        for (
+            doc_id,
+            source_id,
+            folder,
+            canonical_url,
+            title,
+            summary,
+            plain_text,
+            author,
+            cur_read,
+            cur_star,
+            cur_later,
+            cur_view_override,
+        ) in &rows
+        {
+            let ctx = RuleEvalContext {
+                document_id: doc_id,
+                source_id: source_id.as_deref(),
+                folder: folder.as_deref(),
+                canonical_url: canonical_url.as_deref(),
+                title,
+                summary,
+                plain_text,
+                author: author.as_deref(),
+            };
+            let planned_eval = compiled.evaluate(&ctx);
+            if !planned_eval.matched_rule_ids.is_empty() {
+                matched_documents += 1;
+            }
+            let diff_cmds = plan_manual_rule_commands(
+                &compiled,
+                &ctx,
+                *cur_read,
+                *cur_star,
+                *cur_later,
+                *cur_view_override,
+            );
+            pending_commands.extend(diff_cmds);
+        }
+
+        let mut applied_commands = 0usize;
+        let mut head_seq = self.head_seq()?;
+        for chunk in pending_commands.chunks(500) {
+            let resp = self.commit_events(EventActor::User, chunk)?;
+            applied_commands += resp.applied_events.len();
+            head_seq = resp.head_seq;
+        }
+
+        Ok(ApplyFilterRulesResponse {
+            evaluated_documents,
+            matched_documents,
+            applied_commands,
+            head_seq,
+        })
+    }
+
+    /// Keyset-paginated (`(published_at, id)`), multi-dimensional document stream query
+    /// supporting cross-source story deduplication and on-device TF-IDF anti-bubble reranking.
+    pub fn query_document_stream(
+        &self,
+        query: &DocumentStreamQuery,
+    ) -> LumiResult<DocumentStreamPage> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200) as usize;
+        let now = now_ms();
+
+        struct RawStreamRow {
+            id: String,
+            source_id: Option<String>,
+            source_title: Option<String>,
+            sub_view_mode: Option<ViewMode>,
+            kind: DocumentKind,
+            canonical_url: Option<String>,
+            title: String,
+            author: Option<String>,
+            summary: String,
+            plain_text: String,
+            has_extracted_content: bool,
+            published_at: i64,
+            created_at: i64,
+            state: DocumentState,
+            attachments: Vec<MediaAttachment>,
+            thread_parent_id: Option<String>,
+            view_mode_override: Option<ViewMode>,
+            simhash: Option<u64>,
+        }
+
+        let (
+            head_seq,
+            resolved_source_filter,
+            parent_map,
+            candidate_rows,
+            starred_rows,
+            total_matching,
+            older_cap_hit,
+            oldest_fetched_key,
+        ) = {
+            let conn = self.conn.lock();
+            let head_seq: i64 = conn
+                .query_row("SELECT MAX(seq) FROM domain_events", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })?
+                .unwrap_or(0);
+
+            let sub_source: Option<String> = if let Some(ref sub_id) = query.subscription_id {
+                conn.query_row(
+                    "SELECT source_id FROM subscriptions WHERE id = ?1",
+                    [sub_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if query.subscription_id.is_some() && sub_source.is_none() {
+                return Ok(DocumentStreamPage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    total_matching: 0,
+                    head_seq,
+                });
+            }
+            let eff_source = query.source_id.clone().or(sub_source);
+            let folder_filter = query
+                .folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let exclude_muted = eff_source.is_none()
+                && query.subscription_id.is_none()
+                && !matches!(
+                    query.filter,
+                    StreamFilterKind::Starred
+                        | StreamFilterKind::ReadLater
+                        | StreamFilterKind::Library
+                );
+
+            let mut where_clauses: Vec<String> = Vec::new();
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+
+            if let Some(ref sid) = eff_source {
+                bind_vals.push(rusqlite::types::Value::Text(sid.clone()));
+                where_clauses.push(format!("d.source_id = ?{}", bind_vals.len()));
+            }
+            if let Some(ref folder) = folder_filter {
+                bind_vals.push(rusqlite::types::Value::Text(folder.clone()));
+                where_clauses.push(format!(
+                        "EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.source_id = d.source_id AND sub.folder = ?{})",
+                        bind_vals.len()
+                    ));
+            }
+            if exclude_muted {
+                where_clauses.push(
+                        "(d.source_id IS NULL OR NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.source_id = d.source_id AND sub.is_muted = 1))".into()
+                    );
+            }
+            match query.filter {
+                StreamFilterKind::All => {}
+                StreamFilterKind::Unread => {
+                    where_clauses.push("COALESCE(s.is_read, 0) = 0".into());
+                }
+                StreamFilterKind::Starred => {
+                    where_clauses.push("COALESCE(s.is_starred, 0) = 1".into());
+                }
+                StreamFilterKind::ReadLater => {
+                    where_clauses.push("s.read_later_at IS NOT NULL".into());
+                }
+                StreamFilterKind::Library => {
+                    where_clauses.push("d.kind = 'library_item'".into());
+                }
+            }
+            if let Some(vm) = query.view_mode {
+                bind_vals.push(rusqlite::types::Value::Text(vm.as_str().to_string()));
+                let p = bind_vals.len();
+                where_clauses.push(format!(
+                        "COALESCE(v.view_mode, (SELECT sub.view_mode FROM subscriptions sub WHERE sub.source_id = d.source_id ORDER BY sub.sort_order ASC, sub.created_at ASC LIMIT 1), 'article') = ?{p}"
+                    ));
+            }
+
+            let base_where_sql = if where_clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", where_clauses.join(" AND "))
+            };
+
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM documents d
+                     LEFT JOIN document_states s ON s.document_id = d.id
+                     LEFT JOIN document_view_overrides v ON v.document_id = d.id
+                     {base_where_sql}"
+            );
+            let total_matching: i64 = conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_vals.iter()),
+                |r| r.get(0),
+            )?;
+
+            const STORY_LOOKBACK_WINDOW_MS: i64 = 72 * 60 * 60 * 1_000;
+            let is_chronological = query.sort_mode == StreamSortMode::Chronological;
+            let need_text = !is_chronological || query.collapse_stories;
+
+            let run_stream_select = |extra_clauses: &[String],
+                                     extra_binds: &[rusqlite::types::Value],
+                                     order_asc: bool,
+                                     row_limit: usize|
+             -> LumiResult<Vec<RawStreamRow>> {
+                let mut clauses = where_clauses.clone();
+                clauses.extend_from_slice(extra_clauses);
+                let mut binds = bind_vals.clone();
+                binds.extend_from_slice(extra_binds);
+
+                binds.push(rusqlite::types::Value::Integer(row_limit as i64));
+                let p_lim = binds.len();
+                binds.push(rusqlite::types::Value::Integer(i64::from(need_text)));
+                let need_text_flag = binds.len();
+
+                let full_where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", clauses.join(" AND "))
+                };
+                let order_sql = if order_asc {
+                    "ORDER BY d.published_at ASC, d.id ASC"
+                } else {
+                    "ORDER BY d.published_at DESC, d.id DESC"
+                };
+                let select_sql = format!(
+                    "SELECT d.id, d.source_id,
+                            COALESCE(
+                                (SELECT sub.title_override FROM subscriptions sub WHERE sub.source_id = d.source_id AND sub.title_override IS NOT NULL ORDER BY sub.sort_order ASC LIMIT 1),
+                                src.title
+                            ),
+                            (SELECT sub.view_mode FROM subscriptions sub WHERE sub.source_id = d.source_id ORDER BY sub.sort_order ASC, sub.created_at ASC LIMIT 1),
+                            d.kind, d.canonical_url, d.title, d.author, d.summary,
+                            CASE WHEN ?{need_text_flag} != 0 THEN substr(d.plain_text, 1, 16384) ELSE '' END,
+                            d.has_extracted_content, d.published_at, d.created_at,
+                            COALESCE(s.is_read, 0), COALESCE(s.is_starred, 0),
+                            s.read_later_at, s.progress_observed_at, s.cursor_json,
+                            COALESCE(d.attachments_json, '[]'), d.thread_parent_id,
+                            v.view_mode, d.simhash
+                     FROM documents d
+                     LEFT JOIN sources src ON src.id = d.source_id
+                     LEFT JOIN document_states s ON s.document_id = d.id
+                     LEFT JOIN document_view_overrides v ON v.document_id = d.id
+                     {full_where_sql}
+                     {order_sql}
+                     LIMIT ?{p_lim}"
+                );
+                let mut stmt = conn.prepare(&select_sql)?;
+                let mapped = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                    let id: String = r.get(0)?;
+                    let cursor_raw: Option<String> = r.get(17)?;
+                    let cursor: Option<ReadingCursor> =
+                        cursor_raw.and_then(|s| serde_json::from_str(&s).ok());
+                    let atts_raw: String = r.get(18)?;
+                    let attachments: Vec<MediaAttachment> =
+                        serde_json::from_str(&atts_raw).unwrap_or_default();
+                    let simhash_i64: Option<i64> = r.get(21)?;
+                    Ok(RawStreamRow {
+                        id: id.clone(),
+                        source_id: r.get(1)?,
+                        source_title: r.get(2)?,
+                        sub_view_mode: r
+                            .get::<_, Option<String>>(3)?
+                            .as_deref()
+                            .map(ViewMode::parse),
+                        kind: DocumentKind::parse(&r.get::<_, String>(4)?),
+                        canonical_url: r.get(5)?,
+                        title: r.get(6)?,
+                        author: r.get(7)?,
+                        summary: r.get(8)?,
+                        plain_text: r.get(9)?,
+                        has_extracted_content: r.get::<_, i64>(10)? != 0,
+                        published_at: r.get(11)?,
+                        created_at: r.get(12)?,
+                        state: DocumentState {
+                            document_id: id,
+                            is_read: r.get::<_, i64>(13)? != 0,
+                            is_starred: r.get::<_, i64>(14)? != 0,
+                            read_later_at: r.get(15)?,
+                            progress_observed_at: r.get(16)?,
+                            cursor,
+                        },
+                        attachments,
+                        thread_parent_id: r.get(19)?,
+                        view_mode_override: r
+                            .get::<_, Option<String>>(20)?
+                            .as_deref()
+                            .map(ViewMode::parse),
+                        simhash: simhash_i64.map(|v| v as u64),
+                    })
+                })?;
+                Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+            };
+
+            let (candidate_rows, older_cap_hit, oldest_fetched_key) =
+                if is_chronological && query.collapse_stories {
+                    if let Some(ref cur) = query.cursor {
+                        const CONTEXT_CAP: usize = 1_000;
+                        const OLDER_CAP: usize = 1_000;
+                        let base_len = bind_vals.len();
+                        let lookback_ceiling =
+                            cur.published_at.saturating_add(STORY_LOOKBACK_WINDOW_MS);
+                        let mut context_above = run_stream_select(
+                            &[
+                                format!(
+                                    "(d.published_at, d.id) >= (?{}, ?{})",
+                                    base_len + 1,
+                                    base_len + 2
+                                ),
+                                format!("d.published_at <= ?{}", base_len + 3),
+                            ],
+                            &[
+                                rusqlite::types::Value::Integer(cur.published_at),
+                                rusqlite::types::Value::Text(cur.document_id.clone()),
+                                rusqlite::types::Value::Integer(lookback_ceiling),
+                            ],
+                            true,
+                            CONTEXT_CAP,
+                        )?;
+                        context_above.reverse();
+
+                        let older_rows = run_stream_select(
+                            &[format!(
+                                "(d.published_at, d.id) < (?{}, ?{})",
+                                base_len + 1,
+                                base_len + 2
+                            )],
+                            &[
+                                rusqlite::types::Value::Integer(cur.published_at),
+                                rusqlite::types::Value::Text(cur.document_id.clone()),
+                            ],
+                            false,
+                            OLDER_CAP,
+                        )?;
+                        let cap_hit = older_rows.len() >= OLDER_CAP;
+                        let oldest_key = older_rows.last().map(|r| (r.published_at, r.id.clone()));
+                        context_above.extend(older_rows);
+                        (context_above, cap_hit, oldest_key)
+                    } else {
+                        const PAGE1_CAP: usize = 2_000;
+                        let rows = run_stream_select(&[], &[], false, PAGE1_CAP)?;
+                        let cap_hit = rows.len() >= PAGE1_CAP;
+                        let oldest_key = rows.last().map(|r| (r.published_at, r.id.clone()));
+                        (rows, cap_hit, oldest_key)
+                    }
+                } else if is_chronological {
+                    let mut extra_clauses = Vec::new();
+                    let mut extra_binds = Vec::new();
+                    if let Some(ref cur) = query.cursor {
+                        let base_len = bind_vals.len();
+                        extra_binds.push(rusqlite::types::Value::Integer(cur.published_at));
+                        extra_binds.push(rusqlite::types::Value::Text(cur.document_id.clone()));
+                        extra_clauses.push(format!(
+                            "(d.published_at, d.id) < (?{}, ?{})",
+                            base_len + 1,
+                            base_len + 2
+                        ));
+                    }
+                    let rows = run_stream_select(&extra_clauses, &extra_binds, false, limit + 1)?;
+                    (rows, false, None)
+                } else {
+                    let rows = run_stream_select(&[], &[], false, 500)?;
+                    (rows, false, None)
+                };
+
+            let mut parent_stmt = conn.prepare(
+                "SELECT id, thread_parent_id FROM documents WHERE thread_parent_id IS NOT NULL",
+            )?;
+            let mut pmap = HashMap::new();
+            for row in parent_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (cid, pid) = row?;
+                if !pid.is_empty() {
+                    pmap.insert(cid, pid);
+                }
+            }
+
+            let starred_rows: Vec<RankableDocument> = if !is_chronological {
+                let mut st_stmt = conn.prepare(
+                    "SELECT d.id, d.source_id, d.canonical_url, d.title, d.summary,
+                                substr(d.plain_text, 1, 16384), d.published_at, d.simhash
+                         FROM documents d
+                         JOIN document_states s ON s.document_id = d.id
+                         WHERE s.is_starred = 1
+                         ORDER BY d.published_at DESC
+                         LIMIT 50",
+                )?;
+                let st_mapped = st_stmt.query_map([], |r| {
+                    Ok(RankableDocument {
+                        id: r.get(0)?,
+                        source_id: r.get(1)?,
+                        source_title: None,
+                        canonical_url: r.get(2)?,
+                        title: r.get(3)?,
+                        summary: r.get(4)?,
+                        plain_text: r.get(5)?,
+                        published_at: r.get(6)?,
+                        is_read: false,
+                        is_starred: true,
+                        simhash: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                    })
+                })?;
+                st_mapped.collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+
+            (
+                head_seq,
+                eff_source,
+                pmap,
+                candidate_rows,
+                starred_rows,
+                total_matching.max(0) as usize,
+                older_cap_hit,
+                oldest_fetched_key,
+            )
+        };
+        let _ = resolved_source_filter;
+
+        let rankables: Vec<RankableDocument> = candidate_rows
+            .iter()
+            .map(|row| {
+                let sh = row
+                    .simhash
+                    .unwrap_or_else(|| compute_document_simhash(&row.title, &row.plain_text));
+                RankableDocument {
+                    id: row.id.clone(),
+                    source_id: row.source_id.clone(),
+                    source_title: row.source_title.clone(),
+                    canonical_url: row.canonical_url.clone(),
+                    title: row.title.clone(),
+                    summary: row.summary.clone(),
+                    plain_text: row.plain_text.clone(),
+                    published_at: row.published_at,
+                    is_read: row.state.is_read,
+                    is_starred: row.state.is_starred,
+                    simhash: Some(sh),
+                }
+            })
+            .collect();
+
+        let mut row_by_id: HashMap<String, RawStreamRow> = candidate_rows
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+
+        let to_stream_item = |row: RawStreamRow,
+                              story_cluster: Option<StoryClusterSummary>,
+                              rerank_score: Option<f64>|
+         -> DocumentStreamItem {
+            let effective_view_mode = row
+                .view_mode_override
+                .or(row.sub_view_mode)
+                .unwrap_or(ViewMode::Article);
+            let thread_root_id = if row.thread_parent_id.is_some() {
+                Some(resolve_thread_root(&row.id, &parent_map))
+            } else {
+                None
+            };
+            DocumentStreamItem {
+                id: row.id,
+                source_id: row.source_id,
+                source_title: row.source_title,
+                kind: row.kind,
+                effective_view_mode,
+                canonical_url: row.canonical_url,
+                title: row.title,
+                author: row.author,
+                summary: row.summary,
+                has_extracted_content: row.has_extracted_content,
+                published_at: row.published_at,
+                created_at: row.created_at,
+                state: row.state,
+                attachments: row.attachments,
+                thread_parent_id: row.thread_parent_id,
+                thread_root_id,
+                story_cluster,
+                rerank_score: rerank_score.filter(|v| v.is_finite()),
+            }
+        };
+
+        if query.sort_mode == StreamSortMode::Chronological {
+            let mut clustered: Vec<(String, Option<StoryClusterSummary>)> =
+                if query.collapse_stories {
+                    cluster_cross_source_stories(&rankables)
+                        .into_iter()
+                        .map(|c| (c.lead_id, c.cluster))
+                        .collect()
+                } else {
+                    rankables.into_iter().map(|r| (r.id, None)).collect()
+                };
+
+            if query.collapse_stories {
+                if let Some(ref cur) = query.cursor {
+                    clustered.retain(|(lead_id, _)| {
+                        row_by_id.get(lead_id).is_some_and(|row| {
+                            (row.published_at, row.id.as_str())
+                                < (cur.published_at, cur.document_id.as_str())
+                        })
+                    });
+                }
+            }
+
+            let exceeded_page_limit = clustered.len() > limit;
+            let mut items = Vec::with_capacity(clustered.len().min(limit));
+            for (lead_id, cluster) in clustered.into_iter().take(limit) {
+                if let Some(row) = row_by_id.remove(&lead_id) {
+                    items.push(to_stream_item(row, cluster, None));
+                }
+            }
+            let next_cursor = if exceeded_page_limit {
+                items.last().map(|last| StreamCursor {
+                    published_at: last.published_at,
+                    document_id: last.id.clone(),
+                    offset: None,
+                })
+            } else if query.collapse_stories && older_cap_hit {
+                oldest_fetched_key.map(|(published_at, document_id)| StreamCursor {
+                    published_at,
+                    document_id,
+                    offset: None,
+                })
+            } else {
+                None
+            };
+
+            return Ok(DocumentStreamPage {
+                items,
+                next_cursor,
+                total_matching,
+                head_seq,
+            });
+        }
+
+        // StreamSortMode::AntiBubble
+        let (lead_rankables, mut cluster_by_lead): (
+            Vec<RankableDocument>,
+            HashMap<String, Option<StoryClusterSummary>>,
+        ) = if query.collapse_stories {
+            let clustered = cluster_cross_source_stories(&rankables);
+            let rank_map: HashMap<&str, &RankableDocument> =
+                rankables.iter().map(|r| (r.id.as_str(), r)).collect();
+            let mut leads = Vec::with_capacity(clustered.len());
+            let mut cmap = HashMap::with_capacity(clustered.len());
+            for entry in clustered {
+                if let Some(rdoc) = rank_map.get(entry.lead_id.as_str()) {
+                    leads.push((*rdoc).clone());
+                    cmap.insert(entry.lead_id, entry.cluster);
+                }
+            }
+            (leads, cmap)
+        } else {
+            (rankables, HashMap::new())
+        };
+
+        let scored = rerank_anti_bubble(&lead_rankables, &starred_rows, now);
+        let offset = query
+            .cursor
+            .as_ref()
+            .and_then(|c| c.offset)
+            .unwrap_or(0)
+            .min(1000) as usize;
+        let has_more = scored.len() > offset.saturating_add(limit);
+
+        let mut items = Vec::with_capacity(limit);
+        for (doc_id, score) in scored.into_iter().skip(offset).take(limit) {
+            if let Some(row) = row_by_id.remove(&doc_id) {
+                let cluster = cluster_by_lead.remove(&doc_id).flatten();
+                items.push(to_stream_item(row, cluster, Some(score)));
+            }
+        }
+        let next_cursor = if has_more && !items.is_empty() {
+            let last = items.last().unwrap();
+            let next_off = (offset + items.len()).min(1000) as u32;
+            Some(StreamCursor {
+                published_at: last.published_at,
+                document_id: last.id.clone(),
+                offset: Some(next_off),
+            })
+        } else {
+            None
+        };
+
+        Ok(DocumentStreamPage {
+            items,
+            next_cursor,
+            total_matching,
+            head_seq,
         })
     }
 
@@ -871,9 +1871,12 @@ impl UserStore {
                         d.summary, d.content_html, d.plain_text, d.has_extracted_content,
                         d.published_at, d.created_at,
                         COALESCE(s.is_read, 0), COALESCE(s.is_starred, 0),
-                        s.read_later_at, s.progress_observed_at, s.cursor_json
+                        s.read_later_at, s.progress_observed_at, s.cursor_json,
+                        COALESCE(d.attachments_json, '[]'), d.thread_parent_id,
+                        v.view_mode
                  FROM documents d
                  LEFT JOIN document_states s ON s.document_id = d.id
+                 LEFT JOIN document_view_overrides v ON v.document_id = d.id
                  WHERE d.id = ?1",
                 [document_id],
                 |r| {
@@ -895,6 +1898,9 @@ impl UserStore {
                         r.get::<_, Option<i64>>(14)?,
                         r.get::<_, Option<i64>>(15)?,
                         r.get::<_, Option<String>>(16)?,
+                        r.get::<_, String>(17)?,
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<String>>(19)?,
                     ))
                 },
             )
@@ -918,15 +1924,31 @@ impl UserStore {
             read_later_at,
             progress_observed_at,
             cursor_json,
+            attachments_json,
+            thread_parent_id,
+            view_mode_raw,
         )) = row
         else {
             return Ok(None);
         };
 
         let cursor: Option<ReadingCursor> = match cursor_json {
-            Some(raw) => Some(serde_json::from_str(&raw)?),
+            Some(raw) => serde_json::from_str(&raw).ok(),
             None => None,
         };
+        let parsed_atts: Vec<MediaAttachment> =
+            serde_json::from_str(&attachments_json).unwrap_or_default();
+        let attachments = if parsed_atts.is_empty() {
+            None
+        } else {
+            Some(parsed_atts)
+        };
+        let thread_root_id = if thread_parent_id.is_some() {
+            Some(resolve_thread_root_on_conn(&conn, &id))
+        } else {
+            None
+        };
+        let view_mode_override = view_mode_raw.as_deref().map(ViewMode::parse);
 
         let coordinates = conn
             .query_row(
@@ -974,6 +1996,10 @@ impl UserStore {
                 cursor,
             },
             coordinates,
+            attachments,
+            thread_parent_id,
+            thread_root_id,
+            view_mode_override,
         }))
     }
 
@@ -1043,12 +2069,14 @@ impl UserStore {
         let mut stmt = conn.prepare(
             "SELECT s.id, s.kind, s.title, s.site_url, s.feed_url,
                     f.fetched_url, f.etag, f.last_modified, f.backoff_until,
-                    COALESCE(f.consecutive_failures, 0)
+                    COALESCE(f.consecutive_failures, 0),
+                    cr.rule_json
              FROM sources s
              LEFT JOIN source_fetch_states f ON f.source_id = s.id
+             LEFT JOIN source_capture_rules cr ON cr.source_id = s.id
              WHERE s.feed_url IS NOT NULL
                AND TRIM(s.feed_url) != ''
-               AND s.kind IN ('rss', 'atom', 'json_feed')
+               AND s.kind IN ('rss', 'atom', 'json_feed', 'web_capture')
                AND EXISTS (
                    SELECT 1 FROM subscriptions sub
                    WHERE sub.source_id = s.id AND sub.is_paused = 0
@@ -1063,6 +2091,8 @@ impl UserStore {
             let kind_str: String = r.get(1)?;
             let feed_url: String = r.get(4)?;
             let fetched_url: Option<String> = r.get(5)?;
+            let rule_json: Option<String> = r.get(10)?;
+            let capture_rule = rule_json.and_then(|raw| serde_json::from_str(&raw).ok());
             let same_url = fetched_url.as_deref() == Some(feed_url.as_str());
             Ok(ScheduledFeedTarget {
                 source_id: r.get(0)?,
@@ -1070,6 +2100,7 @@ impl UserStore {
                 title: r.get(2)?,
                 site_url: r.get(3)?,
                 feed_url,
+                capture_rule,
                 etag: if same_url { r.get(6)? } else { None },
                 last_modified: if same_url { r.get(7)? } else { None },
                 backoff_until: if same_url { r.get(8)? } else { None },
@@ -1097,12 +2128,14 @@ impl UserStore {
                     EXISTS (
                         SELECT 1 FROM subscriptions sub
                         WHERE sub.source_id = s.id AND sub.is_paused = 0
-                    )
+                    ),
+                    cr.rule_json
              FROM sources s
              LEFT JOIN source_fetch_states f ON f.source_id = s.id
+             LEFT JOIN source_capture_rules cr ON cr.source_id = s.id
              WHERE s.feed_url IS NOT NULL
                AND TRIM(s.feed_url) != ''
-               AND s.kind IN ('rss', 'atom', 'json_feed')
+               AND s.kind IN ('rss', 'atom', 'json_feed', 'web_capture')
              ORDER BY s.title ASC",
         )?;
 
@@ -1126,6 +2159,7 @@ impl UserStore {
             let backoff_until: Option<i64> = r.get(8)?;
             let consecutive_failures = r.get::<_, i64>(9)?.max(0) as u32;
             let has_active_sub: bool = r.get(10)?;
+            let rule_json: Option<String> = r.get(11)?;
             Ok((
                 source_id,
                 kind_str,
@@ -1138,6 +2172,7 @@ impl UserStore {
                 backoff_until,
                 consecutive_failures,
                 has_active_sub,
+                rule_json,
             ))
         })?;
 
@@ -1155,6 +2190,7 @@ impl UserStore {
                 backoff_until,
                 consecutive_failures,
                 has_active_sub,
+                rule_json,
             ) = row?;
 
             if let Some(ref wanted) = explicit_set {
@@ -1166,12 +2202,14 @@ impl UserStore {
             }
 
             let same_url = !force && fetched_url.as_deref() == Some(feed_url.as_str());
+            let capture_rule = rule_json.and_then(|raw| serde_json::from_str(&raw).ok());
             targets.push(ScheduledFeedTarget {
                 source_id,
                 kind: SourceKind::parse(&kind_str),
                 title,
                 site_url,
                 feed_url,
+                capture_rule,
                 etag: if same_url { raw_etag } else { None },
                 last_modified: if same_url { raw_lm } else { None },
                 backoff_until: if same_url { backoff_until } else { None },
@@ -1186,6 +2224,7 @@ impl UserStore {
     /// deduplicates parsed entries against `documents.feed_content_hash`, commits only genuinely
     /// new/updated `DomainCommand`s, and updates `source_fetch_states` validators in ONE transaction.
     pub fn commit_feed_poll_success(&self, params: CommitFeedPollSuccess<'_>) -> LumiResult<usize> {
+        let compiled_rules = CompiledFilterRuleSet::compile(&self.list_filter_rules()?);
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -1218,7 +2257,11 @@ impl UserStore {
 
         let mut commands: Vec<DomainCommand> = Vec::new();
         let cur_kind = SourceKind::parse(&cur_kind_str);
-        let next_kind = params.detected_kind.unwrap_or(cur_kind);
+        let next_kind = if cur_kind == SourceKind::WebCapture {
+            SourceKind::WebCapture
+        } else {
+            params.detected_kind.unwrap_or(cur_kind)
+        };
         let should_upgrade_title = params
             .discovered_title
             .map(str::trim)
@@ -1244,6 +2287,17 @@ impl UserStore {
             });
         }
 
+        let primary_folder: Option<String> = tx
+            .query_row(
+                "SELECT folder FROM subscriptions
+                 WHERE source_id = ?1
+                 ORDER BY sort_order ASC, created_at ASC
+                 LIMIT 1",
+                [params.source_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
         for cand in params.candidates {
             let existing_hash: Option<Option<String>> = tx
                 .query_row(
@@ -1253,6 +2307,7 @@ impl UserStore {
                 )
                 .optional()?;
 
+            let is_first_ingest = existing_hash.is_none();
             if let Some(Some(prev_hash)) = existing_hash {
                 if prev_hash == cand.feed_content_hash {
                     continue;
@@ -1270,7 +2325,37 @@ impl UserStore {
                 content_html: cand.content_html.clone(),
                 plain_text: cand.plain_text.clone(),
                 published_at: cand.published_at,
+                published_at_estimated: if cand.published_at_estimated {
+                    Some(true)
+                } else {
+                    None
+                },
+                attachments: if cand.attachments.is_empty() {
+                    None
+                } else {
+                    Some(cand.attachments.clone())
+                },
+                thread_parent_id: cand.thread_parent_id.clone(),
             });
+
+            // Gate 1 H5: Evaluate IF-THEN filter rules ONLY on initial local ingest of a new
+            // document so later feed content updates never overwrite user's explicit read state.
+            if is_first_ingest && !compiled_rules.is_empty() {
+                let rule_cmds = plan_ingest_rule_commands(
+                    &compiled_rules,
+                    &RuleEvalContext {
+                        document_id: &cand.id,
+                        source_id: Some(params.source_id),
+                        folder: primary_folder.as_deref(),
+                        canonical_url: cand.canonical_url.as_deref(),
+                        title: &cand.title,
+                        summary: &cand.summary,
+                        plain_text: &cand.plain_text,
+                        author: cand.author.as_deref(),
+                    },
+                );
+                commands.extend(rule_cmds);
+            }
         }
 
         let mut ingested_count = 0usize;
@@ -1420,7 +2505,12 @@ impl UserStore {
                 ))
             };
 
-        let truncated_err: String = error_msg.chars().take(500).collect();
+        let safe_err_msg = if code == ErrorCode::SsrfBlocked {
+            PUBLIC_SSRF_BLOCKED_MESSAGE
+        } else {
+            error_msg
+        };
+        let truncated_err: String = safe_err_msg.chars().take(500).collect();
         tx.execute(
             "INSERT INTO source_fetch_states
                 (source_id, fetched_url, backoff_until, consecutive_failures,
@@ -1593,9 +2683,32 @@ impl UserStore {
         new_pulled_seq: i64,
         now: i64,
     ) -> LumiResult<usize> {
+        self.apply_pulled_batch_with_raw_and_advance_cursor(
+            peer_key,
+            remote_epoch,
+            remote_head_seq,
+            incoming,
+            None,
+            new_pulled_seq,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pulled_batch_with_raw_and_advance_cursor(
+        &self,
+        peer_key: &str,
+        remote_epoch: &str,
+        remote_head_seq: i64,
+        incoming: &[DomainEvent],
+        raw_commands: Option<&BTreeMap<String, String>>,
+        new_pulled_seq: i64,
+        now: i64,
+    ) -> LumiResult<usize> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (accepted, rejected) = apply_remote_batch_in_tx(&tx, Some(peer_key), incoming, now)?;
+        let (accepted, rejected) =
+            apply_remote_batch_in_tx(&tx, Some(peer_key), incoming, raw_commands)?;
         let rejection_warning = if rejected.is_empty() {
             None
         } else {
@@ -1731,7 +2844,13 @@ fn append_commands_in_tx(
 ) -> LumiResult<Vec<DomainEvent>> {
     let last_hlc: Option<i64> =
         tx.query_row("SELECT MAX(hlc_ts) FROM domain_events", [], |r| r.get(0))?;
-    let mut hlc = now_ms().max(last_hlc.unwrap_or(0));
+    let now = now_ms();
+    // Gate 2 M1: clamp far-future peer timestamps ONLY when advancing our local clock, never
+    // rewriting stored remote event timestamps so all replicas agree on exact `(hlc_ts, event_id)`.
+    let clamped_last = last_hlc
+        .unwrap_or(0)
+        .min(now.saturating_add(MAX_HLC_FUTURE_DRIFT_MS));
+    let mut hlc = now.max(clamped_last);
     let mut applied_events = Vec::with_capacity(commands.len());
 
     for cmd in commands {
@@ -1743,17 +2862,18 @@ fn append_commands_in_tx(
                     canonical_url,
                     content_html,
                     plain_text,
+                    attachments,
+                    thread_parent_id,
                     ..
                 } => {
-                    let mut h = Sha256::new();
-                    h.update(title.as_bytes());
-                    h.update(b"\0");
-                    h.update(canonical_url.as_deref().unwrap_or("").as_bytes());
-                    h.update(b"\0");
-                    h.update(content_html.as_bytes());
-                    h.update(b"\0");
-                    h.update(plain_text.as_bytes());
-                    let chash = hex::encode(h.finalize());
+                    let chash = crate::feed::compute_feed_content_hash_v2(
+                        title,
+                        canonical_url.as_deref(),
+                        content_html,
+                        plain_text,
+                        attachments.as_deref().unwrap_or(&[]),
+                        thread_parent_id.as_deref(),
+                    );
                     deterministic_ingest_event_id(id, &chash)
                 }
                 _ => Uuid::now_v7().to_string(),
@@ -1801,11 +2921,10 @@ fn apply_remote_batch_in_tx(
     tx: &Transaction<'_>,
     origin_peer: Option<&str>,
     incoming: &[DomainEvent],
-    now: i64,
+    raw_commands: Option<&BTreeMap<String, String>>,
 ) -> LumiResult<(usize, Vec<SyncRejectedEvent>)> {
     let mut accepted = 0usize;
     let mut rejected = Vec::new();
-    let max_allowed_hlc = now.saturating_add(MAX_HLC_FUTURE_DRIFT_MS);
 
     for ev in incoming {
         let ev_id = ev.event_id.trim();
@@ -1818,10 +2937,9 @@ fn apply_remote_batch_in_tx(
             continue;
         }
 
-        // Clamp excessive future HLC clock skew rather than dropping user events: this prevents
-        // a fast peer clock (e.g. 2099) from poisoning local monotonic HLC while ensuring zero
-        // user annotations, subscriptions, or read states are ever silently lost on clock drift.
-        let effective_hlc = ev.hlc_ts.min(max_allowed_hlc);
+        // Gate 2 M1: preserve the exact `ev.hlc_ts` emitted by the origin peer so LWW `(hlc_ts, event_id)`
+        // resolves identically across every device without per-receiver clamp divergence.
+        let verbatim_hlc = ev.hlc_ts;
 
         let exists: Option<i64> = tx
             .query_row(
@@ -1838,13 +2956,49 @@ fn apply_remote_batch_in_tx(
         // never poisons an entire sync batch.
         tx.execute_batch("SAVEPOINT sp_remote_event;")?;
         let step_res: LumiResult<()> = (|| {
-            let cmd_json = serde_json::to_string(&ev.command)?;
+            // Gate 2 M7 & Medium 3: verify any supplied raw JSON command payload parses to the exact
+            // same `DomainCommand` as `ev.command` before storing and applying, guaranteeing Invariant 2
+            // (100% agreement between live projections and `rebuild_projections()`) while preserving
+            // unknown future M3+ ops/fields verbatim.
+            let (cmd_json, effective_cmd) = match raw_commands.and_then(|map| map.get(ev_id)) {
+                Some(raw) => {
+                    if raw.len() > MAX_SYNC_BATCH_BYTES {
+                        return Err(LumiError::new(
+                            ErrorCode::ValidationFailed,
+                            "raw_commands entry exceeds maximum sync batch size",
+                        ));
+                    }
+                    let val: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+                        LumiError::new(
+                            ErrorCode::ValidationFailed,
+                            "raw_commands entry must be valid JSON",
+                        )
+                    })?;
+                    if !val.is_object() {
+                        return Err(LumiError::new(
+                            ErrorCode::ValidationFailed,
+                            "raw_commands entry must be a JSON object",
+                        ));
+                    }
+                    let parsed_from_raw = serde_json::from_str::<DomainCommand>(raw)
+                        .unwrap_or(DomainCommand::Unknown);
+                    if serde_json::to_value(&parsed_from_raw)? != serde_json::to_value(&ev.command)?
+                    {
+                        return Err(LumiError::new(
+                            ErrorCode::ValidationFailed,
+                            "raw_commands entry does not match event command",
+                        ));
+                    }
+                    (raw.clone(), parsed_from_raw)
+                }
+                None => (serde_json::to_string(&ev.command)?, ev.command.clone()),
+            };
             tx.execute(
                 "INSERT INTO domain_events (event_id, hlc_ts, actor, command_json, origin_peer)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     ev_id,
-                    effective_hlc,
+                    verbatim_hlc,
                     ev.actor.as_str(),
                     cmd_json,
                     origin_peer
@@ -1854,9 +3008,9 @@ fn apply_remote_batch_in_tx(
             let stored = DomainEvent {
                 seq: local_seq,
                 event_id: ev_id.to_string(),
-                hlc_ts: effective_hlc,
+                hlc_ts: verbatim_hlc,
                 actor: ev.actor,
-                command: ev.command.clone(),
+                command: effective_cmd,
             };
             apply_event(tx, &stored)?;
             Ok(())
@@ -1888,16 +3042,20 @@ fn is_tombstoned_after(
     entity_kind: &str,
     entity_id: &str,
     event_hlc: i64,
+    event_id: &str,
 ) -> LumiResult<bool> {
-    let deleted_hlc: Option<i64> = tx
+    let row: Option<(i64, String)> = tx
         .query_row(
-            "SELECT deleted_hlc FROM deleted_tombstones
+            "SELECT deleted_hlc, COALESCE(deleted_event_id, '')
+             FROM deleted_tombstones
              WHERE entity_kind = ?1 AND entity_id = ?2",
             params![entity_kind, entity_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(deleted_hlc.is_some_and(|d_hlc| d_hlc > event_hlc))
+    Ok(row.is_some_and(|(d_hlc, d_eid)| {
+        d_hlc > event_hlc || (d_hlc == event_hlc && d_eid.as_str() > event_id)
+    }))
 }
 
 fn record_tombstone(
@@ -1905,13 +3063,18 @@ fn record_tombstone(
     entity_kind: &str,
     entity_id: &str,
     event_hlc: i64,
+    event_id: &str,
 ) -> LumiResult<()> {
     tx.execute(
-        "INSERT INTO deleted_tombstones (entity_kind, entity_id, deleted_hlc)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO deleted_tombstones (entity_kind, entity_id, deleted_hlc, deleted_event_id)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
-            deleted_hlc = MAX(deleted_tombstones.deleted_hlc, excluded.deleted_hlc)",
-        params![entity_kind, entity_id, event_hlc],
+            deleted_hlc = excluded.deleted_hlc,
+            deleted_event_id = excluded.deleted_event_id
+         WHERE excluded.deleted_hlc > deleted_tombstones.deleted_hlc
+            OR (excluded.deleted_hlc = deleted_tombstones.deleted_hlc
+                AND excluded.deleted_event_id >= deleted_tombstones.deleted_event_id)",
+        params![entity_kind, entity_id, event_hlc, event_id],
     )?;
     Ok(())
 }
@@ -1921,17 +3084,302 @@ fn clear_tombstone_if_older_or_equal(
     entity_kind: &str,
     entity_id: &str,
     event_hlc: i64,
+    event_id: &str,
 ) -> LumiResult<()> {
     tx.execute(
         "DELETE FROM deleted_tombstones
-         WHERE entity_kind = ?1 AND entity_id = ?2 AND deleted_hlc <= ?3",
-        params![entity_kind, entity_id, event_hlc],
+         WHERE entity_kind = ?1
+           AND entity_id = ?2
+           AND (deleted_hlc < ?3 OR (deleted_hlc = ?3 AND deleted_event_id <= ?4))",
+        params![entity_kind, entity_id, event_hlc, event_id],
     )?;
     Ok(())
 }
 
+fn sanitize_incoming_attachments(raw: Option<&[MediaAttachment]>) -> Vec<MediaAttachment> {
+    const MAX_ATTACHMENTS_PER_DOC: usize = 32;
+    let Some(items) = raw else {
+        return Vec::new();
+    };
+    let mut clean = Vec::new();
+    for item in items.iter().take(MAX_ATTACHMENTS_PER_DOC * 2) {
+        if clean.len() >= MAX_ATTACHMENTS_PER_DOC {
+            break;
+        }
+        let Some(url) = crate::feed::sanitize_media_url(&item.url, None) else {
+            continue;
+        };
+        let thumbnail_url = item
+            .thumbnail_url
+            .as_deref()
+            .and_then(|u| crate::feed::sanitize_media_url(u, None));
+        let title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(512).collect::<String>());
+        let mime_type = item
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+        let byte_length = item.byte_length.map(|b| b.min(9_007_199_254_740_991));
+        let width = item.width.map(|w| w.min(16_384));
+        let height = item.height.map(|h| h.min(16_384));
+        clean.push(MediaAttachment {
+            url,
+            mime_type,
+            kind: item.kind,
+            title,
+            duration_secs: item.duration_secs,
+            byte_length,
+            width,
+            height,
+            thumbnail_url,
+        });
+    }
+    clean
+}
+
+fn resolve_thread_root(doc_id: &str, parent_map: &HashMap<String, String>) -> String {
+    const MAX_THREAD_DEPTH: usize = 32;
+    let mut cur = doc_id;
+    let mut visited: Vec<&str> = Vec::with_capacity(8);
+    for _ in 0..MAX_THREAD_DEPTH {
+        visited.push(cur);
+        let Some(parent) = parent_map.get(cur) else {
+            break;
+        };
+        if parent.is_empty() || visited.contains(&parent.as_str()) {
+            break;
+        }
+        cur = parent.as_str();
+    }
+    cur.to_string()
+}
+
+fn resolve_thread_root_on_conn(conn: &Connection, doc_id: &str) -> String {
+    const MAX_THREAD_DEPTH: usize = 32;
+    let mut cur = doc_id.to_string();
+    let mut visited: Vec<String> = Vec::with_capacity(8);
+    for _ in 0..MAX_THREAD_DEPTH {
+        visited.push(cur.clone());
+        let parent: Option<Option<String>> = conn
+            .query_row(
+                "SELECT thread_parent_id FROM documents WHERE id = ?1",
+                [&cur],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(Some(pid)) = parent else {
+            break;
+        };
+        if pid.is_empty() || visited.iter().any(|v| v == &pid) {
+            break;
+        }
+        cur = pid;
+    }
+    cur
+}
+
+fn read_capture_rules_on_conn(conn: &Connection) -> LumiResult<Vec<SourceCaptureRuleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_id, rule_json, catalog_id, updated_at
+         FROM source_capture_rules ORDER BY source_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (source_id, rule_json, catalog_id, updated_at) = row?;
+        if let Ok(rule) = serde_json::from_str::<SiteCaptureRule>(&rule_json) {
+            out.push(SourceCaptureRuleRecord {
+                source_id,
+                rule,
+                catalog_id,
+                updated_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredFilterRulePayload {
+    pub scope: crate::models::FilterScope,
+    pub match_mode: crate::models::FilterMatchMode,
+    pub conditions: Vec<crate::models::FilterCondition>,
+    pub actions: crate::models::FilterRuleActions,
+}
+
+fn read_filter_rules_on_conn(conn: &Connection) -> LumiResult<Vec<FilterRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, enabled, priority, rule_json, validation_state, invalid_reason,
+                created_at, updated_at
+         FROM filter_rules
+         ORDER BY priority DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? != 0,
+            r.get::<_, i32>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            name,
+            enabled,
+            priority,
+            rule_json,
+            val_str,
+            invalid_reason,
+            created_at,
+            updated_at,
+        ) = row?;
+        if let Ok(payload) = serde_json::from_str::<StoredFilterRulePayload>(&rule_json) {
+            out.push(FilterRule {
+                id,
+                name,
+                enabled,
+                priority,
+                scope: payload.scope,
+                match_mode: payload.match_mode,
+                conditions: payload.conditions,
+                actions: payload.actions,
+                validation_state: RuleValidationState::parse(&val_str),
+                invalid_reason,
+                created_at,
+                updated_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn validate_stored_filter_rule_nonfatal(
+    name: &str,
+    scope: &crate::models::FilterScope,
+    conditions: &[crate::models::FilterCondition],
+    actions: &crate::models::FilterRuleActions,
+) -> (RuleValidationState, Option<String>) {
+    match validate_filter_rule_input(name, scope, conditions, actions) {
+        Ok(()) => (RuleValidationState::Valid, None),
+        Err(err) => (RuleValidationState::Invalid, Some(err.to_string())),
+    }
+}
+
+fn sanitize_http_url_opt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn apply_stored_extracted_content_if_present(
+    tx: &Transaction<'_>,
+    document_id: &str,
+) -> LumiResult<()> {
+    type StoredExtractionRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let stored: Option<StoredExtractionRow> = tx
+        .query_row(
+            "SELECT title, author, summary, content_html, plain_text
+             FROM document_extracted_contents WHERE document_id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((ext_title, ext_author, ext_summary, ext_html, ext_plain)) = stored else {
+        return Ok(());
+    };
+    let cur: Option<(String, String)> = tx
+        .query_row(
+            "SELECT title, summary FROM documents WHERE id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((cur_title, cur_summary)) = cur else {
+        return Ok(());
+    };
+    let next_title = ext_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cur_title.as_str());
+    let next_summary = ext_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cur_summary.as_str());
+    let simhash_i64 = compute_document_simhash(next_title, &ext_plain) as i64;
+    tx.execute(
+        "UPDATE documents
+         SET title = ?2,
+             author = COALESCE(?3, author),
+             summary = ?4,
+             content_html = ?5,
+             plain_text = ?6,
+             has_extracted_content = 1,
+             simhash = ?7
+         WHERE id = ?1",
+        params![
+            document_id,
+            next_title,
+            ext_author,
+            next_summary,
+            ext_html,
+            ext_plain,
+            simhash_i64
+        ],
+    )?;
+    update_coordinates_and_reanchor_annotations(
+        tx,
+        document_id,
+        next_title,
+        next_summary,
+        &ext_plain,
+    )?;
+    Ok(())
+}
+
+fn hlc_wins(incoming_ts: i64, incoming_eid: &str, cur_ts: i64, cur_eid: &str) -> bool {
+    incoming_ts > cur_ts || (incoming_ts == cur_ts && incoming_eid >= cur_eid)
+}
+
 fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
     let ts = ev.hlc_ts;
+    let eid = ev.event_id.as_str();
     match &ev.command {
         DomainCommand::UpsertSource {
             id,
@@ -1947,16 +3395,80 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 ));
             }
             tx.execute(
-                "INSERT INTO sources (id, kind, title, site_url, feed_url, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                "INSERT INTO sources
+                    (id, kind, title, site_url, feed_url, created_at, updated_at, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
-                    kind = excluded.kind,
-                    title = excluded.title,
-                    site_url = COALESCE(excluded.site_url, sources.site_url),
-                    feed_url = COALESCE(excluded.feed_url, sources.feed_url),
-                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= sources.updated_at",
-                params![id, kind.as_str(), title.trim(), site_url, feed_url, ts],
+                    created_at = MIN(sources.created_at, excluded.created_at),
+                    kind = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN excluded.kind ELSE sources.kind END,
+                    title = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN excluded.title ELSE sources.title END,
+                    site_url = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN COALESCE(excluded.site_url, sources.site_url)
+                        ELSE COALESCE(sources.site_url, excluded.site_url) END,
+                    feed_url = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN COALESCE(excluded.feed_url, sources.feed_url)
+                        ELSE COALESCE(sources.feed_url, excluded.feed_url) END,
+                    updated_event_id = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN excluded.updated_event_id ELSE sources.updated_event_id END,
+                    updated_at = CASE
+                        WHEN excluded.updated_at > sources.updated_at
+                          OR (excluded.updated_at = sources.updated_at AND excluded.updated_event_id >= sources.updated_event_id)
+                        THEN excluded.updated_at ELSE sources.updated_at END",
+                params![id, kind.as_str(), title.trim(), site_url, feed_url, ts, eid],
+            )?;
+        }
+        DomainCommand::UpsertSourceCaptureRule {
+            source_id,
+            rule,
+            catalog_id,
+        } => {
+            let sid = source_id.trim();
+            if sid.is_empty() {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "source_capture_rule", sid, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "source_capture_rule", sid, ts, eid)?;
+            let rule_json = serde_json::to_string(rule)?;
+            tx.execute(
+                "INSERT INTO source_capture_rules
+                    (source_id, rule_json, catalog_id, updated_at, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(source_id) DO UPDATE SET
+                    rule_json = excluded.rule_json,
+                    catalog_id = excluded.catalog_id,
+                    updated_at = excluded.updated_at,
+                    updated_event_id = excluded.updated_event_id
+                 WHERE excluded.updated_at > source_capture_rules.updated_at
+                    OR (excluded.updated_at = source_capture_rules.updated_at
+                        AND excluded.updated_event_id >= source_capture_rules.updated_event_id)",
+                params![sid, rule_json, catalog_id, ts, eid],
+            )?;
+        }
+        DomainCommand::DeleteSourceCaptureRule { source_id } => {
+            let sid = source_id.trim();
+            if sid.is_empty() {
+                return Ok(());
+            }
+            record_tombstone(tx, "source_capture_rule", sid, ts, eid)?;
+            tx.execute(
+                "DELETE FROM source_capture_rules
+                 WHERE source_id = ?1
+                   AND (updated_at < ?2 OR (updated_at = ?2 AND updated_event_id <= ?3))",
+                params![sid, ts, eid],
             )?;
         }
         DomainCommand::UpsertSubscription {
@@ -1969,23 +3481,49 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             is_paused,
             sort_order,
         } => {
-            if is_tombstoned_after(tx, "subscription", id, ts)? {
+            if is_tombstoned_after(tx, "subscription", id, ts, eid)? {
                 return Ok(());
             }
-            clear_tombstone_if_older_or_equal(tx, "subscription", id, ts)?;
+            clear_tombstone_if_older_or_equal(tx, "subscription", id, ts, eid)?;
             tx.execute(
                 "INSERT INTO subscriptions
-                    (id, source_id, folder, title_override, view_mode, is_muted, is_paused, sort_order, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                    (id, source_id, folder, title_override, view_mode, is_muted, is_paused, sort_order,
+                     created_at, updated_at, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
-                    folder = excluded.folder,
-                    title_override = excluded.title_override,
-                    view_mode = excluded.view_mode,
-                    is_muted = excluded.is_muted,
-                    is_paused = excluded.is_paused,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= subscriptions.updated_at",
+                    created_at = MIN(subscriptions.created_at, excluded.created_at),
+                    folder = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.folder ELSE subscriptions.folder END,
+                    title_override = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.title_override ELSE subscriptions.title_override END,
+                    view_mode = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.view_mode ELSE subscriptions.view_mode END,
+                    is_muted = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.is_muted ELSE subscriptions.is_muted END,
+                    is_paused = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.is_paused ELSE subscriptions.is_paused END,
+                    sort_order = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.sort_order ELSE subscriptions.sort_order END,
+                    updated_event_id = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.updated_event_id ELSE subscriptions.updated_event_id END,
+                    updated_at = CASE
+                        WHEN excluded.updated_at > subscriptions.updated_at
+                          OR (excluded.updated_at = subscriptions.updated_at AND excluded.updated_event_id >= subscriptions.updated_event_id)
+                        THEN excluded.updated_at ELSE subscriptions.updated_at END",
                 params![
                     id,
                     source_id,
@@ -1995,15 +3533,18 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     i64::from(*is_muted),
                     i64::from(*is_paused),
                     sort_order,
-                    ts
+                    ts,
+                    eid
                 ],
             )?;
         }
         DomainCommand::RemoveSubscription { id } => {
-            record_tombstone(tx, "subscription", id, ts)?;
+            record_tombstone(tx, "subscription", id, ts, eid)?;
             tx.execute(
-                "DELETE FROM subscriptions WHERE id = ?1 AND updated_at <= ?2",
-                params![id, ts],
+                "DELETE FROM subscriptions
+                 WHERE id = ?1
+                   AND (updated_at < ?2 OR (updated_at = ?2 AND updated_event_id <= ?3))",
+                params![id, ts, eid],
             )?;
         }
         DomainCommand::IngestDocument {
@@ -2017,67 +3558,180 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             content_html,
             plain_text,
             published_at,
+            published_at_estimated,
+            attachments,
+            thread_parent_id,
         } => {
-            let computed_hash = crate::feed::compute_feed_content_hash(
+            let clean_canonical = sanitize_http_url_opt(canonical_url.as_deref());
+            let clean_atts = sanitize_incoming_attachments(attachments.as_deref());
+            let clean_thread_parent = thread_parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .map(ToString::to_string);
+            let computed_hash = crate::feed::compute_feed_content_hash_v2(
                 title,
-                canonical_url.as_deref(),
+                clean_canonical.as_deref(),
                 content_html,
                 plain_text,
+                &clean_atts,
+                clean_thread_parent.as_deref(),
             );
-            let existing: Option<(String, i64, i64, String, String)> = tx
+            let atts_json = serde_json::to_string(&clean_atts)?;
+            let is_estimated = published_at_estimated.unwrap_or(false);
+
+            let is_promoted: bool = tx
                 .query_row(
-                    "SELECT kind, has_extracted_content, COALESCE(ingest_hlc, 0), summary, plain_text
+                    "SELECT 1 FROM document_library_promotions WHERE document_id = ?1",
+                    [id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let effective_kind_str = if is_promoted || *kind == DocumentKind::LibraryItem {
+                DocumentKind::LibraryItem.as_str()
+            } else {
+                kind.as_str()
+            };
+
+            type ExistingDocRow = (String, i64, i64, String, String, String, i64, i64);
+            let existing: Option<ExistingDocRow> = tx
+                .query_row(
+                    "SELECT kind, has_extracted_content, COALESCE(ingest_hlc, 0),
+                            COALESCE(ingest_event_id, ''), summary, plain_text,
+                            published_at, COALESCE(published_at_estimated, 0)
                      FROM documents WHERE id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
                 )
                 .optional()?;
 
-            if existing
-                .as_ref()
-                .is_some_and(|(_, _, cur_hlc, _, _)| *cur_hlc > ts)
-            {
-                return Ok(());
+            let (effective_pub, effective_estimated) =
+                if let Some((_, _, _, _, _, _, prev_pub, prev_est)) = &existing {
+                    let prev_is_est = *prev_est != 0;
+                    match (prev_is_est, is_estimated) {
+                        (true, true) => ((*prev_pub).min(*published_at), true),
+                        (true, false) => (*published_at, false),
+                        (false, true) => (*prev_pub, false),
+                        (false, false) => {
+                            if existing
+                                .as_ref()
+                                .is_some_and(|(_, _, cur_hlc, cur_eid, ..)| {
+                                    hlc_wins(ts, eid, *cur_hlc, cur_eid)
+                                })
+                            {
+                                (*published_at, false)
+                            } else {
+                                (*prev_pub, false)
+                            }
+                        }
+                    }
+                } else {
+                    (*published_at, is_estimated)
+                };
+
+            if let Some((ref cur_k, _, cur_hlc, ref cur_eid, ..)) = existing {
+                if !hlc_wins(ts, eid, cur_hlc, cur_eid) {
+                    let merged_kind =
+                        if cur_k == "library_item" || effective_kind_str == "library_item" {
+                            "library_item"
+                        } else {
+                            cur_k.as_str()
+                        };
+                    tx.execute(
+                        "UPDATE documents
+                         SET created_at = MIN(created_at, ?2),
+                             kind = ?3,
+                             published_at = ?4,
+                             published_at_estimated = ?5,
+                             author = COALESCE(author, ?6),
+                             canonical_url = COALESCE(canonical_url, ?7),
+                             thread_parent_id = COALESCE(thread_parent_id, ?8)
+                         WHERE id = ?1",
+                        params![
+                            id,
+                            ts,
+                            merged_kind,
+                            effective_pub,
+                            i64::from(effective_estimated),
+                            author,
+                            clean_canonical,
+                            clean_thread_parent,
+                        ],
+                    )?;
+                    apply_stored_extracted_content_if_present(tx, id)?;
+                    return Ok(());
+                }
             }
 
             // Preserve Readability-extracted full-text or promoted library content from being
             // overwritten back to a short feed summary on subsequent feed polls.
             let preserve_body = existing
                 .as_ref()
-                .is_some_and(|(cur_k, has_ext, _, _, _)| *has_ext != 0 || cur_k == "library_item");
+                .is_some_and(|(cur_k, has_ext, ..)| *has_ext != 0 || cur_k == "library_item");
 
-            if let Some((_, _, _, cur_summary, cur_plain)) = existing.filter(|_| preserve_body) {
+            if let Some((_, _, _, _, _, cur_plain, _, _)) = existing.filter(|_| preserve_body) {
                 tx.execute(
                     "UPDATE documents
-                     SET title = ?2,
+                     SET created_at = MIN(created_at, ?7),
+                         kind = ?10,
+                         title = ?2,
                          author = COALESCE(?3, author),
+                         summary = ?13,
                          canonical_url = COALESCE(?4, canonical_url),
                          published_at = ?5,
+                         published_at_estimated = ?11,
                          feed_content_hash = ?6,
-                         ingest_hlc = ?7
+                         ingest_hlc = ?7,
+                         ingest_event_id = ?12,
+                         attachments_json = CASE WHEN ?8 != '[]' THEN ?8 ELSE attachments_json END,
+                         thread_parent_id = COALESCE(?9, thread_parent_id)
                      WHERE id = ?1",
                     params![
                         id,
                         title,
                         author,
-                        canonical_url,
-                        published_at,
+                        clean_canonical,
+                        effective_pub,
                         computed_hash,
-                        ts
+                        ts,
+                        atts_json,
+                        clean_thread_parent,
+                        effective_kind_str,
+                        i64::from(effective_estimated),
+                        eid,
+                        summary,
                     ],
                 )?;
                 tx.execute("DELETE FROM documents_fts WHERE document_id = ?1", [id])?;
                 tx.execute(
                     "INSERT INTO documents_fts (document_id, title, summary, plain_text)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![id, title, cur_summary, cur_plain],
+                    params![id, title, summary, cur_plain],
                 )?;
+                apply_stored_extracted_content_if_present(tx, id)?;
             } else {
+                let simhash_i64 = compute_document_simhash(title, plain_text) as i64;
                 tx.execute(
                     "INSERT INTO documents
-                        (id, source_id, kind, canonical_url, title, author, summary, content_html, plain_text, feed_content_hash, ingest_hlc, published_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?11)
+                        (id, source_id, kind, canonical_url, title, author, summary, content_html, plain_text,
+                         feed_content_hash, ingest_hlc, ingest_event_id, published_at, published_at_estimated,
+                         attachments_json, thread_parent_id, simhash, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?17, ?12, ?13, ?14, ?15, ?16, ?11)
                      ON CONFLICT(id) DO UPDATE SET
+                        created_at = MIN(documents.created_at, excluded.created_at),
+                        kind = CASE WHEN documents.kind = 'library_item' THEN 'library_item' ELSE excluded.kind END,
                         title = excluded.title,
                         author = excluded.author,
                         summary = excluded.summary,
@@ -2085,13 +3739,20 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                         plain_text = excluded.plain_text,
                         feed_content_hash = excluded.feed_content_hash,
                         ingest_hlc = excluded.ingest_hlc,
-                        published_at = excluded.published_at
-                     WHERE excluded.ingest_hlc >= COALESCE(documents.ingest_hlc, 0)",
+                        ingest_event_id = excluded.ingest_event_id,
+                        published_at = excluded.published_at,
+                        published_at_estimated = excluded.published_at_estimated,
+                        attachments_json = excluded.attachments_json,
+                        thread_parent_id = COALESCE(excluded.thread_parent_id, documents.thread_parent_id),
+                        simhash = excluded.simhash
+                     WHERE excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                        OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0)
+                            AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))",
                     params![
                         id,
                         source_id,
-                        kind.as_str(),
-                        canonical_url,
+                        effective_kind_str,
+                        clean_canonical,
                         title,
                         author,
                         summary,
@@ -2099,7 +3760,12 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                         plain_text,
                         computed_hash,
                         ts,
-                        published_at,
+                        effective_pub,
+                        i64::from(effective_estimated),
+                        atts_json,
+                        clean_thread_parent,
+                        simhash_i64,
+                        eid,
                     ],
                 )?;
                 tx.execute(
@@ -2109,6 +3775,7 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 )?;
 
                 update_coordinates_and_reanchor_annotations(tx, id, title, summary, plain_text)?;
+                apply_stored_extracted_content_if_present(tx, id)?;
             }
         }
         DomainCommand::AttachExtractedContent {
@@ -2120,55 +3787,28 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             plain_text,
             ..
         } => {
-            let cur: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT title, summary FROM documents WHERE id = ?1",
-                    [document_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            let Some((cur_title, cur_summary)) = cur else {
+            let doc_id = document_id.trim();
+            if doc_id.is_empty() {
                 return Ok(());
-            };
-
-            let next_title = title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cur_title.as_str());
-            let next_summary = summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cur_summary.as_str());
-
+            }
             tx.execute(
-                "UPDATE documents
-                 SET title = ?2,
-                     author = COALESCE(?3, author),
-                     summary = ?4,
-                     content_html = ?5,
-                     plain_text = ?6,
-                     has_extracted_content = 1
-                 WHERE id = ?1",
-                params![
-                    document_id,
-                    next_title,
-                    author,
-                    next_summary,
-                    content_html,
-                    plain_text
-                ],
+                "INSERT INTO document_extracted_contents
+                    (document_id, title, author, summary, content_html, plain_text, updated_hlc, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(document_id) DO UPDATE SET
+                    title = excluded.title,
+                    author = excluded.author,
+                    summary = excluded.summary,
+                    content_html = excluded.content_html,
+                    plain_text = excluded.plain_text,
+                    updated_hlc = excluded.updated_hlc,
+                    updated_event_id = excluded.updated_event_id
+                 WHERE excluded.updated_hlc > document_extracted_contents.updated_hlc
+                    OR (excluded.updated_hlc = document_extracted_contents.updated_hlc
+                        AND excluded.updated_event_id >= document_extracted_contents.updated_event_id)",
+                params![doc_id, title, author, summary, content_html, plain_text, ts, eid],
             )?;
-
-            update_coordinates_and_reanchor_annotations(
-                tx,
-                document_id,
-                next_title,
-                next_summary,
-                plain_text,
-            )?;
+            apply_stored_extracted_content_if_present(tx, doc_id)?;
         }
         DomainCommand::SetDocumentState {
             document_id,
@@ -2177,6 +3817,7 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             read_later,
             progress_observed_at,
             cursor,
+            ..
         } => {
             type RawDocStateRow = (
                 i64,
@@ -2185,14 +3826,30 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 Option<i64>,
                 Option<String>,
                 i64,
+                String,
                 i64,
+                String,
                 i64,
+                String,
                 i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                i64,
+                String,
+                Option<f64>,
             );
             let current: Option<RawDocStateRow> = tx
                 .query_row(
                     "SELECT is_read, is_starred, read_later_at, progress_observed_at, cursor_json,
-                            read_hlc, starred_hlc, later_hlc, cursor_hlc
+                            read_hlc, COALESCE(read_event_id, ''),
+                            starred_hlc, COALESCE(starred_event_id, ''),
+                            later_hlc, COALESCE(later_event_id, ''),
+                            cursor_hlc, COALESCE(cursor_event_id, ''),
+                            text_obs, media_obs, media_position_ms,
+                            COALESCE(media_hlc, 0), COALESCE(media_event_id, ''),
+                            media_scroll_ratio
                      FROM document_states WHERE document_id = ?1",
                     [document_id],
                     |r| {
@@ -2206,6 +3863,16 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                             r.get(6)?,
                             r.get(7)?,
                             r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                            r.get(13)?,
+                            r.get(14)?,
+                            r.get(15)?,
+                            r.get(16)?,
+                            r.get(17)?,
+                            r.get(18)?,
                         ))
                     },
                 )
@@ -2218,57 +3885,169 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 cur_obs,
                 cur_cursor_json,
                 cur_read_hlc,
+                cur_read_eid,
                 cur_star_hlc,
+                cur_star_eid,
                 cur_later_hlc,
+                cur_later_eid,
                 cur_cursor_hlc,
-            ) = current.unwrap_or((0, 0, None, None, None, 0, 0, 0, 0));
+                cur_cursor_eid,
+                cur_text_obs,
+                cur_media_obs,
+                cur_media_pos,
+                cur_media_hlc,
+                cur_media_eid,
+                cur_media_ratio,
+            ) = current.unwrap_or((
+                0,
+                0,
+                None,
+                None,
+                None,
+                0,
+                String::new(),
+                0,
+                String::new(),
+                0,
+                String::new(),
+                0,
+                String::new(),
+                None,
+                None,
+                None,
+                0,
+                String::new(),
+                None,
+            ));
 
-            let (next_read, next_read_hlc) = match is_read {
-                Some(val) if ts >= cur_read_hlc => (i64::from(*val), ts),
-                _ => (cur_read, cur_read_hlc),
+            let (next_read, next_read_hlc, next_read_eid) = match is_read {
+                Some(val) if hlc_wins(ts, eid, cur_read_hlc, &cur_read_eid) => {
+                    (i64::from(*val), ts, eid.to_string())
+                }
+                _ => (cur_read, cur_read_hlc, cur_read_eid),
             };
-            let (next_star, next_star_hlc) = match is_starred {
-                Some(val) if ts >= cur_star_hlc => (i64::from(*val), ts),
-                _ => (cur_star, cur_star_hlc),
+            let (next_star, next_star_hlc, next_star_eid) = match is_starred {
+                Some(val) if hlc_wins(ts, eid, cur_star_hlc, &cur_star_eid) => {
+                    (i64::from(*val), ts, eid.to_string())
+                }
+                _ => (cur_star, cur_star_hlc, cur_star_eid),
             };
-            let (next_later, next_later_hlc) = match read_later {
-                Some(true) if ts >= cur_later_hlc => (Some(cur_later.unwrap_or(ts)), ts),
-                Some(false) if ts >= cur_later_hlc => (None, ts),
-                _ => (cur_later, cur_later_hlc),
+            let (next_later, next_later_hlc, next_later_eid) = match read_later {
+                Some(true) if hlc_wins(ts, eid, cur_later_hlc, &cur_later_eid) => {
+                    (Some(ts), ts, eid.to_string())
+                }
+                Some(false) if hlc_wins(ts, eid, cur_later_hlc, &cur_later_eid) => {
+                    (None, ts, eid.to_string())
+                }
+                _ => (cur_later, cur_later_hlc, cur_later_eid),
             };
 
-            // Reading position merges by last-observed clock (`progress_observed_at`, clamped
-            // against future clock skew relative to HLC), supporting both forward reading and
-            // intentional backward page turns cleanly.
-            let (next_obs, next_cursor_json, next_cursor_hlc) = match (progress_observed_at, cursor)
-            {
-                (Some(incoming_obs), Some(incoming_cursor)) => {
-                    let clamped_obs =
-                        (*incoming_obs).min(ts.saturating_add(MAX_HLC_FUTURE_DRIFT_MS));
-                    let wins = match cur_obs {
+            // Gate 2 M4 & Medium 1: state-independent commutative LWW product `(L_text × L_media)`.
+            // Classification (`is_media_only`) depends ONLY on the incoming event payload and never
+            // on stored DB state, guaranteeing identical convergence across all arrival orders.
+            let prev_parsed_cursor: Option<ReadingCursor> = cur_cursor_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let eff_cur_text_obs = if cur_text_obs.is_some() {
+                cur_text_obs
+            } else if cur_media_obs.is_none() {
+                cur_obs
+            } else {
+                None
+            };
+            let mut next_text_obs = eff_cur_text_obs;
+            let mut next_cursor_hlc = cur_cursor_hlc;
+            let mut next_cursor_eid = cur_cursor_eid;
+            let mut next_media_obs = cur_media_obs;
+            let mut next_media_pos: Option<u64> =
+                cur_media_pos.map(|v| v.max(0) as u64).or_else(|| {
+                    prev_parsed_cursor
+                        .as_ref()
+                        .and_then(|c| c.media_position_ms)
+                });
+            let mut next_media_hlc = cur_media_hlc;
+            let mut next_media_eid = cur_media_eid;
+            let mut next_media_ratio = cur_media_ratio;
+            let mut next_text_cursor = if eff_cur_text_obs.is_some() {
+                prev_parsed_cursor
+            } else {
+                None
+            };
+
+            if let (Some(incoming_obs), Some(incoming_cursor)) = (progress_observed_at, cursor) {
+                let clamped_obs = (*incoming_obs).min(ts.saturating_add(MAX_HLC_FUTURE_DRIFT_MS));
+                let is_media_only = incoming_cursor.media_position_ms.is_some()
+                    && incoming_cursor.chapter_index == 0
+                    && incoming_cursor.block_index == 0
+                    && incoming_cursor.sentence_index == 0;
+
+                if let Some(pos) = incoming_cursor.media_position_ms {
+                    let media_wins = match next_media_obs {
                         None => true,
                         Some(prev) => {
-                            clamped_obs > prev || (clamped_obs == prev && ts >= cur_cursor_hlc)
+                            clamped_obs > prev
+                                || (clamped_obs == prev
+                                    && hlc_wins(ts, eid, next_media_hlc, &next_media_eid))
                         }
                     };
-                    if wins {
-                        (
-                            Some(clamped_obs),
-                            Some(serde_json::to_string(incoming_cursor)?),
-                            ts,
-                        )
-                    } else {
-                        (cur_obs, cur_cursor_json, cur_cursor_hlc)
+                    if media_wins {
+                        next_media_obs = Some(clamped_obs);
+                        next_media_pos = Some(pos);
+                        next_media_ratio = Some(incoming_cursor.scroll_ratio);
+                        next_media_hlc = ts;
+                        next_media_eid = eid.to_string();
                     }
                 }
-                _ => (cur_obs, cur_cursor_json, cur_cursor_hlc),
+
+                if !is_media_only {
+                    let text_wins = match next_text_obs {
+                        None => true,
+                        Some(prev) => {
+                            clamped_obs > prev
+                                || (clamped_obs == prev
+                                    && hlc_wins(ts, eid, next_cursor_hlc, &next_cursor_eid))
+                        }
+                    };
+                    if text_wins {
+                        next_text_obs = Some(clamped_obs);
+                        next_text_cursor = Some(incoming_cursor.clone());
+                        next_cursor_hlc = ts;
+                        next_cursor_eid = eid.to_string();
+                    }
+                }
+            }
+
+            let synthesized_cursor = if let Some(mut c) = next_text_cursor {
+                c.media_position_ms = next_media_pos;
+                Some(c)
+            } else {
+                next_media_pos.map(|pos| ReadingCursor {
+                    chapter_index: 0,
+                    block_index: 0,
+                    sentence_index: 0,
+                    scroll_ratio: next_media_ratio.unwrap_or(0.0),
+                    media_position_ms: Some(pos),
+                })
+            };
+
+            let next_obs = match (next_text_obs, next_media_obs) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => cur_obs,
+            };
+            let next_cursor_json = match synthesized_cursor {
+                Some(ref c) => Some(serde_json::to_string(c)?),
+                None => cur_cursor_json,
             };
 
             tx.execute(
                 "INSERT INTO document_states
                     (document_id, is_read, is_starred, read_later_at, progress_observed_at, cursor_json,
-                     read_hlc, starred_hlc, later_hlc, cursor_hlc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     read_hlc, read_event_id, starred_hlc, starred_event_id,
+                     later_hlc, later_event_id, cursor_hlc, cursor_event_id,
+                     text_obs, media_obs, media_position_ms, media_hlc, media_event_id, media_scroll_ratio)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(document_id) DO UPDATE SET
                     is_read = excluded.is_read,
                     is_starred = excluded.is_starred,
@@ -2276,9 +4055,19 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     progress_observed_at = excluded.progress_observed_at,
                     cursor_json = excluded.cursor_json,
                     read_hlc = excluded.read_hlc,
+                    read_event_id = excluded.read_event_id,
                     starred_hlc = excluded.starred_hlc,
+                    starred_event_id = excluded.starred_event_id,
                     later_hlc = excluded.later_hlc,
-                    cursor_hlc = excluded.cursor_hlc",
+                    later_event_id = excluded.later_event_id,
+                    cursor_hlc = excluded.cursor_hlc,
+                    cursor_event_id = excluded.cursor_event_id,
+                    text_obs = excluded.text_obs,
+                    media_obs = excluded.media_obs,
+                    media_position_ms = excluded.media_position_ms,
+                    media_hlc = excluded.media_hlc,
+                    media_event_id = excluded.media_event_id,
+                    media_scroll_ratio = excluded.media_scroll_ratio",
                 params![
                     document_id,
                     next_read,
@@ -2287,16 +4076,162 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     next_obs,
                     next_cursor_json,
                     next_read_hlc,
+                    next_read_eid,
                     next_star_hlc,
+                    next_star_eid,
                     next_later_hlc,
+                    next_later_eid,
                     next_cursor_hlc,
+                    next_cursor_eid,
+                    next_text_obs,
+                    next_media_obs,
+                    next_media_pos.map(|v| v.min(i64::MAX as u64) as i64),
+                    next_media_hlc,
+                    next_media_eid,
+                    next_media_ratio,
                 ],
             )?;
         }
+        DomainCommand::SetDocumentViewMode {
+            document_id,
+            view_mode_override,
+            ..
+        } => {
+            let doc_id = document_id.trim();
+            if doc_id.is_empty() {
+                return Ok(());
+            }
+            let vm_str = view_mode_override.map(|v| v.as_str().to_string());
+            tx.execute(
+                "INSERT INTO document_view_overrides
+                    (document_id, view_mode, updated_hlc, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(document_id) DO UPDATE SET
+                    view_mode = excluded.view_mode,
+                    updated_hlc = excluded.updated_hlc,
+                    updated_event_id = excluded.updated_event_id
+                 WHERE excluded.updated_hlc > document_view_overrides.updated_hlc
+                    OR (excluded.updated_hlc = document_view_overrides.updated_hlc
+                        AND excluded.updated_event_id >= document_view_overrides.updated_event_id)",
+                params![doc_id, vm_str, ts, eid],
+            )?;
+        }
+        DomainCommand::UpsertFilterRule {
+            id,
+            name,
+            enabled,
+            priority,
+            scope,
+            match_mode,
+            conditions,
+            actions,
+        } => {
+            let rule_id = id.trim();
+            if rule_id.is_empty() {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "filter_rule", rule_id, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "filter_rule", rule_id, ts, eid)?;
+            let (val_state, invalid_reason) =
+                validate_stored_filter_rule_nonfatal(name, scope, conditions, actions);
+            let payload_json = serde_json::to_string(&StoredFilterRulePayload {
+                scope: scope.clone(),
+                match_mode: *match_mode,
+                conditions: conditions.clone(),
+                actions: actions.clone(),
+            })?;
+            let clean_name: String = name.trim().chars().take(128).collect();
+            let effective_name = if clean_name.is_empty() {
+                rule_id
+            } else {
+                clean_name.as_str()
+            };
+            tx.execute(
+                "INSERT INTO filter_rules
+                    (id, name, enabled, priority, rule_json, validation_state, invalid_reason,
+                     created_at, updated_at, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    created_at = MIN(filter_rules.created_at, excluded.created_at),
+                    name = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.name ELSE filter_rules.name END,
+                    enabled = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.enabled ELSE filter_rules.enabled END,
+                    priority = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.priority ELSE filter_rules.priority END,
+                    rule_json = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.rule_json ELSE filter_rules.rule_json END,
+                    validation_state = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.validation_state ELSE filter_rules.validation_state END,
+                    invalid_reason = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.invalid_reason ELSE filter_rules.invalid_reason END,
+                    updated_event_id = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.updated_event_id ELSE filter_rules.updated_event_id END,
+                    updated_at = CASE
+                        WHEN excluded.updated_at > filter_rules.updated_at
+                          OR (excluded.updated_at = filter_rules.updated_at AND excluded.updated_event_id >= filter_rules.updated_event_id)
+                        THEN excluded.updated_at ELSE filter_rules.updated_at END",
+                params![
+                    rule_id,
+                    effective_name,
+                    i64::from(*enabled),
+                    priority,
+                    payload_json,
+                    val_state.as_str(),
+                    invalid_reason,
+                    ts,
+                    eid
+                ],
+            )?;
+        }
+        DomainCommand::DeleteFilterRule { id } => {
+            let rule_id = id.trim();
+            if rule_id.is_empty() {
+                return Ok(());
+            }
+            record_tombstone(tx, "filter_rule", rule_id, ts, eid)?;
+            tx.execute(
+                "DELETE FROM filter_rules
+                 WHERE id = ?1
+                   AND (updated_at < ?2 OR (updated_at = ?2 AND updated_event_id <= ?3))",
+                params![rule_id, ts, eid],
+            )?;
+        }
         DomainCommand::PromoteToLibrary { document_id } => {
+            let doc_id = document_id.trim();
+            if doc_id.is_empty() {
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT INTO document_library_promotions (document_id, promoted_hlc, promoted_event_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(document_id) DO UPDATE SET
+                    promoted_hlc = excluded.promoted_hlc,
+                    promoted_event_id = excluded.promoted_event_id
+                 WHERE excluded.promoted_hlc > document_library_promotions.promoted_hlc
+                    OR (excluded.promoted_hlc = document_library_promotions.promoted_hlc
+                        AND excluded.promoted_event_id >= document_library_promotions.promoted_event_id)",
+                params![doc_id, ts, eid],
+            )?;
             tx.execute(
                 "UPDATE documents SET kind = 'library_item' WHERE id = ?1",
-                [document_id],
+                [doc_id],
             )?;
         }
         DomainCommand::SaveAnnotation {
@@ -2311,10 +4246,10 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             note_text,
             color,
         } => {
-            if is_tombstoned_after(tx, "annotation", id, ts)? {
+            if is_tombstoned_after(tx, "annotation", id, ts, eid)? {
                 return Ok(());
             }
-            clear_tombstone_if_older_or_equal(tx, "annotation", id, ts)?;
+            clear_tombstone_if_older_or_equal(tx, "annotation", id, ts, eid)?;
 
             let mut eff_sb = *start_block;
             let mut eff_ss = *start_sentence;
@@ -2362,17 +4297,43 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             tx.execute(
                 "INSERT INTO annotations
                     (id, document_id, chapter_index, start_block, start_sentence,
-                     end_block, end_sentence, quote_text, note_text, color, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                     end_block, end_sentence, quote_text, note_text, color,
+                     created_at, updated_at, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
-                    start_block = excluded.start_block,
-                    start_sentence = excluded.start_sentence,
-                    end_block = excluded.end_block,
-                    end_sentence = excluded.end_sentence,
-                    note_text = excluded.note_text,
-                    color = excluded.color,
-                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= annotations.updated_at",
+                    created_at = MIN(annotations.created_at, excluded.created_at),
+                    start_block = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.start_block ELSE annotations.start_block END,
+                    start_sentence = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.start_sentence ELSE annotations.start_sentence END,
+                    end_block = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.end_block ELSE annotations.end_block END,
+                    end_sentence = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.end_sentence ELSE annotations.end_sentence END,
+                    note_text = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.note_text ELSE annotations.note_text END,
+                    color = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.color ELSE annotations.color END,
+                    updated_event_id = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.updated_event_id ELSE annotations.updated_event_id END,
+                    updated_at = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.updated_at ELSE annotations.updated_at END",
                 params![
                     id,
                     document_id,
@@ -2384,17 +4345,21 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     quote_text,
                     note_text,
                     color,
-                    ts
+                    ts,
+                    eid
                 ],
             )?;
         }
         DomainCommand::DeleteAnnotation { id } => {
-            record_tombstone(tx, "annotation", id, ts)?;
+            record_tombstone(tx, "annotation", id, ts, eid)?;
             tx.execute(
-                "DELETE FROM annotations WHERE id = ?1 AND updated_at <= ?2",
-                params![id, ts],
+                "DELETE FROM annotations
+                 WHERE id = ?1
+                   AND (updated_at < ?2 OR (updated_at = ?2 AND updated_event_id <= ?3))",
+                params![id, ts, eid],
             )?;
         }
+        DomainCommand::Unknown => {}
     }
     Ok(())
 }
@@ -2495,6 +4460,9 @@ mod tests {
                 content_html: "<p>第一段内容。第二句测试。</p>".into(),
                 plain_text: "第一段内容。第二句测试。Exploring SQLite WAL event sourcing.".into(),
                 published_at: 1_700_000_000_000,
+                published_at_estimated: None,
+                attachments: None,
+                thread_parent_id: None,
             },
             DomainCommand::SetDocumentState {
                 document_id: "doc_1".into(),
@@ -2507,7 +4475,9 @@ mod tests {
                     block_index: 0,
                     sentence_index: 1,
                     scroll_ratio: 0.5,
+                    media_position_ms: None,
                 }),
+                rule_id: None,
             },
             // Older observed timestamp must NOT overwrite newer reading cursor
             DomainCommand::SetDocumentState {
@@ -2521,7 +4491,9 @@ mod tests {
                     block_index: 0,
                     sentence_index: 0,
                     scroll_ratio: 0.1,
+                    media_position_ms: None,
                 }),
+                rule_id: None,
             },
             DomainCommand::SaveAnnotation {
                 id: "ann_1".into(),

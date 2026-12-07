@@ -5,16 +5,24 @@ use std::path::PathBuf;
 use lumi_core::{
     error::{ApiErrorPayload, ErrorCode},
     models::{
-        ActivateInviteRequest, Annotation, AuthSuccessResponse, BootstrapStatus,
-        CommitBatchRequest, CommitBatchResponse, ConfigureSyncRequest, CreateInviteRequest,
-        DocumentCoordinates, DocumentKind, DocumentState, DocumentView, DomainCommand, DomainEvent,
-        EventActor, ExtractDocumentRequest, InviteCreatedResponse, InviteSummary, LoginRequest,
-        OpmlExportResponse, OpmlImportRequest, OpmlImportResponse, ReadingCursor, RebuildReport,
-        RefreshOutcomeKind, RefreshSourcesRequest, RefreshSourcesResponse, RuntimeHabitat,
-        SearchHit, SetupRequest, Source, SourceFetchStatus, SourceKind, SourceRefreshOutcome,
-        SubscribeSourceRequest, SubscribeSourceResponse, Subscription, SyncPullResponse,
-        SyncPushRequest, SyncPushResponse, SyncRejectedEvent, SyncRunState, SyncStatusSnapshot,
-        UpdateRegistrationPolicyRequest, UserRole, UserSummary, ViewMode, WorkspaceSnapshot,
+        ActivateInviteRequest, Annotation, ApplyFilterRulesRequest, ApplyFilterRulesResponse,
+        AuthSuccessResponse, BootstrapStatus, CommitBatchRequest, CommitBatchResponse,
+        ConfigureSyncRequest, CreateInviteRequest, DiscoveryCandidate, DiscoveryMethod,
+        DocumentCoordinates, DocumentKind, DocumentState, DocumentStreamItem, DocumentStreamPage,
+        DocumentStreamQuery, DocumentView, DomainCommand, DomainEvent, EventActor,
+        ExtractDocumentRequest, FilterCondition, FilterField, FilterMatchMode, FilterOperator,
+        FilterRule, FilterRuleActions, FilterScope, InviteCreatedResponse, InviteSummary,
+        LoginRequest, MediaAttachment, MediaKind, OpmlExportResponse, OpmlImportRequest,
+        OpmlImportResponse, PreviewCaptureItem, PreviewCaptureRequest, PreviewCaptureResponse,
+        ReadingCursor, RebuildReport, RefreshOutcomeKind, RefreshSourcesRequest,
+        RefreshSourcesResponse, RuleValidationState, RuntimeHabitat, SearchHit, SetupRequest,
+        SiteCaptureRule, SiteCatalogEntry, SiteDiscoverRequest, SiteDiscoverResponse, Source,
+        SourceCaptureRuleRecord, SourceFetchStatus, SourceKind, SourceRefreshOutcome,
+        StoryClusterSummary, StoryDuplicateItem, StreamCursor, StreamFilterKind, StreamSortMode,
+        SubscribeCaptureRequest, SubscribeSourceRequest, SubscribeSourceResponse, Subscription,
+        SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncRejectedEvent, SyncRunState,
+        SyncStatusSnapshot, UpdateRegistrationPolicyRequest, UserRole, UserSummary, ViewMode,
+        WorkspaceSnapshot,
     },
 };
 use ts_rs::TS;
@@ -38,6 +46,37 @@ pub fn render_typescript_contracts() -> String {
         SourceKind::decl(),
         ViewMode::decl(),
         DocumentKind::decl(),
+        MediaKind::decl(),
+        MediaAttachment::decl(),
+        SiteCaptureRule::decl(),
+        SourceCaptureRuleRecord::decl(),
+        SiteCatalogEntry::decl(),
+        DiscoveryMethod::decl(),
+        DiscoveryCandidate::decl(),
+        SiteDiscoverRequest::decl(),
+        SiteDiscoverResponse::decl(),
+        PreviewCaptureRequest::decl(),
+        PreviewCaptureItem::decl(),
+        PreviewCaptureResponse::decl(),
+        SubscribeCaptureRequest::decl(),
+        FilterScope::decl(),
+        FilterMatchMode::decl(),
+        FilterField::decl(),
+        FilterOperator::decl(),
+        FilterCondition::decl(),
+        FilterRuleActions::decl(),
+        RuleValidationState::decl(),
+        FilterRule::decl(),
+        ApplyFilterRulesRequest::decl(),
+        ApplyFilterRulesResponse::decl(),
+        StreamSortMode::decl(),
+        StreamFilterKind::decl(),
+        StreamCursor::decl(),
+        DocumentStreamQuery::decl(),
+        StoryDuplicateItem::decl(),
+        StoryClusterSummary::decl(),
+        DocumentStreamItem::decl(),
+        DocumentStreamPage::decl(),
         SourceFetchStatus::decl(),
         Source::decl(),
         Subscription::decl(),
@@ -130,7 +169,8 @@ mod tests {
         assert!(rendered.starts_with("// AUTO-GENERATED — DO NOT EDIT"));
         assert!(rendered.contains("export type DomainCommand"));
         assert!(rendered.contains("export type WorkspaceSnapshot"));
-        assert!(rendered.contains("export type RefreshSourcesResponse"));
-        assert!(rendered.contains("export type SyncStatusSnapshot"));
+        assert!(rendered.contains("export type DocumentStreamPage"));
+        assert!(rendered.contains("export type SiteCaptureRule"));
+        assert!(rendered.contains("export type FilterRule"));
     }
 }

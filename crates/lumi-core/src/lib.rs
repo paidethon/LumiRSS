@@ -1,13 +1,17 @@
+pub mod capture;
 pub mod coordinates;
 pub mod db;
+pub mod discovery;
 pub mod error;
 pub mod feed;
 pub mod fetcher;
 pub mod ingest;
+pub mod intelligence;
 pub mod models;
 pub mod net;
 pub mod opml;
 pub mod readability;
+pub mod rules;
 pub mod secrets;
 pub mod sync;
 

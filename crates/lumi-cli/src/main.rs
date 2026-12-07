@@ -3,13 +3,16 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lumi_core::{
+    capture::list_site_catalog,
+    discovery::DiscoveryOptions,
     fetcher::FetchConfig,
     ingest::IngestionCoordinator,
     models::{
-        CreateInviteRequest, OpmlImportRequest, RefreshSourcesRequest, SubscribeSourceRequest,
+        ApplyFilterRulesRequest, CreateInviteRequest, OpmlImportRequest, PreviewCaptureRequest,
+        RefreshSourcesRequest, SiteCaptureRule, SiteDiscoverRequest, SubscribeSourceRequest,
         UserRole,
     },
-    net::SsrfGuard,
+    net::{AllowlistPolicy, SsrfGuard},
     ControlStore, UserStore,
 };
 
@@ -43,6 +46,36 @@ enum Commands {
     Rebuild {
         #[arg(long, default_value = "./data/lumi.sqlite")]
         db: PathBuf,
+    },
+    /// Run 4-stage zero-RSSHub site feed & declarative capture auto-discovery
+    Discover {
+        url: String,
+        #[arg(long)]
+        rsshub_base: Option<String>,
+    },
+    /// Preview a declarative CSS capture rule against a live web page
+    PreviewCapture {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        item_selector: String,
+        #[arg(long)]
+        title_selector: Option<String>,
+        #[arg(long)]
+        link_selector: Option<String>,
+        #[arg(long)]
+        summary_selector: Option<String>,
+        #[arg(long)]
+        use_json_ld: bool,
+        #[arg(long, default_value_t = 20)]
+        max_items: u32,
+    },
+    /// List built-in declarative Site Catalog templates
+    Catalog,
+    /// Inspect or batch-apply event-sourced IF-THEN filter rules
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
     },
     /// Subscribe to a live RSS / Atom / JSON Feed URL and ingest its articles immediately
     Subscribe {
@@ -89,6 +122,20 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum RulesAction {
+    /// List all stored IF-THEN filter rules and their validation status
+    List {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+    /// Evaluate and commit diff-only IF-THEN filter rule actions across existing documents
+    Apply {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -104,6 +151,8 @@ async fn main() -> anyhow::Result<()> {
                     "subscriptions": snap.subscriptions.len(),
                     "documents": snap.documents.len(),
                     "annotations": snap.annotations.len(),
+                    "capture_rules": snap.capture_rules.as_ref().map_or(0, Vec::len),
+                    "filter_rules": snap.filter_rules.as_ref().map_or(0, Vec::len),
                 }))?
             );
         }
@@ -117,6 +166,75 @@ async fn main() -> anyhow::Result<()> {
             let report = store.rebuild_projections()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Discover { url, rsshub_base } => {
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let resp = ingestor
+                .discover_site(
+                    SiteDiscoverRequest {
+                        url,
+                        rsshub_base_url: rsshub_base.clone(),
+                    },
+                    DiscoveryOptions {
+                        configured_rsshub_base_url: rsshub_base,
+                        allow_client_rsshub_override: true,
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::PreviewCapture {
+            url,
+            item_selector,
+            title_selector,
+            link_selector,
+            summary_selector,
+            use_json_ld,
+            max_items,
+        } => {
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let rule = SiteCaptureRule {
+                list_url: url,
+                item_selector,
+                title_selector,
+                title_attr: None,
+                link_selector,
+                link_attr: Some("href".into()),
+                summary_selector,
+                summary_attr: None,
+                content_selector: None,
+                author_selector: None,
+                author_attr: None,
+                published_selector: None,
+                published_attr: None,
+                image_selector: Some("img".into()),
+                image_attr: Some("src".into()),
+                media_selector: None,
+                media_attr: None,
+                thread_parent_selector: None,
+                thread_parent_attr: None,
+                use_json_ld,
+                max_items,
+            };
+            let resp = ingestor
+                .preview_capture(PreviewCaptureRequest { rule }, AllowlistPolicy::PublicOnly)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Catalog => {
+            println!("{}", serde_json::to_string_pretty(&list_site_catalog())?);
+        }
+        Commands::Rules { action } => match action {
+            RulesAction::List { db } => {
+                let store = UserStore::open(db)?;
+                let rules = store.list_filter_rules()?;
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+            }
+            RulesAction::Apply { db } => {
+                let store = UserStore::open(db)?;
+                let report = store.apply_filter_rules(&ApplyFilterRulesRequest::default())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        },
         Commands::Subscribe {
             feed_url,
             db,

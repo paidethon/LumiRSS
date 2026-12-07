@@ -1,7 +1,16 @@
 import { create } from "zustand";
+import type { MediaAttachment, StreamSortMode, ViewMode } from "@lumi/contracts";
 
 export type StreamFilter = "all" | "unread" | "starred" | "later" | "library";
 export type ThemeScheme = "stone-light" | "paper-ink" | "stone-dark";
+
+export interface ActiveMediaPlayback {
+  documentId: string;
+  documentTitle: string;
+  sourceTitle: string | null;
+  attachment: MediaAttachment;
+  initialPositionMs: number;
+}
 
 interface UiState {
   filter: StreamFilter;
@@ -11,6 +20,10 @@ interface UiState {
   activeSentenceIndex: number;
   theme: ThemeScheme;
   einkMode: boolean;
+  sortMode: StreamSortMode;
+  collapseStories: boolean;
+  viewModeFilter: ViewMode | null;
+  activeMedia: ActiveMediaPlayback | null;
   setFilter: (filter: StreamFilter) => void;
   setSelectedSubscriptionId: (id: string | null) => void;
   selectDocument: (id: string | null) => void;
@@ -18,6 +31,10 @@ interface UiState {
   setActiveSentenceIndex: (index: number) => void;
   setTheme: (theme: ThemeScheme) => void;
   setEinkMode: (enabled: boolean) => void;
+  setSortMode: (sortMode: StreamSortMode) => void;
+  setCollapseStories: (collapseStories: boolean) => void;
+  setViewModeFilter: (viewModeFilter: ViewMode | null) => void;
+  setActiveMedia: (activeMedia: ActiveMediaPlayback | null) => void;
 }
 
 function applyDomTheme(theme: ThemeScheme, eink: boolean): void {
@@ -34,6 +51,10 @@ export const useUiStore = create<UiState>((set) => ({
   activeSentenceIndex: 0,
   theme: "stone-light",
   einkMode: false,
+  sortMode: "chronological",
+  collapseStories: true,
+  viewModeFilter: null,
+  activeMedia: null,
   setFilter: (filter) => set({ filter }),
   setSelectedSubscriptionId: (selectedSubscriptionId) => set({ selectedSubscriptionId }),
   // Opening an article NEVER auto-marks it read; only updates UI selection & resets sentence cursor.
@@ -50,4 +71,8 @@ export const useUiStore = create<UiState>((set) => ({
       applyDomTheme(s.theme, einkMode);
       return { einkMode };
     }),
+  setSortMode: (sortMode) => set({ sortMode }),
+  setCollapseStories: (collapseStories) => set({ collapseStories }),
+  setViewModeFilter: (viewModeFilter) => set({ viewModeFilter }),
+  setActiveMedia: (activeMedia) => set({ activeMedia }),
 }));

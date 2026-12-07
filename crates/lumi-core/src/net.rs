@@ -6,6 +6,13 @@ use url::Url;
 
 use crate::error::{ErrorCode, LumiError, LumiResult};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AllowlistPolicy {
+    #[default]
+    PermitOperatorAllowlist,
+    PublicOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AllowRule {
     host: String,
@@ -73,6 +80,17 @@ impl SsrfGuard {
     /// Non-blocking syntax, scheme, credential, local-suffix, and literal-IP validation.
     /// Safe to invoke directly on async Tokio workers without blocking DNS syscalls.
     pub fn validate_url_syntax(&self, raw_url: &str) -> LumiResult<ValidatedUrlSyntax> {
+        self.validate_url_syntax_with_policy(raw_url, AllowlistPolicy::PermitOperatorAllowlist)
+    }
+
+    /// Policy-aware URL syntax validation. When `policy == AllowlistPolicy::PublicOnly`,
+    /// operator allow-list entries are NOT honored (defeating confused-deputy SSRF from
+    /// untrusted third-party HTML/Feed links into allow-listed internal services).
+    pub fn validate_url_syntax_with_policy(
+        &self,
+        raw_url: &str,
+        policy: AllowlistPolicy,
+    ) -> LumiResult<ValidatedUrlSyntax> {
         let parsed = Url::parse(raw_url.trim()).map_err(|err| {
             LumiError::new(ErrorCode::ValidationFailed, format!("Invalid URL: {err}"))
         })?;
@@ -108,7 +126,7 @@ impl SsrfGuard {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let is_ip_literal = host.parse::<IpAddr>().is_ok();
 
-        if self.is_allowlisted(&host, port) {
+        if policy == AllowlistPolicy::PermitOperatorAllowlist && self.is_allowlisted(&host, port) {
             return Ok(ValidatedUrlSyntax {
                 url: parsed,
                 host,
@@ -118,15 +136,11 @@ impl SsrfGuard {
             });
         }
 
-        // Fail-closed on port mismatch: if a host is configured with an explicit port rule
-        // (e.g. `rsshub:1200`), requests to any unapproved port on that host (e.g. `rsshub:6379`)
-        // MUST be rejected here so the connection-layer DNS resolver cannot be abused across ports.
+        // Fail-closed on port mismatch or PublicOnly policy against allow-listed internal hosts:
         if self.is_host_in_allowlist(&host) {
             return Err(LumiError::new(
                 ErrorCode::SsrfBlocked,
-                format!(
-                    "Host '{host}' is restricted by allow-list port rules; port {port} is blocked"
-                ),
+                format!("Host '{host}' is restricted by allow-list policy; port {port} is blocked"),
             ));
         }
 

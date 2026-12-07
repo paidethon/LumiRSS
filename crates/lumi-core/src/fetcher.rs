@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::error::{ErrorCode, LumiError, LumiResult};
-use crate::net::SsrfGuard;
+use crate::net::{AllowlistPolicy, SsrfGuard};
 
 pub const DEFAULT_FEED_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_ARTICLE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -147,6 +147,7 @@ pub struct SafeHttpFetcher {
     guard: Arc<SsrfGuard>,
     config: FetchConfig,
     client: Client,
+    public_only_client: Client,
     global_sem: Arc<Semaphore>,
     host_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
@@ -156,6 +157,9 @@ impl SafeHttpFetcher {
         let guard_arc = Arc::new(guard);
         let resolver = Arc::new(SsrfSafeDnsResolver {
             guard: Arc::clone(&guard_arc),
+        });
+        let public_only_resolver = Arc::new(SsrfSafeDnsResolver {
+            guard: Arc::new(SsrfGuard::default()),
         });
 
         let client = Client::builder()
@@ -171,12 +175,26 @@ impl SafeHttpFetcher {
                 )
             })?;
 
+        let public_only_client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(config.connect_timeout)
+            .dns_resolver(public_only_resolver)
+            .build()
+            .map_err(|e| {
+                LumiError::new(
+                    ErrorCode::Internal,
+                    format!("Failed to build public-only HTTP client: {e}"),
+                )
+            })?;
+
         Ok(Self {
             guard: guard_arc,
             global_sem: Arc::new(Semaphore::new(config.global_concurrency.max(1))),
             host_sems: Mutex::new(HashMap::new()),
             config,
             client,
+            public_only_client,
         })
     }
 
@@ -205,11 +223,26 @@ impl SafeHttpFetcher {
         raw_url: &str,
         conditional: &FetchConditionalHeaders,
     ) -> Result<FetchOutcome, FetchFailure> {
-        self.fetch_with_limit(
+        self.fetch_feed_with_policy(
+            raw_url,
+            conditional,
+            AllowlistPolicy::PermitOperatorAllowlist,
+        )
+        .await
+    }
+
+    pub async fn fetch_feed_with_policy(
+        &self,
+        raw_url: &str,
+        conditional: &FetchConditionalHeaders,
+        policy: AllowlistPolicy,
+    ) -> Result<FetchOutcome, FetchFailure> {
+        self.fetch_with_limit_and_policy(
             raw_url,
             conditional,
             self.config.max_body_bytes,
             "application/feed+json, application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.5",
+            policy,
         )
         .await
     }
@@ -219,11 +252,26 @@ impl SafeHttpFetcher {
         raw_url: &str,
         max_bytes: usize,
     ) -> Result<FetchOutcome, FetchFailure> {
-        self.fetch_with_limit(
+        self.fetch_html_page_with_policy(
+            raw_url,
+            max_bytes,
+            AllowlistPolicy::PermitOperatorAllowlist,
+        )
+        .await
+    }
+
+    pub async fn fetch_html_page_with_policy(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        policy: AllowlistPolicy,
+    ) -> Result<FetchOutcome, FetchFailure> {
+        self.fetch_with_limit_and_policy(
             raw_url,
             &FetchConditionalHeaders::default(),
             max_bytes,
             "text/html, application/xhtml+xml;q=0.9, */*;q=0.5",
+            policy,
         )
         .await
     }
@@ -235,9 +283,27 @@ impl SafeHttpFetcher {
         max_body_bytes: usize,
         accept_header: &'static str,
     ) -> Result<FetchOutcome, FetchFailure> {
+        self.fetch_with_limit_and_policy(
+            raw_url,
+            conditional,
+            max_body_bytes,
+            accept_header,
+            AllowlistPolicy::PermitOperatorAllowlist,
+        )
+        .await
+    }
+
+    pub async fn fetch_with_limit_and_policy(
+        &self,
+        raw_url: &str,
+        conditional: &FetchConditionalHeaders,
+        max_body_bytes: usize,
+        accept_header: &'static str,
+        policy: AllowlistPolicy,
+    ) -> Result<FetchOutcome, FetchFailure> {
         let hop0 = self
             .guard
-            .validate_url_syntax(raw_url)
+            .validate_url_syntax_with_policy(raw_url, policy)
             .map_err(|err| FetchFailure {
                 code: err.code(),
                 message: err.to_string(),
@@ -271,7 +337,7 @@ impl SafeHttpFetcher {
         let total_deadline = self.config.total_timeout;
         tokio::time::timeout(
             total_deadline,
-            self.execute_redirect_chain(hop0, conditional, max_body_bytes, accept_header),
+            self.execute_redirect_chain(hop0, conditional, max_body_bytes, accept_header, policy),
         )
         .await
         .map_err(|_| FetchFailure {
@@ -289,15 +355,19 @@ impl SafeHttpFetcher {
         conditional: &FetchConditionalHeaders,
         max_body_bytes: usize,
         accept_header: &'static str,
+        policy: AllowlistPolicy,
     ) -> Result<FetchOutcome, FetchFailure> {
         let initial_allowlisted = hop0.is_allowlisted;
         let initial_origin = hop0.url.origin();
         let mut current = hop0;
+        let active_client = match policy {
+            AllowlistPolicy::PermitOperatorAllowlist => &self.client,
+            AllowlistPolicy::PublicOnly => &self.public_only_client,
+        };
 
         for hop in 0..=self.config.max_redirects {
             let same_origin_as_initial = current.url.origin() == initial_origin;
-            let mut req = self
-                .client
+            let mut req = active_client
                 .get(current.url.as_str())
                 .header(USER_AGENT, &self.config.user_agent)
                 .header(ACCEPT, accept_header);
@@ -371,16 +441,16 @@ impl SafeHttpFetcher {
                     });
                 }
 
-                let next_checked =
-                    self.guard
-                        .validate_url_syntax(next_url.as_str())
-                        .map_err(|err| FetchFailure {
-                            code: err.code(),
-                            message: err.to_string(),
-                            http_status: Some(status_u16),
-                            retry_after_ms: None,
-                            retryable: false,
-                        })?;
+                let next_checked = self
+                    .guard
+                    .validate_url_syntax_with_policy(next_url.as_str(), policy)
+                    .map_err(|err| FetchFailure {
+                        code: err.code(),
+                        message: err.to_string(),
+                        http_status: Some(status_u16),
+                        retry_after_ms: None,
+                        retryable: false,
+                    })?;
 
                 // Prevent an untrusted public URL from 302-redirecting into an operator-allowlisted
                 // internal service host (regardless of port).
