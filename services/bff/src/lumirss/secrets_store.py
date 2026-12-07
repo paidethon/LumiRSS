@@ -1,30 +1,28 @@
-"""Server-side secret store (0018).
-
-Secrets that the operator manages through the Lumi UI (RSSHub route
-credentials, the WebDAV password) live OUTSIDE lumi.sqlite in a separate
-JSON file with ``chmod 600``. This keeps the full backup of lumi.sqlite
-free of secrets by construction, matching AD-0018-6.
-
-Design constraints:
-
-- values are write-only from the API's perspective: the store itself can
-  read them back internally (the BFF needs them to talk to WebDAV), but
-  no endpoint ever echoes them;
-- writes are atomic (temp file + ``os.replace``) and always restore 0600
-  permissions;
-- a missing file means "nothing configured"; a corrupt file raises
-  SecretsStoreError (surfaced honestly, never silently dropped).
-"""
+"""Server-side secret store (0600 JSON file, write-only, lock-serialized)."""
 
 import contextlib
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
+
+_locks_guard = threading.Lock()
+_file_locks: dict[Path, threading.Lock] = {}
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _locks_guard:
+        lock = _file_locks.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _file_locks[resolved] = lock
+        return lock
 
 
 class SecretsStoreError(Exception):
-    """The secret store file exists but cannot be read (corruption)."""
+    """The secret store file exists but cannot be read or written."""
 
 
 class SecretsStore:
@@ -64,7 +62,8 @@ class SecretsStore:
             prefix=".secrets-", dir=str(self._path.parent)
         )
         try:
-            os.fchmod(fd, 0o600)
+            with contextlib.suppress(AttributeError, OSError):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(values, handle, ensure_ascii=False, sort_keys=True)
                 handle.write("\n")
@@ -77,16 +76,13 @@ class SecretsStore:
             os.chmod(self._path, 0o600)
 
     def get(self, key: str) -> str | None:
-        """Read one secret value (BFF-internal use only, never echoed)."""
         return self._load().get(key)
 
     def configured(self, key: str) -> bool:
-        """Whether a non-empty value is stored for ``key``."""
         value = self._load().get(key)
         return value is not None and value.strip() != ""
 
     def configured_map(self, keys: list[str]) -> dict[str, bool]:
-        """Configured flags for many keys (single read)."""
         values = self._load()
         return {
             key: values.get(key) is not None and values.get(key, "").strip() != ""
@@ -94,18 +90,18 @@ class SecretsStore:
         }
 
     def set(self, key: str, value: str) -> None:
-        """Store a non-empty secret value."""
         if not value.strip():
             raise ValueError("secret value must not be blank")
-        values = self._load()
-        values[key] = value
-        self._save(values)
+        with _lock_for(self._path):
+            values = self._load()
+            values[key] = value
+            self._save(values)
 
     def delete(self, key: str) -> bool:
-        """Remove a secret; True when it existed."""
-        values = self._load()
-        if key not in values:
-            return False
-        del values[key]
-        self._save(values)
-        return True
+        with _lock_for(self._path):
+            values = self._load()
+            if key not in values:
+                return False
+            del values[key]
+            self._save(values)
+            return True

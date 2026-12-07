@@ -7,6 +7,7 @@ item-contents endpoints, the raw entry JSON shape, and the HTML-to-text
 extraction for contentText. Routes never see any of it.
 """
 
+import asyncio
 import re
 import time
 import urllib.parse
@@ -46,7 +47,7 @@ def list_snippet_of(content_html: str | None) -> str | None:
     if not content_html:
         return None
     try:
-        text = html_to_text(content_html)
+        text = html_to_text(content_html[:8192])
     except AdapterError:
         return None
     collapsed = " ".join(text.split())
@@ -305,6 +306,7 @@ class FreshRSSSession:
         self._api_password = settings.FRESHRSS_API_PASSWORD
         self._auth_token: str | None = None
         self._action_token: str | None = None
+        self._login_lock = asyncio.Lock()
 
     async def _authorized_get_json(self, path: str, params: dict[str, str]) -> dict:
         """GET <path> with the auth header; full error mapping; JSON dict."""
@@ -383,33 +385,35 @@ class FreshRSSSession:
     async def _get_auth_token(self) -> str:
         if self._auth_token is not None:
             return self._auth_token
-        try:
-            response = await self._client.post(
-                f"{self._base_url}/api/greader.php/accounts/ClientLogin",
-                data={
-                    "Email": self._username,
-                    "Passwd": self._api_password.get_secret_value(),
-                },
-            )
-        except _NETWORK_ERRORS as exc:
-            raise UpstreamConnectionError(
-                "Could not reach FreshRSS. Is the FreshRSS container running?"
-            ) from exc
-        if response.status_code == 401:
-            raise AuthenticationError(
-                "FreshRSS rejected the credentials. Check FRESHRSS_API_PASSWORD."
-            )
-        if response.status_code != 200:
-            raise UpstreamError(
-                f"FreshRSS ClientLogin returned HTTP {response.status_code}."
-            )
-        token = self._extract_auth_token(response.text)
-        if token is None:
-            raise UpstreamError("FreshRSS ClientLogin response missing Auth token.")
-        self._auth_token = token
-        # A fresh login invalidates any cached action token with it.
-        self._action_token = None
-        return token
+        async with self._login_lock:
+            if self._auth_token is not None:
+                return self._auth_token
+            try:
+                response = await self._client.post(
+                    f"{self._base_url}/api/greader.php/accounts/ClientLogin",
+                    data={
+                        "Email": self._username,
+                        "Passwd": self._api_password.get_secret_value(),
+                    },
+                )
+            except _NETWORK_ERRORS as exc:
+                raise UpstreamConnectionError(
+                    "Could not reach FreshRSS. Is the FreshRSS container running?"
+                ) from exc
+            if response.status_code == 401:
+                raise AuthenticationError(
+                    "FreshRSS rejected the credentials. Check FRESHRSS_API_PASSWORD."
+                )
+            if response.status_code != 200:
+                raise UpstreamError(
+                    f"FreshRSS ClientLogin returned HTTP {response.status_code}."
+                )
+            token = self._extract_auth_token(response.text)
+            if token is None:
+                raise UpstreamError("FreshRSS ClientLogin response missing Auth token.")
+            self._auth_token = token
+            self._action_token = None
+            return token
 
     async def _get_action_token(self, auth_token: str) -> str:
         """Fetch and cache the write action token (GET /token, memory only)."""
@@ -468,20 +472,18 @@ class FreshRSSAdapter(FreshRSSSession):
 
     def __init__(self, client: httpx.AsyncClient, settings: FreshRSSSettings) -> None:
         super().__init__(client, settings)
-        # P2 enrich：标题→订阅 URL 映射缓存（TTL 见 _FEED_MAP_TTL_SECONDS）。
         self._feed_title_to_url: dict[str, str] | None = None
         self._feed_map_at: float = 0.0
+        self._feed_map_lock = asyncio.Lock()
 
     async def _feed_url_map(self) -> dict[str, str]:
-        """feedTitle → feedUrl（订阅清单解析；带 TTL 缓存，fail-open）。
-
-        FreshRSS stream items 只带数字 streamId，不带订阅 URL —— 与
-        search_index._resolve_feed_url 同一决策：标题匹配，解析不到的
-        条目 feedUrl=None（前端来源不可点击，诚实降级）。任何上游失败
-        都收敛为空映射：enrich 是显示级增强，绝不阻塞列表页。
-        """
         now = time.monotonic()
-        if self._feed_title_to_url is None or now - self._feed_map_at > _FEED_MAP_TTL_SECONDS:
+        if self._feed_title_to_url is not None and now - self._feed_map_at <= _FEED_MAP_TTL_SECONDS:
+            return self._feed_title_to_url
+        async with self._feed_map_lock:
+            now = time.monotonic()
+            if self._feed_title_to_url is not None and now - self._feed_map_at <= _FEED_MAP_TTL_SECONDS:
+                return self._feed_title_to_url
             try:
                 feeds = await self.list_feeds()
                 self._feed_title_to_url = {
@@ -490,7 +492,7 @@ class FreshRSSAdapter(FreshRSSSession):
                 self._feed_map_at = now
             except AdapterError:
                 return self._feed_title_to_url or {}
-        return self._feed_title_to_url
+            return self._feed_title_to_url
 
     async def list_feeds(self) -> list[Feed]:
         """Return the LumiRSS feed list, logging in first if needed."""
@@ -686,44 +688,47 @@ class FreshRSSAdapter(FreshRSSSession):
         read: bool | None = None,
         starred: bool | None = None,
     ) -> None:
-        """Set (never toggle) the read/starred state of one entry.
+        await self.set_entries_state([item_id], read=read, starred=starred)
 
-        Set semantics keep writes idempotent: read=True twice stays read.
-        Both fields, when given, are sent in a single edit-tag request.
-        """
+    async def set_entries_state(
+        self,
+        item_ids: list[str],
+        *,
+        read: bool | None = None,
+        starred: bool | None = None,
+    ) -> None:
+        """Set (never toggle) read/starred state for one or more entries in a single batch call."""
         if read is None and starred is None:
             raise ValueError("At least one of read/starred must be provided.")
+        if not item_ids:
+            return
         auth_token = await self._get_auth_token()
         try:
             action_token = await self._get_action_token(auth_token)
             await self._request_edit_tag(
-                auth_token, action_token, item_id, read=read, starred=starred
+                auth_token, action_token, item_ids, read=read, starred=starred
             )
         except AuthenticationError:
-            # Auth or action token rejected: clear both, re-login, get a new
-            # action token, and retry the write exactly once. No loop.
             self._clear_tokens()
             auth_token = await self._get_auth_token()
             action_token = await self._get_action_token(auth_token)
             await self._request_edit_tag(
-                auth_token, action_token, item_id, read=read, starred=starred
+                auth_token, action_token, item_ids, read=read, starred=starred
             )
 
     async def _request_edit_tag(
         self,
         auth_token: str,
         action_token: str,
-        item_id: str,
+        item_ids: list[str] | str,
         *,
         read: bool | None,
         starred: bool | None,
     ) -> httpx.Response:
-        # Both states go into ONE edit-tag request. Repeated form fields need
-        # a list of pairs urlencoded manually: httpx 0.28 AsyncClient treats a
-        # list-of-tuples `data` as a sync stream (RuntimeError).
+        ids = [item_ids] if isinstance(item_ids, str) else item_ids
         fields: list[tuple[str, str]] = [
             ("T", action_token),
-            ("i", item_id),
+            *(("i", item_id) for item_id in ids),
         ]
         if read is not None:
             fields.append(("a" if read else "r", _READ_MARKER))

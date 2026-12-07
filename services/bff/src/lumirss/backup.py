@@ -883,7 +883,7 @@ class BackupEngine:
         workdir = Path(tempfile.mkdtemp(prefix="lumirss-backup-", dir=str(settings.data_dir)))
         try:
             lumi_snapshot = workdir / "lumi.sqlite"
-            db_path = Path(settings.LUMIRSS_DB_PATH).expanduser()
+            db_path = self._db.path
             # 重 IO（SQLite snapshot / 目录遍历 / zip 写）放 worker 线程，
             # 大备份不再冻结事件循环（/health 等继续可用）。
             await asyncio.to_thread(_sqlite_backup, db_path, lumi_snapshot, False)

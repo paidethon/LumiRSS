@@ -229,11 +229,7 @@ class AiSettingsStore:
         )
         stored = {row["key"]: row["value"] for row in rows}
         if stored.get(KEY_TRANSLATION_ENGINE) == "libretranslate":
-            from lumirss.translation_engine_migration import (
-                migrate_libretranslate_engine,
-            )
-
-            stored = await migrate_libretranslate_engine(self._db, stored)
+            stored[KEY_TRANSLATION_ENGINE] = "ai"
         return {
             key: stored.get(key, spec[0])
             for key, spec in _SETTING_SPECS.items()

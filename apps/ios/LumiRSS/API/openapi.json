@@ -2,7 +2,6 @@
  "components": {
   "schemas": {
    "ActivationSourceResult": {
-    "description": "One scheme initial-source subscription attempt (N001).\n\n``ok=False`` is an honest per-URL failure record — activation itself\nis never blocked or rolled back by a source failure.",
     "properties": {
      "error": {
       "nullable": true,
@@ -26,7 +25,6 @@
     "type": "object"
    },
    "ApiVersionInfo": {
-    "description": "GET /api/v1/version (build provenance for Web/BFF skew diagnosis).",
     "properties": {
      "apiVersion": {
       "title": "Apiversion",
@@ -50,7 +48,6 @@
     "type": "object"
    },
    "AuthStatus": {
-    "description": "Login / session-status payload; expiresAt is an ISO-8601 instant.\n\nmode tells the web app WHICH auth layer is active: \"basic\" = proxy\nBasic Auth (the app must not render its own login gate), \"session\" =\nBFF sessions (gate on ``authenticated``). userId/username/role carry\nthe server-verified identity for the account menu — the client never\ndeclares who it is. initialSources is only present on the invite\nactivation response (N001); every other surface omits it entirely.",
     "properties": {
      "authenticated": {
       "title": "Authenticated",
@@ -111,7 +108,6 @@
     "type": "object"
    },
    "Category": {
-    "description": "One item of GET /api/v1/categories (includes empty categories).",
     "properties": {
      "id": {
       "title": "Id",
@@ -129,73 +125,7 @@
     "title": "Category",
     "type": "object"
    },
-   "ContentVariantOption": {
-    "description": "N032：一个可选的正文版本（经同一净化边界渲染）。\n\nkind: \"current\"（上游当前）| \"last_known_full\"（保留的上一个更长\n版本；仅在该版本仍被保留时出现——有界 side table，keep_latest=1）。\ncontentHtml 仍是不可信上游 HTML：Web 端必须经同一 DOMPurify 边界\n渲染，BFF 不做净化（与正文同一安全模型）。",
-    "properties": {
-     "capturedAt": {
-      "nullable": true,
-      "title": "Capturedat",
-      "type": "string"
-     },
-     "contentHtml": {
-      "nullable": true,
-      "title": "Contenthtml",
-      "type": "string"
-     },
-     "kind": {
-      "title": "Kind",
-      "type": "string"
-     },
-     "label": {
-      "title": "Label",
-      "type": "string"
-     },
-     "lengthChars": {
-      "default": 0,
-      "title": "Lengthchars",
-      "type": "integer"
-     }
-    },
-    "required": [
-     "kind",
-     "label"
-    ],
-    "title": "ContentVariantOption",
-    "type": "object"
-   },
-   "ContentVariantsBlock": {
-    "description": "N032：正文明显变短时的版本选择块（未触发 → None）。\n\ntriggered 条件（服务端判定）：当前 contentHtml 长度 < 投影行记录的\n历史最大内容长度（content_max_len）的 40%。真实阈值事实，不猜测\n内容是否「完整」。",
-    "properties": {
-     "currentLength": {
-      "title": "Currentlength",
-      "type": "integer"
-     },
-     "maxLength": {
-      "title": "Maxlength",
-      "type": "integer"
-     },
-     "triggered": {
-      "title": "Triggered",
-      "type": "boolean"
-     },
-     "variants": {
-      "items": {
-       "$ref": "#/components/schemas/ContentVariantOption"
-      },
-      "title": "Variants",
-      "type": "array"
-     }
-    },
-    "required": [
-     "triggered",
-     "currentLength",
-     "maxLength"
-    ],
-    "title": "ContentVariantsBlock",
-    "type": "object"
-   },
    "EntryDetail": {
-    "description": "One article with its body.\n\ncontentText is the safe plain-text rendering (always present);\ncontentHtml is the raw upstream HTML from FreshRSS. contentHtml is\nUNTRUSTED upstream HTML (it comes from external RSS feeds) — the BFF\nonly transports it; sanitizing before rendering is the web client's\nresponsibility. Missing/empty upstream HTML is normalized to None.",
     "properties": {
      "author": {
       "nullable": true,
@@ -210,10 +140,6 @@
      "contentText": {
       "title": "Contenttext",
       "type": "string"
-     },
-     "contentVariants": {
-      "$ref": "#/components/schemas/ContentVariantsBlock",
-      "nullable": true
      },
      "crawledAt": {
       "nullable": true,
@@ -285,7 +211,6 @@
     "type": "object"
    },
    "EntryEnclosure": {
-    "description": "F011：一个媒体附件（原样来自 FreshRSS 响应，仅取 href/type）。",
     "properties": {
      "href": {
       "title": "Href",
@@ -304,7 +229,6 @@
     "type": "object"
    },
    "EntryHiddenByRule": {
-    "description": "F045：命中并屏蔽本条的服务端规则（include_hidden 时附带）。",
     "properties": {
      "reason": {
       "title": "Reason",
@@ -323,7 +247,6 @@
     "type": "object"
    },
    "EntryListItem": {
-    "description": "One article in the entry list — never contains the body.\n\n2026-09 移动端专项 P2/F02/F03 enrich（列表级元数据，非正文）：\n- feedUrl：来源真实订阅 URL（标题→URL 映射解析；解析不到保持\n  None，前端该来源不可点击，诚实降级）；\n- snippet：列表摘要（html_to_text 前 160 字符，纯文本）；\n- coverUrl：封面图（正文首个 http(s) <img src>；仅元数据，是否\n  加载由前端图片模式控制）。",
     "properties": {
      "author": {
       "nullable": true,
@@ -396,7 +319,6 @@
     "type": "object"
    },
    "EntryListResponse": {
-    "description": "Envelope for GET /api/v1/entries.",
     "properties": {
      "filteredCount": {
       "nullable": true,
@@ -424,7 +346,7 @@
     "type": "object"
    },
    "EntryStateUpdate": {
-    "description": "PATCH body: set (never toggle) read/starred; one bool is required.\n\nStrict bools: Pydantic does not coerce 1/0/\"true\" into bool.",
+    "description": "PATCH body: set (never toggle) read/starred; at least one bool required.",
     "properties": {
      "read": {
       "nullable": true,
@@ -441,7 +363,6 @@
     "type": "object"
    },
    "FeedCategory": {
-    "description": "FreshRSS category (stable id + display label, single-category model).",
     "properties": {
      "id": {
       "title": "Id",
@@ -473,7 +394,6 @@
     "type": "object"
    },
    "HealthStatus": {
-    "description": "GET /health/live — liveness only.",
     "properties": {
      "status": {
       "title": "Status",
@@ -487,7 +407,6 @@
     "type": "object"
    },
    "LibrarySearchItem": {
-    "description": "Library leg of unified search (same shape philosophy as SearchItem).",
     "properties": {
      "kind": {
       "title": "Kind",
@@ -531,7 +450,6 @@
     "type": "object"
    },
    "LoginChallenge": {
-    "description": "POST /api/v1/auth/login response when the account has TOTP enabled\n(N007): the password was verified, but the session is minted only\nafter ``POST /auth/totp/verify`` with this short-lived pending token\n(which is NOT a session and grants nothing on its own).",
     "properties": {
      "pendingToken": {
       "title": "Pendingtoken",
@@ -553,7 +471,6 @@
     "type": "object"
    },
    "LoginRequest": {
-    "description": "POST /api/v1/auth/login — username + password (multi-account);\nlegacy single-user mode sends password only.",
     "properties": {
      "password": {
       "maxLength": 256,
@@ -576,7 +493,6 @@
     "type": "object"
    },
    "SearchIndexInfo": {
-    "description": "Honest state of the derived projection behind this response.",
     "properties": {
      "entryCount": {
       "title": "Entrycount",
@@ -600,7 +516,6 @@
     "type": "object"
    },
    "SearchItem": {
-    "description": "One search hit — list metadata plus a safe plain-text snippet.\n\n``snippet`` is plain text extracted from the sanitized content text\n(never HTML); the web client renders it as text only.",
     "properties": {
      "author": {
       "nullable": true,
@@ -618,24 +533,6 @@
      "feedUrl": {
       "title": "Feedurl",
       "type": "string"
-     },
-     "matchPositions": {
-      "items": {
-       "additionalProperties": {
-        "anyOf": [
-         {
-          "type": "string"
-         },
-         {
-          "type": "integer"
-         }
-        ]
-       },
-       "type": "object"
-      },
-      "nullable": true,
-      "title": "Matchpositions",
-      "type": "array"
      },
      "matchedFields": {
       "items": {
@@ -685,7 +582,6 @@
     "type": "object"
    },
    "SearchResponse": {
-    "description": "Envelope for GET /api/v1/search (phase2 G6: + optional library\nleg — additive fields, wire-compatible with older clients).",
     "properties": {
      "elapsedMs": {
       "title": "Elapsedms",
@@ -745,7 +641,6 @@
     "type": "object"
    },
    "Subscription": {
-    "description": "GET/POST /api/v1/subscriptions item (0013 management view).\n\nsubscriptionRef is Lumi-owned and opaque; clients never assemble ids.",
     "properties": {
      "category": {
       "$ref": "#/components/schemas/FeedCategory",
@@ -770,6 +665,30 @@
      "feedUrl"
     ],
     "title": "Subscription",
+    "type": "object"
+   },
+   "SubscriptionCreate": {
+    "properties": {
+     "categoryId": {
+      "nullable": true,
+      "title": "Categoryid",
+      "type": "string"
+     },
+     "feedUrl": {
+      "minLength": 1,
+      "title": "Feedurl",
+      "type": "string"
+     },
+     "title": {
+      "nullable": true,
+      "title": "Title",
+      "type": "string"
+     }
+    },
+    "required": [
+     "feedUrl"
+    ],
+    "title": "SubscriptionCreate",
     "type": "object"
    },
    "TotpVerifyRequest": {
@@ -833,31 +752,6 @@
      "type"
     ],
     "title": "ValidationError",
-    "type": "object"
-   },
-   "lumirss__routers__subscriptions__SubscriptionCreate": {
-    "description": "POST /api/v1/subscriptions body.\n\nfeedUrl must be an absolute http(s) URL (validated before FreshRSS);\ncategoryId, when given, must exist (404 otherwise); title is optional\n(a blank title is treated as absent — the feed's own title is used).",
-    "properties": {
-     "categoryId": {
-      "nullable": true,
-      "title": "Categoryid",
-      "type": "string"
-     },
-     "feedUrl": {
-      "minLength": 1,
-      "title": "Feedurl",
-      "type": "string"
-     },
-     "title": {
-      "nullable": true,
-      "title": "Title",
-      "type": "string"
-     }
-    },
-    "required": [
-     "feedUrl"
-    ],
-    "title": "SubscriptionCreate",
     "type": "object"
    }
   }
@@ -993,7 +887,6 @@
   },
   "/api/v1/categories": {
    "get": {
-    "description": "All categories including empty ones (tag/list folders).\n\nSame id/label contract as the category objects on /api/v1/feeds —\nthere is exactly one category model in Lumi.",
     "operationId": "categories_api_v1_categories_get",
     "responses": {
      "200": {
@@ -1016,7 +909,7 @@
   },
   "/api/v1/entries": {
    "get": {
-    "description": "One filtered page of entries — list fields only, never bodies.\n\nFiltering happens upstream (FreshRSS). Cursor rules: without a cursor,\na missing view means \"all\"; with a cursor, a missing view/feedUrl/\nsourceType/categoryId adopts the cursor's scope, while an explicit\nview/feedUrl/sourceType/categoryId must match the cursor's scope\nexactly (else 400, before touching FreshRSS).\n\n0011 scope 扩展（§6/§13，全部服务端过滤，不用已加载页假筛选）：\n- sourceType：当前唯一合法值 \"rss\"（全部条目都是 RSS；契约上独立\n  于“全部”，未来新增来源后有真实过滤行为）；\n- categoryId：FreshRSS 分类（greader label stream，适配器含默认\n  分类本地化名 fallback）；\n- feedUrl 与 categoryId 互斥（两者同时出现 → 400）。\n\nN034：``sort=received`` —— 页内按投影接收/投影时间（fetched_at）\n降序重排（服务端执行，query param 真实生效）；上游 continuation\n分页语义不变（页边界仍由 FreshRSS 决定，诚实边界）。同时为页内\n条目附带 timeCredibility（投影摄取时分类的发布时间异常）。\n\nFIX-239 显式排序规则（timeline ordering contract）：默认时间线按\n**上游发表时间**排序（FreshRSS 域内事实，Lumi 不改写）；声明为远\n未来的条目因此可能停留在时间线顶部——这类条目由投影摄取时标记\n（timeCredibility=future，N034），且 ``sort=received`` 提供按接收\n时间排序的显式逃生通道（接收序与声明日期无关，未来日期不能霸占\n排序）。转换型来源（API Sources）在生成 Atom 时直接封顶远未来声\n明日期（api_sources._entry_timing），不让未来条目进入上游时间线。",
+    "description": "One filtered page of entries — list metadata only, never bodies.",
     "operationId": "entries_api_v1_entries_get",
     "parameters": [
      {
@@ -1083,33 +976,6 @@
        "title": "Includehidden",
        "type": "boolean"
       }
-     },
-     {
-      "in": "query",
-      "name": "sort",
-      "required": false,
-      "schema": {
-       "enum": [
-        "received"
-       ],
-       "nullable": true,
-       "title": "Sort",
-       "type": "string"
-      }
-     },
-     {
-      "in": "query",
-      "name": "attention",
-      "required": false,
-      "schema": {
-       "enum": [
-        "must_read",
-        "excl_low"
-       ],
-       "nullable": true,
-       "title": "Attention",
-       "type": "string"
-      }
      }
     ],
     "responses": {
@@ -1139,7 +1005,7 @@
   },
   "/api/v1/entries/{entry_ref}": {
    "get": {
-    "description": "One entry as plain text. Invalid refs are rejected before FreshRSS;\nreading a detail never marks anything as read (read-only milestone).\n\nF048：来源覆盖 extract_policy='web' 时，经安全有界抓取层抓原文正文\n（article_extract + SSRF 校验，≤2MB，不执行 JS），结果缓存于\nentry_extract_cache；失败回退 RSS 正文并置 extractionFailed=true。",
+    "description": "Fetch one entry detail. Opening a detail NEVER marks anything as read.",
     "operationId": "entry_detail_api_v1_entries__entry_ref__get",
     "parameters": [
      {
@@ -1189,7 +1055,7 @@
   },
   "/api/v1/entries/{entry_ref}/state": {
    "patch": {
-    "description": "Set the read/starred state of one entry (set semantics, not toggle).\n\n204 means FreshRSS accepted the write; it does not re-confirm that the\nentry exists. Invalid refs and invalid bodies are rejected before any\nFreshRSS call. The accepted state is mirrored into the derived search\nprojection so its unread/starred filters stay fresh between syncs.",
+    "description": "Set the read/starred state of one entry (set semantics, never toggle).",
     "operationId": "entry_state_api_v1_entries__entry_ref__state_patch",
     "parameters": [
      {
@@ -1232,7 +1098,7 @@
   },
   "/api/v1/search": {
    "get": {
-    "description": "Global search over the derived projection.\n\n``q`` is required (1-200 characters, at most 4 whitespace-split terms).\n``state`` accepts \"unread\" (default: all); ``favorite`` filters\nstarred entries; ``from``/``to`` are inclusive/exclusive ISO dates\n(YYYY-MM-DD). ``categoryId``/``feedUrl`` scope the search; the two\nare mutually exclusive. F29 advanced conditions (optional):\n``intitle`` (title-only, ≤2 terms), ``phrase`` (exact phrase),\n``exclude`` (excluded terms, ≤2) — bound into the cursor scope so\npagination never drifts across changed conditions. NEW-364:\n``author`` filters on the indexed author column (LIKE, bound into\nthe cursor scope like every other condition).\n\nEach leg paginates independently: ``cursor`` keys the RSS leg,\n``libraryCursor`` the library leg; both cursors are bound to the\nquery scope and rejected (400) on mismatch. A ``null`` cursor next\nto a non-null ``libraryCursor`` means the RSS leg is exhausted.",
+    "description": "Global full-text search across RSS entries and Library items.",
     "operationId": "search_api_v1_search_get",
     "parameters": [
      {
@@ -1333,66 +1199,6 @@
        "title": "To",
        "type": "string"
       }
-     },
-     {
-      "in": "query",
-      "name": "intitle",
-      "required": false,
-      "schema": {
-       "nullable": true,
-       "title": "Intitle",
-       "type": "string"
-      }
-     },
-     {
-      "in": "query",
-      "name": "phrase",
-      "required": false,
-      "schema": {
-       "nullable": true,
-       "title": "Phrase",
-       "type": "string"
-      }
-     },
-     {
-      "in": "query",
-      "name": "exclude",
-      "required": false,
-      "schema": {
-       "nullable": true,
-       "title": "Exclude",
-       "type": "string"
-      }
-     },
-     {
-      "in": "query",
-      "name": "hasSummary",
-      "required": false,
-      "schema": {
-       "nullable": true,
-       "title": "Hassummary",
-       "type": "boolean"
-      }
-     },
-     {
-      "in": "query",
-      "name": "author",
-      "required": false,
-      "schema": {
-       "nullable": true,
-       "title": "Author",
-       "type": "string"
-      }
-     },
-     {
-      "in": "query",
-      "name": "expandSynonyms",
-      "required": false,
-      "schema": {
-       "default": true,
-       "title": "Expandsynonyms",
-       "type": "boolean"
-      }
      }
     ],
     "responses": {
@@ -1422,7 +1228,6 @@
   },
   "/api/v1/subscriptions": {
    "get": {
-    "description": "Management view of all subscriptions (0013).\n\nEach item carries the Lumi-owned opaque subscriptionRef (built from\nFreshRSS's feed/<N> stream id — clients never assemble ids themselves)\nplus title/feedUrl/category. The read path (GET /api/v1/feeds) stays\nuntouched and compatible.",
     "operationId": "subscriptions_api_v1_subscriptions_get",
     "responses": {
      "200": {
@@ -1443,13 +1248,12 @@
     "summary": "Subscriptions"
    },
    "post": {
-    "description": "Subscribe to a feed URL; returns the server-confirmed subscription.\n\n409 when already subscribed (checked before any write); 400 feed_rejected\nwhen FreshRSS cannot add the feed. The write is attempted exactly once\n(no retry on timeout — clients re-read and reconcile).\n\nN191：管理员策略包（user_quotas.maxSources）在此事前拦截——按当前\n用户投影 search_feeds 计数，第 N+1 个来源直接 429 quota_exceeded，\nFreshRSS 侧零请求；成员没有任何路径可以提升该上限（设置端点是\nadmin-only，且本路由执行不读任何客户端提供的上限）。",
     "operationId": "create_subscription_api_v1_subscriptions_post",
     "requestBody": {
      "content": {
       "application/json": {
        "schema": {
-        "$ref": "#/components/schemas/lumirss__routers__subscriptions__SubscriptionCreate"
+        "$ref": "#/components/schemas/SubscriptionCreate"
        }
       }
      },

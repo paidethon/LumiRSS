@@ -62,16 +62,15 @@ FreshRSS 容器 cron（`LUMIRSS_FRESHRSS_CRON_MIN`）；BFF 没有第二套
 
 | 数据 | 权威位置 |
 | --- | --- |
-| 身份 / 会话 / 邀请 / FreshRSS 池 / 审计 | Lumi 控制库（`lumi.sqlite`） |
+| 身份 / 会话 / 邀请 / FreshRSS 池 / 审计 | Lumi 控制库（`lumi.sqlite`，`schema_kind="control"`） |
 | RSS feeds / categories / entries、read / starred、订阅 / 分类 / OPML（按账号隔离） | FreshRSS（每账号一个 FreshRSS 用户；订阅经 `FreshRSSControlAdapter` 管理） |
-| API 来源配置、收件箱连接器与推送内容（`api_item`）、邮件桥 spool、书签 / 剪藏 / 快照、标签 / 工作区 / 收藏、Agent 会话（全部按账号隔离） | 每用户库（`users/<uid>/lumi.sqlite`） |
-| Obsidian vault 内容 | vault 文件系统本身（Lumi 只保留单向、可删除重建的投影） |
+| 稍后读队列（`read_later_items`）、书签（`library_bookmarks`）、服务端清洗网页剪藏（`library_clips`）、静音过滤规则（`feed_filter_rules`） | 每用户库（`users/<uid>/lumi.sqlite`，`schema_kind="user"`，连接池 WAL 模式） |
 | RSSHub 路由目录（Lumi 精选元数据） | BFF 静态 `CATALOG`（pinned 实例逐一验证） |
-| RSSHub 期望/已应用配置、AI 非机密设置与 purpose 映射、AI 结果、便携设置（`app.settings`）、备份账本（全部按账号隔离） | 每用户库 |
+| RSSHub 期望/已应用配置、AI 非机密设置与 purpose 映射、AI 摘要与段落翻译缓存、便携设置（`app.settings`）、备份账本（全部按账号隔离） | 每用户库 |
 | RSSHub 实例地址 | `RSSHUB_BASE_URL` / `RSSHUB_FRESHRSS_BASE_URL`（见 [configuration](/configuration)） |
-| 设备本地设置（布局宽度、自定义字体、过滤规则、阅读外观） | 浏览器 localStorage / IndexedDB，不上传 |
+| 设备本地状态（本地设置镜像、音频续播进度） | 浏览器 localStorage，切换账号即清理 |
 | AI API keys、WebDAV 密码、RSSHub 机密、FreshRSS API 密码 | `secrets.json`（0600；per-user secrets 随用户库目录；刻意置于 DB 与备份之外） |
-| RAG 向量 / 各类搜索投影 | 无主派生物：可重建、不进备份（library 资产本身是 owned 数据，进备份） |
+| FTS5 trigram 全文搜索投影（`search_entries` / `search_entries_fts` / `search_library_fts`） | 无主派生物：100% 可重建 |
 
 ## 账户与数据分层 {#accounts}
 
@@ -83,8 +82,7 @@ FreshRSS 容器 cron（`LUMIRSS_FRESHRSS_CRON_MIN`）；BFF 没有第二套
   `instance_settings`（实例级开关）、`audit_log`、`token_owner_index` 与
   机器会话。
 - **每用户业务库**：每个账号的全部业务数据位于
-  `<data_dir>/users/<uid>/lumi.sqlite`，旁边是 per-user `secrets.json`；
-  历史单用户 schema 与各 store 原样运行在用户库文件上。
+  `<data_dir>/users/<uid>/lumi.sqlite`（`schema_kind="user"`，与控制库表结构严格分离，零冗余表），旁边是 per-user `secrets.json`；每个数据库路径维护独立有界 SQLite WAL 连接池（`storage.py`），避免逐次请求重复握手与 PRAGMA 开销。
 - **身份只由服务端派生**：`RoutingDatabase` 经 ContextVar 把每个连接解析
   到当前请求的用户库（session 中间件或后台任务显式绑定）。没有验证身份
   的请求触碰私有库是硬错误——不存在匿名回退库；**前端声明的任何
@@ -195,50 +193,32 @@ Lumi DTO；Web 只经 BFF 读写。
 FreshRSS 1.29.1 的 greader API 不提供搜索（实测 `search` 参数被忽略），
 因此 Lumi 在自己的 SQLite 维护一个**派生的、100% 可重建的**搜索投影：
 
-- 表：`search_entries`（条目文本 + read/star 镜像）、`search_feeds`
-  （feed → category）、`search_meta`（同步水位）。删除全部投影表不丢失
+- 表：`search_entries` + 外部内容虚表 `search_entries_fts`（`tokenize='trigram'`）、`search_feeds`
+  （feed → category）、`search_meta`（同步水位），以及资料库索引 `search_library` + `search_library_fts`。删除全部投影表不丢失
   任何 RSS 状态；投影只服务于搜索，搜索结果的打开仍走 FreshRSS 支撑的
   entry 端点——它不是 RSS 影子库。
 - 同步：BFF 后台任务按 `LUMIRSS_SEARCH_SYNC_INTERVAL`（默认 60s）增量
   同步（newest-first 翻页，"已完全见过的页"即停，增量轮有页数上限）；
-  启动时投影为空 → 自动全量重建（自愈）；经 BFF 的 read/star 写入
+  启动时投影为空 → 自动全量重建（自愈）；经 BFF 的单条与批量 `POST /api/v1/entries/mark-read` 状态写入
   best-effort 镜像进投影；`POST /api/v1/search/rebuild` 手动全量重建。
-- 查询语义：空白切词、最多 4 词 AND、title/正文纯文本/author 大小写
-  不敏感子串匹配（参数化 LIKE，通配符转义按字面）；过滤 `state`/
+- 查询语义：空白切词、最多 4 词 AND；词长 `>= 3` 走 SQLite FTS5 `trigram` `MATCH` 倒排加速（天然覆盖中英文任意子串匹配），短词 `< 3` 自动回退参数化 `LIKE`；过滤 `state`/
   `favorite`/日期/`feedUrl`/`categoryId`；newest-first + keyset 分页
   （opaque cursor）。
-- 统一搜索两条腿并列：RSS 腿 + 库腿（`search_library`：书签/剪藏/收件箱
-  /Obsidian 笔记），`favorite=true` 作用于两腿；两腿独立失败——库腿异常
+- 统一搜索两条腿并列：RSS 腿 + 资料库腿（`search_library`：书签与网页剪藏），两腿独立失败——库腿异常
   时 RSS 结果照常返回，`libraryError` 如实上报。
-- RAG 语义检索是可选第三条腿（sqlite-vec + fastembed，显式启用、空闲
-  卸载），由 Agent 工作台与 RAG 端点消费。
 
-## Phase-2 knowledge-workbench surface
+## 核心资料库与稍后读
 
-- **Lumi library**：书签（URL 与 `rss:` 引用）、服务端剪藏（`monolith`
-  服务端管线 + allow-list 清洗）、离线快照（sha256 去重 + 配额按物理
-  字节计费）；统一卡片解析走 Source Registry。
-- **来源接入**：API 来源（JMESPath → Atom → FreshRSS 订阅）、邮件桥
-  （webhook/IMAP → 清洗 → FreshRSS 订阅 + 摘要）、收件箱推送来源
-  （bearer webhook，(source, guid) 幂等）；`GET /api/v1/sources` 是
-  只读统一注册表。九类来源的用户视角见 [usage](/usage#sources)。
-- **RAG**：sqlite-vec + fastembed 低内存语义索引，显式启用、空闲卸载。
-- **Agent 工作台**：只读工具真实执行；写工具一律 row-bound 审批记录
-  （10 分钟过期），批准才执行。
-- **日报与简报**：日报按配置收割搜索投影 → AI 结构化生成（严格校验，
-  失败≠发布）→ upsert 期刊 → `GET /feeds/gpt-digest/{token}.atom` 只读
-  输出（GET 永不触发生成）；简报 = 人工策展 + AI 起草，发布需显式确认。
+- **稍后读队列（`read_later_items`）**：独立于 FreshRSS 星标的待读队列（`GET /api/v1/read-later`、`GET /api/v1/read-later/refs`、`PUT/DELETE /api/v1/read-later/{entry_ref}`），列表时间线与阅读器共用单次 `refs` 查询，零 N+1 请求。
+- **书签与网页剪藏**：URL / `rss:` 引用书签（支持浏览器 Netscape HTML 导入导出）与服务端 SSRF 钉死抓取、正文提取并经 allow-list 净化的网页剪藏（`library_clips`）。
 
 ## Reader 内容管线
 
 ```text
-raw RSS HTML → inert DOM → controlled transforms（OpenCC 简繁、bionic、
-Shiki 高亮）→ DOMPurify.sanitize（最终安全边界）→ ArticleContent
-（全应用唯一 dangerouslySetInnerHTML 注入点）
+raw RSS HTML → 单次 DOMParser inert DOM → controlled transforms（安全外链与图片懒加载、目录锚点、可选 OpenCC 简繁、可选 Shiki 高亮）→ DOMPurify.sanitize（最终安全边界）→ ReaderPane (.article-content)
 ```
 
-外部链接经 `safeExternalHttpUrl` 校验（仅绝对 http/https），渲染为
-`target="_blank" rel="noopener noreferrer"`。视觉/交互规则见
+双语对照与仅译文视图通过 `annotateBlocks` 对段落编号后，经 `applyOverlay` **严格以 `textContent` 注入译文节点**，模型输出永不进入 HTML 解析器。外部链接经 `safeExternalHttpUrl` 与 DOMPurify `afterSanitizeAttributes` 钩子双重加固为 `target="_blank" rel="noopener noreferrer"`。视觉/交互规则见
 [design-system](/design-system)。
 
 iOS 正文边界（`apps/ios/LumiRSS/Reader/`）——同一威胁模型的原生实现：

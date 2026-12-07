@@ -191,6 +191,51 @@ class AuthStore:
         )
         return raw, expires
 
+    async def resolve_session_principal(
+        self,
+        raw_token: str,
+        max_age_days: int,
+        *,
+        renew_threshold_days: int = 30,
+        last_seen_granularity_s: int = 3600,
+    ) -> dict[str, str] | None:
+        """Single-query session + active user resolution with throttled sliding renewal."""
+        await self._db.migrate()
+        token_hash = _hash_token(raw_token)
+        row = await self._db.fetch_one(
+            "SELECT s.expires_at AS expires_at, s.last_seen_at AS last_seen_at, "
+            "s.user_id AS user_id, u.role AS role, u.username AS username, u.status AS status "
+            "FROM auth_sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token_hash = ?",
+            (token_hash,),
+        )
+        if row is None:
+            return None
+        now = _now()
+        expires_at = int(row["expires_at"])
+        if expires_at <= now:
+            return None
+        if str(row["status"]) != "active":
+            return None
+        last_seen = int(row["last_seen_at"])
+        renew_at = expires_at - renew_threshold_days * 86400
+        if now >= renew_at:
+            new_expiry = now + max_age_days * 86400
+            await self._db.execute(
+                "UPDATE auth_sessions SET expires_at = ?, last_seen_at = ? WHERE token_hash = ?",
+                (new_expiry, now, token_hash),
+            )
+        elif now - last_seen >= last_seen_granularity_s:
+            await self._db.execute(
+                "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
+                (now, token_hash),
+            )
+        return {
+            "user_id": str(row["user_id"]),
+            "role": str(row["role"]),
+            "username": str(row["username"]),
+        }
+
     async def get_valid_session_user(self, raw_token: str) -> tuple[str, int] | None:
         """(user_id, expires_at) if the token maps to an unexpired session
         whose user still exists and is active (paused users lose access

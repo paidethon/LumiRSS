@@ -16,8 +16,7 @@
  */
 
 import { useReaderUi } from '../store/reader-ui'
-import type { AppSection } from '../store/reader-ui'
-import type { ContentScope } from './navigation'
+import type { AppSection, ContentScope } from '../store/reader-ui'
 
 const HISTORY_KEY = 'lumi'
 

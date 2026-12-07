@@ -38,10 +38,11 @@ class SearchFeedStore:
         per sync instead of one per feed)."""
 
         def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM search_feeds")
             for feed in feeds:
                 conn.execute(
                     "INSERT INTO search_feeds (feed_url, feed_title, category_id, refreshed_at) VALUES (?, ?, ?, ?)",
-                    (feed.feed_url, feed.title, feed.category_id, refreshed_at),
+                    (feed.feed_url, feed.title or "", feed.category_id, refreshed_at),
                 )
 
         await transaction(self._db, _tx)
