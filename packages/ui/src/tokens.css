@@ -1,0 +1,86 @@
+:root,
+[data-theme="stone-light"] {
+  --lumi-bg-canvas: #f7f6f2;
+  --lumi-bg-surface: #ffffff;
+  --lumi-bg-subtle: #efede7;
+  --lumi-bg-elevated: #ffffff;
+  --lumi-fg-primary: #1c1b18;
+  --lumi-fg-secondary: #57534e;
+  --lumi-fg-muted: #78716c;
+  --lumi-border: #e4e1d8;
+  --lumi-accent: #9a3412;
+  --lumi-accent-fg: #ffffff;
+  --lumi-accent-soft: #ffedd5;
+  --lumi-focus-ring: #c2410c;
+  --lumi-danger: #b91c1c;
+  --lumi-success: #15803d;
+  --lumi-radius-sm: 4px;
+  --lumi-radius-md: 6px;
+  --lumi-radius-lg: 8px;
+  --lumi-font-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --lumi-font-serif: "Source Serif 4", "Noto Serif SC", "Songti SC", Georgia, serif;
+}
+
+[data-theme="paper-ink"] {
+  --lumi-bg-canvas: #f3ecdc;
+  --lumi-bg-surface: #faf5e8;
+  --lumi-bg-subtle: #ebe2ce;
+  --lumi-bg-elevated: #fcf8ee;
+  --lumi-fg-primary: #231f1a;
+  --lumi-fg-secondary: #5c5346;
+  --lumi-fg-muted: #7d7263;
+  --lumi-border: #dcd1ba;
+  --lumi-accent: #a62c2b;
+  --lumi-accent-fg: #fffaf0;
+  --lumi-accent-soft: #f5dad8;
+  --lumi-focus-ring: #a62c2b;
+}
+
+[data-theme="stone-dark"] {
+  --lumi-bg-canvas: #141413;
+  --lumi-bg-surface: #1c1b19;
+  --lumi-bg-subtle: #262522;
+  --lumi-bg-elevated: #242320;
+  --lumi-fg-primary: #eceae4;
+  --lumi-fg-secondary: #a8a29e;
+  --lumi-fg-muted: #78716c;
+  --lumi-border: #312f2b;
+  --lumi-accent: #ea580c;
+  --lumi-accent-fg: #ffffff;
+  --lumi-accent-soft: #431407;
+  --lumi-focus-ring: #fb923c;
+  --lumi-danger: #ef4444;
+  --lumi-success: #22c55e;
+}
+
+[data-eink="true"] {
+  --lumi-bg-canvas: #ffffff !important;
+  --lumi-bg-surface: #ffffff !important;
+  --lumi-bg-subtle: #f2f2f2 !important;
+  --lumi-bg-elevated: #ffffff !important;
+  --lumi-fg-primary: #000000 !important;
+  --lumi-fg-secondary: #1a1a1a !important;
+  --lumi-fg-muted: #333333 !important;
+  --lumi-border: #000000 !important;
+  --lumi-accent: #000000 !important;
+  --lumi-accent-fg: #ffffff !important;
+  --lumi-accent-soft: #e5e5e5 !important;
+}
+
+[data-eink="true"] *,
+[data-eink="true"] *::before,
+[data-eink="true"] *::after {
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

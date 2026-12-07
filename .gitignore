@@ -1,71 +1,28 @@
-# Local environment
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+apps/web/dist/
+coverage/
+.pnpm-store/
+
+# Runtime & Local Data (never commit user databases or secrets)
+/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+secrets.json
 .env
 .env.*
 !.env.example
-!.env.prod.example
 
-# Local agent overrides
-AGENTS.local.md
-
-# Runtime data
-data/
-backups/
-logs/
-
-# E2E (Playwright) artifacts
-apps/web/test-results/
-apps/web/e2e/.auth/
-apps/web/playwright-report/
-apps/web/blob-report/
-playwright/.cache/
-
-# Databases
-*.sqlite
-*.sqlite-*
-*.db
-
-# Python
-__pycache__/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.venv/
-
-# Node
-node_modules/
-dist/
-# …except the progress dashboard: its dist/ is generated but committed so the
-# deployment is reproducible from the repo (npm run build:dashboard regenerates;
-# npm run check:dashboard guards drift).
-!tools/progress-dashboard/dist/
-coverage/
-
-# Editors and OS
+# Tauri / OS / Editor
+apps/desktop/src-tauri/gen/
 .DS_Store
 .idea/
 .vscode/
-
-# Task bundles / local archives
-*.zip
-
-# IDE agent session state (Qoder/Mimosa)
-.mimosa/
-.serena/
-
-# Local task working files (tool prep, sanitized outputs) — never committed
-.work/
-
-# VitePress docs site build/cache (package.json at root is docs tooling only)
-docs/.vitepress/dist/
-docs/.vitepress/cache/
-.web-test.log
-.playwright-mcp/
-LumiRSS-2.0.1-ZCode-R2/
-.pnpm-store/
-
-# iOS (apps/ios) — generated project & build outputs; the committed
-# sources of truth are project.yml + Swift sources + filtered openapi.
-apps/ios/LumiRSS.xcodeproj/
-apps/ios/build/
-apps/ios/DerivedData/
-apps/ios/.swiftpm/
+*.log

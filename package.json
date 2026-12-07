@@ -1,25 +1,24 @@
 {
-  "name": "lumirss-docs",
+  "name": "lumirss-workspace",
+  "version": "3.0.0-alpha.0",
   "private": true,
   "type": "module",
-  "description": "Documentation site tooling only — the Web app lives in apps/web (pnpm), the BFF in services/bff (uv).",
+  "packageManager": "pnpm@11.7.0",
   "scripts": {
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs",
-    "build:dashboard": "node tools/progress-dashboard/build.mjs",
-    "check:dashboard": "node tools/progress-dashboard/check.mjs",
-    "lint:commits": "commitlint --from ${BASE_SHA:-origin/main~20} --to HEAD",
-    "check:version": "python3 scripts/check-version.py",
-    "check:docs-nav": "python3 scripts/check_docs_nav.py",
-    "perf:soak": "node tools/perf/load-soak.mjs"
+    "typegen": "cargo run -p lumi-typegen",
+    "typegen:check": "cargo run -p lumi-typegen -- --check",
+    "dev:web": "pnpm --filter @lumi/web dev",
+    "dev:server": "cargo run -p lumid -- serve --bind 127.0.0.1:8080 --data-dir ./data",
+    "build:web": "pnpm --filter @lumi/web build",
+    "build:lumid": "pnpm build:web && cargo build --release -p lumid",
+    "typecheck": "pnpm -r typecheck",
+    "test:web": "pnpm --filter @lumi/web test",
+    "test:rust": "cargo test -p lumi-core -p lumid -p lumi-cli -p lumi-typegen",
+    "lint:ui-boundary": "node scripts/check_ui_boundary.mjs",
+    "lint:docs": "node scripts/check_docs_allowlist.mjs",
+    "check": "pnpm lint:docs && pnpm lint:ui-boundary && pnpm typegen:check && pnpm typecheck && pnpm test:web && pnpm build:web && cargo fmt --all -- --check && cargo clippy -p lumi-core -p lumid -p lumi-cli -p lumi-typegen -- -D warnings && pnpm test:rust"
   },
   "devDependencies": {
-    "vitepress": "^1.6.4",
-    "@commitlint/cli": "^19.6.0",
-    "@commitlint/config-conventional": "^19.6.0"
-  },
-  "allowScripts": {
-    "esbuild@0.21.5": true
+    "typescript": "^5.7.3"
   }
 }

@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/__tests__/m0-foundation.test.tsx","./src/lib/sanitize.ts","./src/store/ui-store.ts","./src/transport/http.ts","./src/transport/index.ts","./src/transport/tauri.ts","./vite.config.ts"],"version":"5.7.3"}

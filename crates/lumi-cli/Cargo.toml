@@ -1,0 +1,18 @@
+[package]
+name = "lumi-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lumi"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lumi-core = { path = "../lumi-core" }
+serde_json.workspace = true
