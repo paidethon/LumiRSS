@@ -4,15 +4,25 @@ import type {
   AuthSuccessResponse,
   BootstrapStatus,
   CommitBatchResponse,
+  ConfigureSyncRequest,
   CreateInviteRequest,
+  DocumentView,
   DomainCommand,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
   LumiTransport,
+  OpmlExportResponse,
+  OpmlImportRequest,
+  OpmlImportResponse,
   RebuildReport,
+  RefreshSourcesRequest,
+  RefreshSourcesResponse,
   SearchHit,
   SetupRequest,
+  SubscribeSourceRequest,
+  SubscribeSourceResponse,
+  SyncStatusSnapshot,
   UserSummary,
   WorkspaceSnapshot,
 } from "@lumi/contracts";
@@ -50,6 +60,40 @@ export class TauriIpcTransport implements LumiTransport {
 
   commitEvents(commands: DomainCommand[]): Promise<CommitBatchResponse> {
     return invoke<CommitBatchResponse>("lumi_commit_events", { req: { commands } });
+  }
+
+  subscribeSource(req: SubscribeSourceRequest): Promise<SubscribeSourceResponse> {
+    return invoke<SubscribeSourceResponse>("lumi_subscribe_source", { req });
+  }
+
+  refreshSources(
+    req: RefreshSourcesRequest = { source_ids: null, force: false },
+  ): Promise<RefreshSourcesResponse> {
+    return invoke<RefreshSourcesResponse>("lumi_refresh_sources", { req });
+  }
+
+  extractDocument(documentId: string): Promise<DocumentView> {
+    return invoke<DocumentView>("lumi_extract_document", { req: { document_id: documentId } });
+  }
+
+  importOpml(req: OpmlImportRequest): Promise<OpmlImportResponse> {
+    return invoke<OpmlImportResponse>("lumi_import_opml", { req });
+  }
+
+  exportOpml(): Promise<OpmlExportResponse> {
+    return invoke<OpmlExportResponse>("lumi_export_opml");
+  }
+
+  getSyncStatus(): Promise<SyncStatusSnapshot> {
+    return invoke<SyncStatusSnapshot>("lumi_sync_status");
+  }
+
+  configureSync(req: ConfigureSyncRequest): Promise<SyncStatusSnapshot> {
+    return invoke<SyncStatusSnapshot>("lumi_configure_sync", { req });
+  }
+
+  triggerSync(): Promise<SyncStatusSnapshot> {
+    return invoke<SyncStatusSnapshot>("lumi_trigger_sync");
   }
 
   search(query: string, limit = 30): Promise<SearchHit[]> {

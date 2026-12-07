@@ -15,7 +15,7 @@ use crate::error::{ErrorCode, LumiError, LumiResult};
 use crate::models::{
     ActivateInviteRequest, AuthSuccessResponse, BootstrapStatus, CreateInviteRequest,
     InviteCreatedResponse, InviteSummary, LoginRequest, RuntimeHabitat, SetupRequest, UserRole,
-    UserSummary, APP_VERSION,
+    UserSummary, APP_VERSION, PROTOCOL_VERSION,
 };
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -102,6 +102,7 @@ impl ControlStore {
 
         Ok(BootstrapStatus {
             version: APP_VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
             habitat: RuntimeHabitat::Server,
             needs_setup: user_count == 0,
             allow_public_registration,

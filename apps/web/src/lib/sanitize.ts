@@ -1,4 +1,5 @@
 import DOMPurify from "dompurify";
+import type { DocumentCoordinates } from "@lumi/contracts";
 
 const SAFE_PROTOCOL_RE = /^(?:https?:|mailto:|#)/i;
 
@@ -62,4 +63,28 @@ export function sliceCoordinateSentences(
     }
   }
   return sentences;
+}
+
+/**
+ * Resolves the 0-based `block_index` containing `sentenceIndex` using `DocumentCoordinates`
+ * Unicode code-point offsets so reading cursors and annotations record accurate block anchors.
+ */
+export function resolveBlockIndexForSentence(
+  coordinates: DocumentCoordinates | null | undefined,
+  sentenceIndex: number,
+): number {
+  if (!coordinates || coordinates.block_offsets.length === 0) {
+    return 0;
+  }
+  const sentOffset = coordinates.sentence_offsets[sentenceIndex] ?? 0;
+  let blockIdx = 0;
+  for (let i = 0; i < coordinates.block_offsets.length; i += 1) {
+    const bOff = coordinates.block_offsets[i] ?? 0;
+    if (bOff <= sentOffset) {
+      blockIdx = i;
+    } else {
+      break;
+    }
+  }
+  return blockIdx;
 }

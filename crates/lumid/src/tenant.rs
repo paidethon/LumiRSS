@@ -4,22 +4,57 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use lumi_core::{ControlStore, ErrorCode, LumiError, LumiResult, UserStore};
+use lumi_core::{
+    fetcher::{FetchConfig, DEFAULT_POLL_INTERVAL_MS},
+    ingest::IngestionCoordinator,
+    net::SsrfGuard,
+    ControlStore, ErrorCode, LumiError, LumiResult, UserStore,
+};
 
 pub struct AppState {
     data_dir: PathBuf,
     pub control: ControlStore,
+    pub ingestor: Arc<IngestionCoordinator>,
     tenants: RwLock<HashMap<String, Arc<UserStore>>>,
 }
 
 impl AppState {
     pub fn open(data_dir: impl AsRef<Path>) -> LumiResult<Arc<Self>> {
+        let allow_env = std::env::var("LUMID_SSRF_ALLOW_HOSTS").unwrap_or_default();
+        let allowed: Vec<String> = allow_env
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let poll_ms = std::env::var("LUMID_POLL_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+
+        Self::open_with_guard(
+            data_dir,
+            SsrfGuard::new(allowed),
+            FetchConfig::default(),
+            poll_ms,
+        )
+    }
+
+    pub fn open_with_guard(
+        data_dir: impl AsRef<Path>,
+        guard: SsrfGuard,
+        fetch_config: FetchConfig,
+        poll_interval_ms: i64,
+    ) -> LumiResult<Arc<Self>> {
         let root = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(root.join("users"))?;
         let control = ControlStore::open(root.join("control.sqlite"))?;
+        let ingestor =
+            IngestionCoordinator::with_poll_interval_ms(guard, fetch_config, poll_interval_ms)?;
         Ok(Arc::new(Self {
             data_dir: root,
             control,
+            ingestor,
             tenants: RwLock::new(HashMap::new()),
         }))
     }

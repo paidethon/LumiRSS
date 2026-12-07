@@ -1,0 +1,27 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "JSON Feed Fixture",
+  "home_page_url": "https://jsonfeed.example.org/",
+  "feed_url": "https://jsonfeed.example.org/feed.json",
+  "authors": [
+    {
+      "name": "Ferris"
+    }
+  ],
+  "items": [
+    {
+      "id": "item-html-1",
+      "url": "https://jsonfeed.example.org/posts/html-1",
+      "title": "HTML content item",
+      "date_published": "2026-02-01T08:00:00Z",
+      "content_html": "<p>Rendered <a href=\"/docs/guide\">relative guide</a> link.</p>"
+    },
+    {
+      "id": "item-text-unicode-2",
+      "url": "https://jsonfeed.example.org/posts/text-2",
+      "title": "Plain text + Unicode coordinates",
+      "date_published": "2026-02-02T08:00:00Z",
+      "content_text": "Family emoji sentence for Unicode grapheme tests: 👨‍👩‍👧‍👦 在一起阅读 RSS。"
+    }
+  ]
+}

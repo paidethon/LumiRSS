@@ -3,5 +3,8 @@ packages:
   - "apps/web"
   - "apps/desktop"
 
+allowBuilds:
+  esbuild: true
+
 onlyBuiltDependencies:
   - esbuild

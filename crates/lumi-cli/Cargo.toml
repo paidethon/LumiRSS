@@ -16,3 +16,4 @@ anyhow.workspace = true
 clap.workspace = true
 lumi-core = { path = "../lumi-core" }
 serde_json.workspace = true
+tokio.workspace = true

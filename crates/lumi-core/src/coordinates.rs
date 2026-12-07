@@ -1,8 +1,61 @@
 use crate::models::DocumentCoordinates;
 
-/// Builds a deterministic `chapter -> block -> sentence` byte-character offset table
-/// over normalized plain text so highlights, reading progress, sentence-by-sentence focus,
-/// and future reading agents share one coordinate space.
+pub const COORD_ALGO_VERSION: u32 = 1;
+
+/// Deterministically normalizes plain text BEFORE persisting into `DomainCommand` payloads so that
+/// Rust (`plain_text.chars()`) and JavaScript (`Array.from(plainText)`) always share identical
+/// Unicode Scalar Value (code-point) offsets across live ingestion, `rebuild_projections()`, and sync.
+///
+/// Preserves U+200D (ZWJ for multi-codepoint Emoji) and U+200C (ZWNJ for complex scripts),
+/// while stripping U+200B / U+2060 / U+FEFF / U+00AD formatting noise and normalizing `\r\n` -> `\n`.
+pub fn normalize_plain_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                cleaned.push('\n');
+            }
+            '\u{00A0}' | '\t' => cleaned.push(' '),
+            '\u{200B}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}' => {}
+            c if c.is_control() && c != '\n' => {}
+            other => cleaned.push(other),
+        }
+    }
+
+    let mut blocks: Vec<String> = Vec::new();
+    for raw_line in cleaned.split('\n') {
+        let mut line_buf = String::new();
+        let mut prev_space = false;
+        for ch in raw_line.trim().chars() {
+            if ch.is_whitespace() {
+                if !prev_space {
+                    line_buf.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                line_buf.push(ch);
+                prev_space = false;
+            }
+        }
+        if !line_buf.is_empty() {
+            blocks.push(line_buf);
+        }
+    }
+
+    blocks.join("\n\n")
+}
+
+/// Builds a deterministic `chapter -> block -> sentence` Unicode scalar value (code-point)
+/// offset table over normalized plain text so highlights, reading progress, sentence-by-sentence
+/// focus, and future reading agents share one coordinate space.
 pub fn build_coordinates(chapter_index: u32, plain_text: &str) -> DocumentCoordinates {
     let mut block_offsets = Vec::new();
     let mut sentence_offsets = Vec::new();
@@ -79,6 +132,41 @@ pub fn build_coordinates(chapter_index: u32, plain_text: &str) -> DocumentCoordi
     }
 }
 
+/// Deterministically re-anchors an annotation's `quote_text` onto updated `plain_text` and
+/// `DocumentCoordinates` (e.g., when Readability upgrades a teaser summary into full article text).
+/// Returns `(start_block, start_sentence, end_block, end_sentence)` in 0-based indices if matched.
+pub fn reanchor_quote_coordinates(
+    plain_text: &str,
+    coords: &DocumentCoordinates,
+    quote_text: &str,
+) -> Option<(u32, u32, u32, u32)> {
+    let normalized_quote = normalize_plain_text(quote_text);
+    let needle = normalized_quote.trim();
+    if needle.is_empty() || plain_text.is_empty() {
+        return None;
+    }
+
+    let byte_start = plain_text.find(needle)?;
+    let start_char = plain_text[..byte_start].chars().count() as u32;
+    let quote_chars = needle.chars().count() as u32;
+    let end_char = start_char + quote_chars.saturating_sub(1);
+
+    let map_offset = |offsets: &[u32], target: u32| -> u32 {
+        if offsets.is_empty() {
+            return 0;
+        }
+        let pos = offsets.partition_point(|&off| off <= target);
+        pos.saturating_sub(1) as u32
+    };
+
+    let start_block = map_offset(&coords.block_offsets, start_char);
+    let start_sentence = map_offset(&coords.sentence_offsets, start_char);
+    let end_block = map_offset(&coords.block_offsets, end_char);
+    let end_sentence = map_offset(&coords.sentence_offsets, end_char);
+
+    Some((start_block, start_sentence, end_block, end_sentence))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +180,25 @@ mod tests {
         assert_eq!(coords.sentence_offsets.len(), 4);
         assert_eq!(coords.block_offsets[0], 0);
         assert!(coords.sentence_offsets[1] > coords.sentence_offsets[0]);
+    }
+
+    #[test]
+    fn normalizes_crlf_nbsp_and_preserves_emoji_zwj_codepoints() {
+        let dirty = "\u{FEFF}👨‍👩‍👧‍👦 家庭表情句。\r\n\r\n第二段\u{00A0}不换行\u{200B}空格！";
+        let norm = normalize_plain_text(dirty);
+        assert!(!norm.contains('\r'));
+        assert!(!norm.contains('\u{FEFF}'));
+        assert!(!norm.contains('\u{200B}'));
+        assert!(norm.contains('\u{200D}'), "ZWJ must be preserved");
+        let coords = build_coordinates(0, &norm);
+        assert_eq!(coords.block_offsets.len(), 2);
+        assert_eq!(coords.sentence_offsets.len(), 2);
+
+        // Verify re-anchoring finds the second sentence accurately after prepending an intro paragraph
+        let expanded = format!("导语第一句。导语第二句。\n\n{norm}");
+        let expanded_coords = build_coordinates(0, &expanded);
+        let anchored =
+            reanchor_quote_coordinates(&expanded, &expanded_coords, "第二段 不换行空格！").unwrap();
+        assert_eq!(anchored, (2, 3, 2, 3));
     }
 }

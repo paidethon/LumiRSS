@@ -8,13 +8,15 @@
 - [x] `crates/lumi-typegen` & `crates/lumi-cli`: Zero-drift TypeScript contract codegen and headless CLI
 - [x] `packages/ui`, `apps/web`, `apps/desktop`: `@base-ui/react` primitives, `--lumi-*` themes (`stone-light`, `paper-ink`, `stone-dark`, `eink`), `HttpTransport` + `TauriIpcTransport`, 3-pane responsive shell, sentence focus mode, coordinate annotations
 
-## M1 — Live Feed Ingestion & 24/7 Scheduler (Next)
+## M1 — Live Feed Ingestion & 24/7 Scheduler (Completed)
 
-- [ ] Conditional-GET (`ETag` / `Last-Modified`), exponential backoff, bounded worker pool in `lumi-core` & `lumid` scheduler
-- [ ] RSS 2.0 / Atom / JSON Feed parser + Readability full-text extraction + OPML import/export
-- [ ] Desktop <-> `lumid` background delta sync client loop
+- [x] SSRF-safe fetching: DNS-rebinding-resistant resolver, redirect hop limits, streaming size caps, bounded timeouts
+- [x] Conditional GET (`ETag` / `Last-Modified`) with `304` zero-parse short-circuit; `Retry-After` + exponential backoff (±20% jitter); per-host → global semaphores; `(scope_id, source_id)` ingestion singleflight
+- [x] Unified `FeedParser` (RSS 2.0 / 1.0, Atom 1.0, JSON Feed 1.x); Readability full-text extract with `has_extracted_content` guard; coordinate re-anchoring on upgrade; OPML 2.0 idempotent import/export
+- [x] `lumid` multi-tenant round-robin 24/7 scheduler; REST `/api/v1/sources/*`, `/api/v1/documents/extract`, `/api/v1/opml/*` + matching Tauri IPC
+- [x] Desktop ↔ `lumid` HLC LWW bidirectional delta event sync (`origin_peer`, tombstones); byte-bounded multi-page catch-up (≤900 KiB); `source_fetch_states` / `sync_peers` preserved outside projection rebuild
 
-## M2 — Universal Site Capture & Multi-Modal Views
+## M2 — Universal Site Capture & Multi-Modal Views (Next)
 
 - [ ] Zero-RSSHub CMS & Site Catalog auto-discovery engine + declarative CSS/XPath rules + RSSHub bridge
 - [ ] Gallery masonry view, threaded forum view, HLS/DASH clean media & podcast player

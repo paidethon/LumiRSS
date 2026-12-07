@@ -6,6 +6,7 @@
 node_modules/
 dist/
 apps/web/dist/
+*.tsbuildinfo
 coverage/
 .pnpm-store/
 

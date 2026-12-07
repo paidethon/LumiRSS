@@ -1,7 +1,14 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::error::ErrorCode;
+
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +53,8 @@ pub struct UserSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct BootstrapStatus {
     pub version: String,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     pub habitat: RuntimeHabitat,
     pub needs_setup: bool,
     pub allow_public_registration: bool,
@@ -144,6 +153,10 @@ impl SourceKind {
             _ => Self::Rss,
         }
     }
+
+    pub fn is_live_feed(self) -> bool {
+        matches!(self, Self::Rss | Self::Atom | Self::JsonFeed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -202,6 +215,22 @@ impl DocumentKind {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SourceFetchStatus {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub effective_url: Option<String>,
+    #[ts(type = "number | null")]
+    pub backoff_until: Option<i64>,
+    pub consecutive_failures: u32,
+    #[ts(type = "number | null")]
+    pub last_fetched_at: Option<i64>,
+    pub last_http_status: Option<u16>,
+    pub last_error: Option<String>,
+    #[ts(type = "number | null")]
+    pub next_poll_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Source {
     pub id: String,
@@ -213,6 +242,8 @@ pub struct Source {
     pub last_modified: Option<String>,
     #[ts(type = "number | null")]
     pub backoff_until: Option<i64>,
+    #[serde(default)]
+    pub fetch_status: Option<SourceFetchStatus>,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
@@ -243,7 +274,7 @@ pub struct ReadingCursor {
     pub scroll_ratio: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DocumentCoordinates {
     pub chapter_index: u32,
     pub block_offsets: Vec<u32>,
@@ -273,6 +304,8 @@ pub struct DocumentView {
     pub summary: String,
     pub content_html: String,
     pub plain_text: String,
+    #[serde(default)]
+    pub has_extracted_content: bool,
     #[ts(type = "number")]
     pub published_at: i64,
     #[ts(type = "number")]
@@ -367,6 +400,16 @@ pub enum DomainCommand {
         #[ts(type = "number")]
         published_at: i64,
     },
+    AttachExtractedContent {
+        document_id: String,
+        title: Option<String>,
+        author: Option<String>,
+        summary: Option<String>,
+        content_html: String,
+        plain_text: String,
+        #[serde(default)]
+        extractor_version: u32,
+    },
     SetDocumentState {
         document_id: String,
         is_read: Option<bool>,
@@ -420,7 +463,16 @@ pub struct CommitBatchResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SyncRejectedEvent {
+    pub event_id: String,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct SyncPullResponse {
+    #[serde(default)]
+    pub store_epoch: String,
     #[ts(type = "number")]
     pub head_seq: i64,
     pub events: Vec<DomainEvent>,
@@ -433,9 +485,14 @@ pub struct SyncPushRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct SyncPushResponse {
+    #[serde(default)]
+    pub store_epoch: String,
     #[ts(type = "number")]
     pub head_seq: i64,
+    #[ts(type = "number")]
     pub accepted: usize,
+    #[serde(default)]
+    pub rejected: Vec<SyncRejectedEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -462,6 +519,138 @@ pub struct WorkspaceSnapshot {
 pub struct RebuildReport {
     #[ts(type = "number")]
     pub replayed_events: i64,
+    #[ts(type = "number")]
     pub documents_count: usize,
+    #[ts(type = "number")]
     pub annotations_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SubscribeSourceRequest {
+    pub feed_url: String,
+    pub title: Option<String>,
+    pub folder: Option<String>,
+    pub view_mode: Option<ViewMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshOutcomeKind {
+    Updated,
+    NotModified,
+    SkippedBackoff,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SourceRefreshOutcome {
+    pub source_id: String,
+    pub title: String,
+    pub outcome: RefreshOutcomeKind,
+    #[ts(type = "number")]
+    pub ingested_count: usize,
+    pub http_status: Option<u16>,
+    #[ts(type = "number | null")]
+    pub backoff_until: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SubscribeSourceResponse {
+    pub source: Source,
+    pub subscription: Subscription,
+    pub refresh: SourceRefreshOutcome,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct RefreshSourcesRequest {
+    pub source_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct RefreshSourcesResponse {
+    pub outcomes: Vec<SourceRefreshOutcome>,
+    #[ts(type = "number")]
+    pub total_ingested: usize,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ExtractDocumentRequest {
+    pub document_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct OpmlImportRequest {
+    pub opml_xml: String,
+    pub default_folder: Option<String>,
+    #[serde(default)]
+    pub refresh_after_import: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct OpmlImportResponse {
+    #[ts(type = "number")]
+    pub imported_sources: usize,
+    #[ts(type = "number")]
+    pub skipped_existing: usize,
+    #[ts(type = "number")]
+    pub skipped_invalid: usize,
+    #[ts(type = "number")]
+    pub ingested_documents: usize,
+    pub errors: Vec<String>,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct OpmlExportResponse {
+    pub filename: String,
+    pub opml_xml: String,
+    #[ts(type = "number")]
+    pub subscription_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRunState {
+    Disabled,
+    Idle,
+    Syncing,
+    Backoff,
+    AuthRequired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ConfigureSyncRequest {
+    pub server_url: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub session_token: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SyncStatusSnapshot {
+    pub enabled: bool,
+    pub state: SyncRunState,
+    pub server_url: Option<String>,
+    pub remote_user_id: Option<String>,
+    pub remote_username: Option<String>,
+    #[ts(type = "number")]
+    pub last_pulled_remote_seq: i64,
+    #[ts(type = "number")]
+    pub last_pushed_local_seq: i64,
+    #[ts(type = "number | null")]
+    pub remote_head_seq: Option<i64>,
+    #[ts(type = "number | null")]
+    pub last_synced_at: Option<i64>,
+    #[ts(type = "number | null")]
+    pub backoff_until: Option<i64>,
+    pub last_error: Option<String>,
 }

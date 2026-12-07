@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:content="http://purl.org/rss/1.0/modules/content/"
+  xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>LumiRSS Fixture Feed / 测试订阅源</title>
+    <link>https://rss.example.org/</link>
+    <description>Bilingual RSS 2.0 sample for parser and coordinate tests.</description>
+    <language>zh-CN</language>
+    <item>
+      <title>First Post / 第一篇：相对链接与脚本剥离</title>
+      <link>https://rss.example.org/posts/first</link>
+      <guid isPermaLink="true">https://rss.example.org/posts/first</guid>
+      <pubDate>Mon, 01 Dec 2025 12:00:00 GMT</pubDate>
+      <dc:creator>Alice Chen</dc:creator>
+      <content:encoded><![CDATA[
+        <p>正文含 <a href="/posts/1">相对链接</a> 与图片 <img src="img/a.png" alt="diagram">。</p>
+        <script>alert('strip-me')</script>
+        <p>English paragraph after script noise.</p>
+      ]]></content:encoded>
+    </item>
+    <item>
+      <title>Second Entry / 第二篇：EST 时区</title>
+      <link>https://rss.example.org/posts/second</link>
+      <guid>urn:uuid:550e8400-e29b-41d4-a716-446655440000</guid>
+      <pubDate>Sun, 07 Dec 2025 08:30:00 EST</pubDate>
+      <dc:creator>Bob Writer</dc:creator>
+      <description>Short summary without content:encoded.</description>
+      <content:encoded><![CDATA[
+        <p><a href="/archive/2025">Archive</a> and <img src="img/b.png" alt="chart">.</p>
+      ]]></content:encoded>
+    </item>
+    <item>
+      <title>Link-Only Dedup / 无 GUID 仅靠 link</title>
+      <link>https://rss.example.org/posts/link-only-dedup</link>
+      <pubDate>Mon, 07 Dec 2025 04:45:00 GMT</pubDate>
+      <dc:creator>Carol Editor</dc:creator>
+      <content:encoded><![CDATA[
+        <p>Item has no &lt;guid&gt;; deduplication should use &lt;link&gt;.</p>
+        <a href="/posts/link-only">relative anchor</a>
+      ]]></content:encoded>
+    </item>
+  </channel>
+</rss>

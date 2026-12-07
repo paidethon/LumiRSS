@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>Article Readability Fixture / 可读性夹具</title>
+  <link rel="stylesheet" href="/static/site.css">
+</head>
+<body>
+  <nav class="navbar">
+    <a href="/">Home</a>
+    <a href="/about">About</a>
+    <a href="/pricing">Pricing</a>
+    <a href="/blog">Blog</a>
+    <a href="/contact">Contact</a>
+  </nav>
+  <aside class="sidebar">
+    <h3>Sponsored</h3>
+    <a href="https://ads.example.org/1">Buy now</a>
+    <a href="https://ads.example.org/2">Click here</a>
+    <a href="https://ads.example.org/3">Limited offer</a>
+    <a href="https://ads.example.org/4">Subscribe</a>
+    <a href="https://ads.example.org/5">Deal</a>
+    <a href="https://ads.example.org/6">Promo</a>
+  </aside>
+  <main>
+    <article class="post-content">
+      <h1>Deep Reading Test / 深度阅读测试正文</h1>
+      <p>
+        This paragraph mixes English with 中文，并包含
+        <a href="/posts/related">相对链接</a>
+        pointing to related material on the same host.
+      </p>
+      <p>
+        第二段说明可读性提取应保留 article 主体、剥离导航侧栏与页脚噪声。
+        See also <a href="https://example.org/external">an external reference</a>.
+      </p>
+      <p>
+        第三段附带内联图片占位：<img src="images/inline.png" alt="inline">，以及不应进入正文的脚本。
+      </p>
+      <script>
+        (function () { window.tracker = { ping: function () {} }; })();
+      </script>
+    </article>
+  </main>
+  <footer class="site-footer">
+    <p>Copyright © 2026 Example Publisher. <a href="/terms">Terms</a></p>
+  </footer>
+</body>
+</html>

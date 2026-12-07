@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>LumiRSS OPML Fixture</title>
+    <dateCreated>Mon, 07 Dec 2025 04:00:00 GMT</dateCreated>
+  </head>
+  <body>
+  <outline text="Engineering" title="Engineering">
+    <outline text="Rust" title="Rust">
+      <outline type="rss" text="This Week in Rust"
+        xmlUrl="https://this-week-in-rust.org/atom.xml"
+        htmlUrl="https://this-week-in-rust.org/"/>
+    </outline>
+  </outline>
+  <outline type="rss" text="Flat Top-Level Feed"
+    xmlUrl="https://feeds.example.org/all?amp=1&amp;format=rss"
+    htmlUrl="https://feeds.example.org/"/>
+  <outline type="rss" text="Illegal Scheme (negative test)"
+    xmlUrl="javascript:alert(1)"
+    htmlUrl="https://evil.example.org/"/>
+  </body>
+</opml>

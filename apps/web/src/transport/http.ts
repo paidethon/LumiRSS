@@ -4,18 +4,42 @@ import type {
   AuthSuccessResponse,
   BootstrapStatus,
   CommitBatchResponse,
+  ConfigureSyncRequest,
   CreateInviteRequest,
+  DocumentView,
   DomainCommand,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
   LumiTransport,
+  OpmlExportResponse,
+  OpmlImportRequest,
+  OpmlImportResponse,
   RebuildReport,
+  RefreshSourcesRequest,
+  RefreshSourcesResponse,
   SearchHit,
   SetupRequest,
+  SubscribeSourceRequest,
+  SubscribeSourceResponse,
+  SyncStatusSnapshot,
   UserSummary,
   WorkspaceSnapshot,
 } from "@lumi/contracts";
+
+const WEB_SYNC_DISABLED_SNAPSHOT: SyncStatusSnapshot = {
+  enabled: false,
+  state: "disabled",
+  server_url: null,
+  remote_user_id: null,
+  remote_username: null,
+  last_pulled_remote_seq: 0,
+  last_pushed_local_seq: 0,
+  remote_head_seq: null,
+  last_synced_at: null,
+  backoff_until: null,
+  last_error: null,
+};
 
 export class TransportError extends Error {
   readonly payload: ApiErrorPayload;
@@ -30,11 +54,11 @@ export class TransportError extends Error {
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     credentials: "same-origin",
+    ...init,
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   if (!response.ok) {
@@ -102,6 +126,52 @@ export class HttpTransport implements LumiTransport {
       method: "POST",
       body: JSON.stringify({ commands }),
     });
+  }
+
+  subscribeSource(req: SubscribeSourceRequest): Promise<SubscribeSourceResponse> {
+    return requestJson<SubscribeSourceResponse>("/sources/subscribe", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  refreshSources(
+    req: RefreshSourcesRequest = { source_ids: null, force: false },
+  ): Promise<RefreshSourcesResponse> {
+    return requestJson<RefreshSourcesResponse>("/sources/refresh", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  extractDocument(documentId: string): Promise<DocumentView> {
+    return requestJson<DocumentView>("/documents/extract", {
+      method: "POST",
+      body: JSON.stringify({ document_id: documentId }),
+    });
+  }
+
+  importOpml(req: OpmlImportRequest): Promise<OpmlImportResponse> {
+    return requestJson<OpmlImportResponse>("/opml/import", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  exportOpml(): Promise<OpmlExportResponse> {
+    return requestJson<OpmlExportResponse>("/opml/export");
+  }
+
+  getSyncStatus(): Promise<SyncStatusSnapshot> {
+    return Promise.resolve(WEB_SYNC_DISABLED_SNAPSHOT);
+  }
+
+  configureSync(_req: ConfigureSyncRequest): Promise<SyncStatusSnapshot> {
+    return Promise.reject(new Error("Remote lumid sync client is only used in Desktop mode"));
+  }
+
+  triggerSync(): Promise<SyncStatusSnapshot> {
+    return Promise.reject(new Error("Remote lumid sync client is only used in Desktop mode"));
   }
 
   search(query: string, limit = 30): Promise<SearchHit[]> {

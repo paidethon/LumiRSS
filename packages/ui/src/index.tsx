@@ -212,3 +212,153 @@ export function ModalDialog({
     </Dialog.Root>
   );
 }
+
+export interface BadgeProps {
+  tone?: "neutral" | "accent" | "success" | "warning" | "danger";
+  children: React.ReactNode;
+  title?: string;
+}
+
+const BADGE_TONE_STYLES: Record<
+  NonNullable<BadgeProps["tone"]>,
+  { background: string; color: string; border: string }
+> = {
+  neutral: {
+    background: "var(--lumi-bg-subtle)",
+    color: "var(--lumi-fg-secondary)",
+    border: "1px solid var(--lumi-border)",
+  },
+  accent: {
+    background: "var(--lumi-accent-soft)",
+    color: "var(--lumi-accent)",
+    border: "1px solid transparent",
+  },
+  success: {
+    background: "color-mix(in srgb, var(--lumi-success) 14%, var(--lumi-bg-subtle))",
+    color: "var(--lumi-success)",
+    border: "1px solid color-mix(in srgb, var(--lumi-success) 35%, var(--lumi-border))",
+  },
+  warning: {
+    background: "var(--lumi-accent-soft)",
+    color: "var(--lumi-accent)",
+    border: "1px solid var(--lumi-border)",
+  },
+  danger: {
+    background: "color-mix(in srgb, var(--lumi-danger) 12%, var(--lumi-bg-subtle))",
+    color: "var(--lumi-danger)",
+    border: "1px solid color-mix(in srgb, var(--lumi-danger) 30%, var(--lumi-border))",
+  },
+};
+
+export function Badge({
+  tone = "neutral",
+  children,
+  title,
+}: BadgeProps): React.ReactElement {
+  const palette = BADGE_TONE_STYLES[tone];
+  return (
+    <span
+      title={title}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        verticalAlign: "middle",
+        fontSize: 11,
+        fontWeight: 600,
+        lineHeight: 1.2,
+        padding: "2px 8px",
+        borderRadius: "999px",
+        background: palette.background,
+        color: palette.color,
+        border: palette.border,
+      }}
+    >
+      {children}
+    </span>
+  );
+}
+
+export interface StatusBannerProps {
+  tone?: "info" | "success" | "warning" | "danger";
+  message: React.ReactNode;
+  onDismiss?: () => void;
+}
+
+const STATUS_BANNER_TONE_STYLES: Record<
+  NonNullable<StatusBannerProps["tone"]>,
+  { background: string; color: string; border: string }
+> = {
+  info: {
+    background: "var(--lumi-bg-subtle)",
+    color: "var(--lumi-fg-primary)",
+    border: "1px solid var(--lumi-border)",
+  },
+  success: {
+    background: "color-mix(in srgb, var(--lumi-success) 10%, var(--lumi-bg-surface))",
+    color: "var(--lumi-success)",
+    border: "1px solid color-mix(in srgb, var(--lumi-success) 35%, var(--lumi-border))",
+  },
+  warning: {
+    background: "var(--lumi-accent-soft)",
+    color: "var(--lumi-fg-primary)",
+    border: "1px solid var(--lumi-border)",
+  },
+  danger: {
+    background: "color-mix(in srgb, var(--lumi-danger) 10%, var(--lumi-bg-surface))",
+    color: "var(--lumi-danger)",
+    border: "1px solid color-mix(in srgb, var(--lumi-danger) 35%, var(--lumi-border))",
+  },
+};
+
+export function StatusBanner({
+  tone = "info",
+  message,
+  onDismiss,
+}: StatusBannerProps): React.ReactElement {
+  const palette = STATUS_BANNER_TONE_STYLES[tone];
+  const role = tone === "danger" ? "alert" : "status";
+
+  return (
+    <div
+      role={role}
+      style={{
+        display: "flex",
+        alignItems: "flex-start",
+        justifyContent: "space-between",
+        gap: 12,
+        padding: "10px 12px",
+        borderRadius: "var(--lumi-radius-md)",
+        background: palette.background,
+        color: palette.color,
+        border: palette.border,
+        fontSize: 13,
+        lineHeight: 1.45,
+      }}
+    >
+      <div style={{ flex: 1, minWidth: 0 }}>{message}</div>
+      {onDismiss ? (
+        <button
+          type="button"
+          aria-label="关闭提示"
+          className="lumi-focusable"
+          onClick={onDismiss}
+          style={{
+            flexShrink: 0,
+            minWidth: 32,
+            minHeight: 32,
+            padding: 0,
+            borderRadius: "var(--lumi-radius-sm)",
+            border: "1px solid var(--lumi-border)",
+            background: "transparent",
+            color: "inherit",
+            cursor: "pointer",
+            fontSize: 14,
+            lineHeight: 1,
+          }}
+        >
+          ✕
+        </button>
+      ) : null}
+    </div>
+  );
+}

@@ -1,8 +1,15 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lumi_core::{
-    models::{CreateInviteRequest, UserRole},
+    fetcher::FetchConfig,
+    ingest::IngestionCoordinator,
+    models::{
+        CreateInviteRequest, OpmlImportRequest, RefreshSourcesRequest, SubscribeSourceRequest,
+        UserRole,
+    },
+    net::SsrfGuard,
     ControlStore, UserStore,
 };
 
@@ -37,6 +44,40 @@ enum Commands {
         #[arg(long, default_value = "./data/lumi.sqlite")]
         db: PathBuf,
     },
+    /// Subscribe to a live RSS / Atom / JSON Feed URL and ingest its articles immediately
+    Subscribe {
+        feed_url: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Refresh all active (or specified) feed sources in a reading database
+    Refresh {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        source_id: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import an OPML 2.0 subscription file idempotently
+    ImportOpml {
+        file: PathBuf,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Export subscriptions to OPML 2.0 XML
+    ExportOpml {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Mint a one-time member invite code from a lumid data directory
     CreateInvite {
         #[arg(long, default_value = "./data")]
@@ -48,7 +89,8 @@ enum Commands {
     },
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Stats { db } => {
@@ -74,6 +116,79 @@ fn main() -> anyhow::Result<()> {
             let store = UserStore::open(db)?;
             let report = store.rebuild_projections()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Subscribe {
+            feed_url,
+            db,
+            folder,
+            title,
+        } => {
+            let store = Arc::new(UserStore::open(db)?);
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let resp = ingestor
+                .subscribe_and_fetch(
+                    "cli",
+                    store,
+                    SubscribeSourceRequest {
+                        feed_url,
+                        title,
+                        folder,
+                        view_mode: None,
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Refresh {
+            db,
+            source_id,
+            force,
+        } => {
+            let store = Arc::new(UserStore::open(db)?);
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let resp = ingestor
+                .refresh_sources(
+                    "cli",
+                    store,
+                    RefreshSourcesRequest {
+                        source_ids: source_id.map(|id| vec![id]),
+                        force,
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::ImportOpml { file, db, refresh } => {
+            let opml_xml = std::fs::read_to_string(file)?;
+            let store = Arc::new(UserStore::open(db)?);
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let resp = ingestor
+                .import_opml(
+                    "cli",
+                    store,
+                    OpmlImportRequest {
+                        opml_xml,
+                        default_folder: None,
+                        refresh_after_import: refresh,
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::ExportOpml { db, output } => {
+            let store = Arc::new(UserStore::open(db)?);
+            let ingestor = IngestionCoordinator::new(SsrfGuard::default(), FetchConfig::default())?;
+            let resp = ingestor.export_opml(store, "LumiRSS Subscriptions").await?;
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, &resp.opml_xml)?;
+                println!(
+                    "Wrote {} subscriptions to {}",
+                    resp.subscription_count,
+                    out_path.display()
+                );
+            } else {
+                print!("{}", resp.opml_xml);
+            }
         }
         Commands::CreateInvite {
             data_dir,

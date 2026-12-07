@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://atom.example.org/blog/">
+  <title>Atom 1.0 Fixture</title>
+  <link href="https://atom.example.org/blog/feed.xml" rel="self"/>
+  <link href="https://atom.example.org/blog/" rel="alternate"/>
+  <updated>2026-01-15T10:00:00Z</updated>
+  <id>urn:uuid:7c9e6679-7425-40de-944b-e07fc1f90ae7</id>
+  <entry>
+    <title>Entry One with html:base resolution</title>
+    <link rel="alternate" href="2026/entry-1.html"/>
+    <id>tag:atom.example.org,2026:entry-1</id>
+    <updated>2026-01-10T14:22:33Z</updated>
+    <published>2026-01-10T14:00:00Z</published>
+    <author><name>Dana Atom</name></author>
+    <content type="html">&lt;p&gt;Escaped HTML body with &lt;a href=&quot;assets/doc.pdf&quot;&gt;relative PDF&lt;/a&gt;.&lt;/p&gt;</content>
+  </entry>
+  <entry xml:base="https://atom.example.org/blog/2026/">
+    <title>Entry Two / 第二篇 Atom</title>
+    <link rel="alternate" href="entry-2.html"/>
+    <link rel="self" href="https://atom.example.org/blog/2026/entry-2.atom"/>
+    <id>tag:atom.example.org,2026:entry-2</id>
+    <updated>2026-01-15T09:05:00+08:00</updated>
+    <published>2026-01-15T09:00:00+08:00</published>
+    <content type="html">&lt;p&gt;RFC 3339 offset &lt;code&gt;+08:00&lt;/code&gt; and &lt;img src=&quot;img/hero.png&quot; alt=&quot;hero&quot;&gt;.&lt;/p&gt;</content>
+  </entry>
+</feed>

@@ -1,11 +1,16 @@
 import React from "react";
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainCommand, LumiTransport, WorkspaceSnapshot } from "@lumi/contracts";
 import { sanitizeArticleHtml, sliceCoordinateSentences } from "../lib/sanitize";
+import { useUiStore } from "../store/ui-store";
 import { App } from "../App";
+
+afterEach(() => {
+  cleanup();
+});
 
 describe("DOMPurify & coordinate utilities", () => {
   it("strips script/iframe/javascript URLs and adds safe rel on external links", () => {
@@ -27,6 +32,16 @@ describe("DOMPurify & coordinate utilities", () => {
 
 describe("3-pane workspace shell & honest set-semantics", () => {
   it("does NOT auto-mark read on open, and commits explicit set_document_state on click", async () => {
+    useUiStore.setState({
+      filter: "all",
+      selectedSubscriptionId: null,
+      selectedDocId: null,
+      sentenceFocusMode: false,
+      activeSentenceIndex: 0,
+      theme: "stone-light",
+      einkMode: false,
+    });
+
     const committed: DomainCommand[][] = [];
     const mockSnapshot: WorkspaceSnapshot = {
       head_seq: 3,
@@ -40,6 +55,7 @@ describe("3-pane workspace shell & honest set-semantics", () => {
           etag: null,
           last_modified: null,
           backoff_until: null,
+          fetch_status: null,
           created_at: 1,
           updated_at: 1,
         },
@@ -69,6 +85,7 @@ describe("3-pane workspace shell & honest set-semantics", () => {
           summary: "Testing set semantics",
           content_html: "<p>First sentence. Second sentence.</p>",
           plain_text: "First sentence. Second sentence.",
+          has_extracted_content: false,
           published_at: 100,
           created_at: 100,
           state: {
@@ -93,6 +110,7 @@ describe("3-pane workspace shell & honest set-semantics", () => {
       kind: "tauri",
       bootstrap: vi.fn().mockResolvedValue({
         version: "3.0.0-alpha.0",
+        protocol_version: 1,
         habitat: "desktop_local",
         needs_setup: false,
         allow_public_registration: false,
@@ -108,6 +126,26 @@ describe("3-pane workspace shell & honest set-semantics", () => {
         committed.push(cmds);
         return { head_seq: 4, applied_events: [] };
       }),
+      subscribeSource: vi.fn(),
+      refreshSources: vi.fn(),
+      extractDocument: vi.fn(),
+      importOpml: vi.fn(),
+      exportOpml: vi.fn(),
+      getSyncStatus: vi.fn().mockResolvedValue({
+        enabled: false,
+        state: "disabled",
+        server_url: null,
+        remote_user_id: null,
+        remote_username: null,
+        last_pulled_remote_seq: 0,
+        last_pushed_local_seq: 0,
+        remote_head_seq: null,
+        last_synced_at: null,
+        backoff_until: null,
+        last_error: null,
+      }),
+      configureSync: vi.fn(),
+      triggerSync: vi.fn(),
       search: vi.fn().mockResolvedValue([]),
       rebuildProjections: vi.fn(),
       listUsers: vi.fn().mockResolvedValue([]),

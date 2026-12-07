@@ -6,12 +6,15 @@ use lumi_core::{
     error::{ApiErrorPayload, ErrorCode},
     models::{
         ActivateInviteRequest, Annotation, AuthSuccessResponse, BootstrapStatus,
-        CommitBatchRequest, CommitBatchResponse, CreateInviteRequest, DocumentCoordinates,
-        DocumentKind, DocumentState, DocumentView, DomainCommand, DomainEvent, EventActor,
-        InviteCreatedResponse, InviteSummary, LoginRequest, ReadingCursor, RebuildReport,
-        RuntimeHabitat, SearchHit, SetupRequest, Source, SourceKind, Subscription,
-        SyncPullResponse, SyncPushRequest, SyncPushResponse, UpdateRegistrationPolicyRequest,
-        UserRole, UserSummary, ViewMode, WorkspaceSnapshot,
+        CommitBatchRequest, CommitBatchResponse, ConfigureSyncRequest, CreateInviteRequest,
+        DocumentCoordinates, DocumentKind, DocumentState, DocumentView, DomainCommand, DomainEvent,
+        EventActor, ExtractDocumentRequest, InviteCreatedResponse, InviteSummary, LoginRequest,
+        OpmlExportResponse, OpmlImportRequest, OpmlImportResponse, ReadingCursor, RebuildReport,
+        RefreshOutcomeKind, RefreshSourcesRequest, RefreshSourcesResponse, RuntimeHabitat,
+        SearchHit, SetupRequest, Source, SourceFetchStatus, SourceKind, SourceRefreshOutcome,
+        SubscribeSourceRequest, SubscribeSourceResponse, Subscription, SyncPullResponse,
+        SyncPushRequest, SyncPushResponse, SyncRejectedEvent, SyncRunState, SyncStatusSnapshot,
+        UpdateRegistrationPolicyRequest, UserRole, UserSummary, ViewMode, WorkspaceSnapshot,
     },
 };
 use ts_rs::TS;
@@ -35,6 +38,7 @@ pub fn render_typescript_contracts() -> String {
         SourceKind::decl(),
         ViewMode::decl(),
         DocumentKind::decl(),
+        SourceFetchStatus::decl(),
         Source::decl(),
         Subscription::decl(),
         ReadingCursor::decl(),
@@ -47,12 +51,26 @@ pub fn render_typescript_contracts() -> String {
         DomainEvent::decl(),
         CommitBatchRequest::decl(),
         CommitBatchResponse::decl(),
+        SyncRejectedEvent::decl(),
         SyncPullResponse::decl(),
         SyncPushRequest::decl(),
         SyncPushResponse::decl(),
         SearchHit::decl(),
         WorkspaceSnapshot::decl(),
         RebuildReport::decl(),
+        SubscribeSourceRequest::decl(),
+        RefreshOutcomeKind::decl(),
+        SourceRefreshOutcome::decl(),
+        SubscribeSourceResponse::decl(),
+        RefreshSourcesRequest::decl(),
+        RefreshSourcesResponse::decl(),
+        ExtractDocumentRequest::decl(),
+        OpmlImportRequest::decl(),
+        OpmlImportResponse::decl(),
+        OpmlExportResponse::decl(),
+        SyncRunState::decl(),
+        ConfigureSyncRequest::decl(),
+        SyncStatusSnapshot::decl(),
     ];
 
     let mut out = String::from(
@@ -112,5 +130,7 @@ mod tests {
         assert!(rendered.starts_with("// AUTO-GENERATED — DO NOT EDIT"));
         assert!(rendered.contains("export type DomainCommand"));
         assert!(rendered.contains("export type WorkspaceSnapshot"));
+        assert!(rendered.contains("export type RefreshSourcesResponse"));
+        assert!(rendered.contains("export type SyncStatusSnapshot"));
     }
 }

@@ -6,32 +6,73 @@ use url::Url;
 
 use crate::error::{ErrorCode, LumiError, LumiResult};
 
-/// Enforces LumiRSS server-side URL fetching invariant:
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AllowRule {
+    host: String,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedUrlSyntax {
+    pub url: Url,
+    pub host: String,
+    pub port: u16,
+    pub is_allowlisted: bool,
+    pub is_ip_literal: bool,
+}
+
+/// Enforces LumiRSS URL fetching invariant:
 /// - `http` / `https` schemes only
 /// - Rejects embedded userinfo (`user:pass@host`)
-/// - Rejects loopback, private, link-local, cloud-metadata, CGNAT, multicast, and unspecified IPs
-///   unless the exact lowercased host is present in the operator's explicit allow-list.
+/// - Rejects loopback, private, link-local, cloud-metadata, CGNAT, NAT64, 6to4, Teredo,
+///   multicast, and unspecified IPs unless explicitly matched by the operator's allow-list.
 #[derive(Debug, Clone, Default)]
 pub struct SsrfGuard {
-    allowed_hosts: HashSet<String>,
+    allowed_rules: HashSet<AllowRule>,
 }
 
 impl SsrfGuard {
-    pub fn new<I, S>(allowed_hosts: I) -> Self
+    pub fn new<I, S>(allowed_entries: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self {
-            allowed_hosts: allowed_hosts
-                .into_iter()
-                .map(|s| s.into().trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
+        let mut allowed_rules = HashSet::new();
+        for entry in allowed_entries {
+            if let Some(rule) = parse_allow_rule(&entry.into()) {
+                allowed_rules.insert(rule);
+            }
         }
+        Self { allowed_rules }
     }
 
-    pub fn validate_url(&self, raw_url: &str) -> LumiResult<Url> {
+    pub fn is_allowlisted(&self, host: &str, port: u16) -> bool {
+        let normalized = normalize_host_str(host);
+        self.allowed_rules.contains(&AllowRule {
+            host: normalized.clone(),
+            port: Some(port),
+        }) || self.allowed_rules.contains(&AllowRule {
+            host: normalized,
+            port: None,
+        })
+    }
+
+    pub fn is_host_in_allowlist(&self, host: &str) -> bool {
+        let normalized = normalize_host_str(host);
+        self.allowed_rules.iter().any(|r| r.host == normalized)
+    }
+
+    pub fn is_host_allowlisted_without_port_restriction(&self, host: &str) -> bool {
+        let normalized = normalize_host_str(host);
+        self.allowed_rules.contains(&AllowRule {
+            host: normalized,
+            port: None,
+        })
+    }
+
+    /// Non-blocking syntax, scheme, credential, local-suffix, and literal-IP validation.
+    /// Safe to invoke directly on async Tokio workers without blocking DNS syscalls.
+    pub fn validate_url_syntax(&self, raw_url: &str) -> LumiResult<ValidatedUrlSyntax> {
         let parsed = Url::parse(raw_url.trim()).map_err(|err| {
             LumiError::new(ErrorCode::ValidationFailed, format!("Invalid URL: {err}"))
         })?;
@@ -53,44 +94,84 @@ impl SsrfGuard {
             ));
         }
 
-        let host_str = parsed
+        let raw_host = parsed
             .host_str()
-            .ok_or_else(|| LumiError::new(ErrorCode::ValidationFailed, "URL is missing host"))?
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-
-        if self.allowed_hosts.contains(&host_str) {
-            return Ok(parsed);
-        }
-
-        if host_str == "localhost"
-            || host_str.ends_with(".localhost")
-            || host_str.ends_with(".local")
-            || host_str.ends_with(".internal")
-        {
+            .ok_or_else(|| LumiError::new(ErrorCode::ValidationFailed, "URL is missing host"))?;
+        let host = normalize_host_str(raw_host);
+        if host.is_empty() {
             return Err(LumiError::new(
-                ErrorCode::SsrfBlocked,
-                format!("Blocked local/internal host '{host_str}'"),
+                ErrorCode::ValidationFailed,
+                "URL host cannot be empty",
             ));
         }
 
-        let clean_ip_candidate = host_str
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&host_str);
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let is_ip_literal = host.parse::<IpAddr>().is_ok();
 
-        if let Ok(ip) = clean_ip_candidate.parse::<IpAddr>() {
-            Self::ensure_public_ip(ip)?;
-            return Ok(parsed);
+        if self.is_allowlisted(&host, port) {
+            return Ok(ValidatedUrlSyntax {
+                url: parsed,
+                host,
+                port,
+                is_allowlisted: true,
+                is_ip_literal,
+            });
         }
 
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<_> = (host_str.as_str(), port)
+        // Fail-closed on port mismatch: if a host is configured with an explicit port rule
+        // (e.g. `rsshub:1200`), requests to any unapproved port on that host (e.g. `rsshub:6379`)
+        // MUST be rejected here so the connection-layer DNS resolver cannot be abused across ports.
+        if self.is_host_in_allowlist(&host) {
+            return Err(LumiError::new(
+                ErrorCode::SsrfBlocked,
+                format!(
+                    "Host '{host}' is restricted by allow-list port rules; port {port} is blocked"
+                ),
+            ));
+        }
+
+        if is_blocked_hostname(&host) {
+            return Err(LumiError::new(
+                ErrorCode::SsrfBlocked,
+                format!("Blocked local/internal host '{host}'"),
+            ));
+        }
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            Self::ensure_public_ip(ip)?;
+            return Ok(ValidatedUrlSyntax {
+                url: parsed,
+                host,
+                port,
+                is_allowlisted: false,
+                is_ip_literal: true,
+            });
+        }
+
+        Ok(ValidatedUrlSyntax {
+            url: parsed,
+            host,
+            port,
+            is_allowlisted: false,
+            is_ip_literal: false,
+        })
+    }
+
+    /// Synchronous full URL + DNS resolution validation (for non-async callers and unit tests).
+    /// Async HTTP fetching should use `validate_url_syntax` + `SsrfSafeDnsResolver` so DNS happens
+    /// once at socket connect time with zero TOCTOU window and zero Tokio worker blocking.
+    pub fn validate_url(&self, raw_url: &str) -> LumiResult<Url> {
+        let checked = self.validate_url_syntax(raw_url)?;
+        if checked.is_allowlisted || checked.is_ip_literal {
+            return Ok(checked.url);
+        }
+
+        let addrs: Vec<_> = (checked.host.as_str(), checked.port)
             .to_socket_addrs()
             .map_err(|err| {
                 LumiError::retryable(
                     ErrorCode::ValidationFailed,
-                    format!("Unable to resolve host '{host_str}': {err}"),
+                    format!("Unable to resolve host '{}': {err}", checked.host),
                 )
             })?
             .collect();
@@ -98,7 +179,7 @@ impl SsrfGuard {
         if addrs.is_empty() {
             return Err(LumiError::new(
                 ErrorCode::SsrfBlocked,
-                format!("Host '{host_str}' resolved to zero addresses"),
+                format!("Host '{}' resolved to zero addresses", checked.host),
             ));
         }
 
@@ -106,7 +187,7 @@ impl SsrfGuard {
             Self::ensure_public_ip(sock.ip())?;
         }
 
-        Ok(parsed)
+        Ok(checked.url)
     }
 
     pub fn ensure_public_ip(ip: IpAddr) -> LumiResult<()> {
@@ -120,11 +201,13 @@ impl SsrfGuard {
                 }
             }
             IpAddr::V6(v6) => {
-                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                    if is_reserved_v4(mapped_v4) {
+                if let Some(embedded_v4) = extract_embedded_v4(v6) {
+                    if is_reserved_v4(embedded_v4) {
                         return Err(LumiError::new(
                             ErrorCode::SsrfBlocked,
-                            format!("Blocked IPv4-mapped reserved IPv6 address {v6}"),
+                            format!(
+                                "Blocked IPv6 address {v6} embedding private/reserved IPv4 {embedded_v4}"
+                            ),
                         ));
                     }
                 }
@@ -140,8 +223,104 @@ impl SsrfGuard {
     }
 }
 
+pub fn normalize_host_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.to_ascii_lowercase()
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "home.arpa"
+        || host.ends_with(".home.arpa")
+}
+
+fn parse_allow_rule(raw: &str) -> Option<AllowRule> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((v6_part, tail)) = rest.split_once(']') {
+            let host = normalize_host_str(v6_part);
+            if host.is_empty() {
+                return None;
+            }
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return Some(AllowRule { host, port });
+        }
+    }
+
+    // Distinguish `host:port` from unbracketed IPv6 literal (which contains multiple `:`)
+    if trimmed.matches(':').count() == 1 {
+        if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+            if let Ok(port) = p_str.parse::<u16>() {
+                let host = normalize_host_str(h);
+                if !host.is_empty() {
+                    return Some(AllowRule {
+                        host,
+                        port: Some(port),
+                    });
+                }
+            }
+        }
+    }
+
+    let host = normalize_host_str(trimmed);
+    if host.is_empty() {
+        None
+    } else {
+        Some(AllowRule { host, port: None })
+    }
+}
+
+fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+
+    let segs = v6.segments();
+
+    // Well-known NAT64 (64:ff9b::/96) & Local-Use NAT64 (64:ff9b:1::/48)
+    let is_nat64_well_known = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    if is_nat64_well_known || is_nat64_local {
+        let [a, b] = segs[6].to_be_bytes();
+        let [c, d] = segs[7].to_be_bytes();
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+
+    // 6to4 (2002::/16) embeds IPv4 in bits 16..48
+    if segs[0] == 0x2002 {
+        let [a, b] = segs[1].to_be_bytes();
+        let [c, d] = segs[2].to_be_bytes();
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+
+    // Deprecated IPv4-compatible IPv6 (::w.x.y.z, excluding :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+        let [a, b] = segs[6].to_be_bytes();
+        let [c, d] = segs[7].to_be_bytes();
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+
+    None
+}
+
 fn is_reserved_v4(ip: Ipv4Addr) -> bool {
-    let blocked: [Ipv4Net; 11] = [
+    let blocked: [Ipv4Net; 14] = [
         "0.0.0.0/8".parse().expect("valid cidr"),
         "10.0.0.0/8".parse().expect("valid cidr"),
         "100.64.0.0/10".parse().expect("valid cidr"),
@@ -150,8 +329,11 @@ fn is_reserved_v4(ip: Ipv4Addr) -> bool {
         "172.16.0.0/12".parse().expect("valid cidr"),
         "192.0.0.0/24".parse().expect("valid cidr"),
         "192.0.2.0/24".parse().expect("valid cidr"),
+        "192.88.99.0/24".parse().expect("valid cidr"),
         "192.168.0.0/16".parse().expect("valid cidr"),
         "198.18.0.0/15".parse().expect("valid cidr"),
+        "198.51.100.0/24".parse().expect("valid cidr"),
+        "203.0.113.0/24".parse().expect("valid cidr"),
         "224.0.0.0/3".parse().expect("valid cidr"),
     ];
     blocked.iter().any(|net| net.contains(&ip))
@@ -161,10 +343,19 @@ fn is_reserved_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
-    let blocked: [Ipv6Net; 3] = [
+    // Note: Well-known NAT64 (`64:ff9b::/96`) is inspected via `extract_embedded_v4` +
+    // `is_reserved_v4` so embedded private/metadata targets (`64:ff9b::a9fe:a9fe`) are blocked
+    // while public IPv4 targets in IPv6-only DNS64 networks remain reachable. Local-use NAT64
+    // (`64:ff9b:1::/48`) is blocked unconditionally.
+    let blocked: [Ipv6Net; 8] = [
+        "64:ff9b:1::/48".parse().expect("valid cidr"),
+        "100::/64".parse().expect("valid cidr"),
+        "2001::/32".parse().expect("valid cidr"),
+        "2001:10::/28".parse().expect("valid cidr"),
+        "2001:db8::/32".parse().expect("valid cidr"),
         "fc00::/7".parse().expect("valid cidr"),
         "fe80::/10".parse().expect("valid cidr"),
-        "2001:db8::/32".parse().expect("valid cidr"),
+        "fec0::/10".parse().expect("valid cidr"),
     ];
     blocked.iter().any(|net| net.contains(&ip))
 }
@@ -174,7 +365,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_non_http_and_reserved_addresses() {
+    fn blocks_non_http_and_reserved_addresses_including_nat64_and_6to4() {
         let guard = SsrfGuard::default();
         assert_eq!(
             guard.validate_url("file:///etc/passwd").unwrap_err().code(),
@@ -210,6 +401,20 @@ mod tests {
         );
         assert_eq!(
             guard
+                .validate_url("http://[64:ff9b::a9fe:a9fe]/latest/meta-data")
+                .unwrap_err()
+                .code(),
+            ErrorCode::SsrfBlocked
+        );
+        assert_eq!(
+            guard
+                .validate_url("http://[2002:7f00:0001::1]/rss")
+                .unwrap_err()
+                .code(),
+            ErrorCode::SsrfBlocked
+        );
+        assert_eq!(
+            guard
                 .validate_url("https://localhost/rss")
                 .unwrap_err()
                 .code(),
@@ -218,11 +423,35 @@ mod tests {
     }
 
     #[test]
-    fn permits_public_ip_and_explicit_allowlist_host() {
-        let guard = SsrfGuard::new(["rsshub.internal"]);
+    fn permits_public_ip_and_port_scoped_allowlist() {
+        let guard = SsrfGuard::new(["rsshub.internal", "rsshub-docker:1200", "127.0.0.1:19191"]);
         assert!(guard.validate_url("https://1.1.1.1/feed.xml").is_ok());
+        assert!(guard
+            .validate_url("https://[64:ff9b::101:101]/feed.xml")
+            .is_ok());
         assert!(guard
             .validate_url("http://rsshub.internal:1200/github/issue")
             .is_ok());
+        assert!(guard
+            .validate_url_syntax("http://rsshub-docker:1200/github/issue")
+            .is_ok());
+        // Unapproved port on hostname allow-list entry MUST fail-closed with SsrfBlocked!
+        assert_eq!(
+            guard
+                .validate_url_syntax("http://rsshub-docker:6379/redis")
+                .unwrap_err()
+                .code(),
+            ErrorCode::SsrfBlocked
+        );
+        assert!(guard
+            .validate_url("http://127.0.0.1:19191/test-feed.xml")
+            .is_ok());
+        assert_eq!(
+            guard
+                .validate_url("http://127.0.0.1:22/ssh")
+                .unwrap_err()
+                .code(),
+            ErrorCode::SsrfBlocked
+        );
     }
 }
