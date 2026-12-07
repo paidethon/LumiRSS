@@ -19,19 +19,16 @@
 - 明确不引入：Capacitor iOS、React Native、Flutter、KMP、
   Android Compose、Windows WinUI。
 
-## Current state（2026-10）
+## Current state（2026-12 精简重建版）
 
-MVP（0000–0020）、Phase 2 知识工作台、Phase 2 recovery 返工、2.0.0
-邀请制多账户与默认关闭的可选公开注册均已合入 main 并部署生产。3.0.0
-重建批次在此之上小步补齐（用户视角明细见 CHANGELOG）：来源中心九类
-汇总、Obsidian 服务端受限导出、AI 日报、邮件简报内容页、RAG 索引
-内容页、OPML 导入 RSSHub 自动匹配、内置 8 款开源阅读字体、49 项用户
-偏好上云、单容器拓扑；认证以应用会话为主，basic auth 转为兼容可选项。
-iOS 原生客户端 0.1.0 Preview 已开工（`apps/ios`，macOS CI 构建；
-契约经脚本过滤消费同一份权威 OpenAPI 导出）。
-机读功能清单见 `docs/feature-manifest.json`；FreshRSS/RSSHub
-上游全功能对照见 [upstreams](/upstreams) 与
-`docs/public/reference/upstream-feature-matrix.html`。
+LumiRSS 已完成由内而外的轻量化核心重建（Option B）：硬删除历史 Phase 2 膨胀模块（Agent 工作台、RAG 向量检索、知识图谱、AI 日报/简报、邮件桥、API 来源、Obsidian 挂载等），聚焦高信噪比的六大阅读核心能力：
+1. **RSS / Atom 与 RSSHub 订阅阅读核心**（FreshRSS 权威状态、批量标为已读、OPML 导入导出、静音过滤规则）；
+2. **毫秒级中英全局搜索**（SQLite FTS5 `trigram` 倒排索引 + 短词 `LIKE` 兜底）；
+3. **收藏与独立稍后读队列**（`read_later_items`）；
+4. **按需 AI 导读摘要与段落级双语对照翻译**（服务端缓存 + Chrome 本地翻译双引擎）；
+5. **精简个人资料库**（书签与服务端清洗网页剪藏）；
+6. **邀请制多账户安全隔离、两栏设置中心与备份恢复**，前端全面采用 Folo 风格响应式三栏架构（`SidebarPane` · `TimelinePane` · `ReaderPane`）。
+iOS 原生客户端 0.1.0 Preview 已开工（`apps/ios`，macOS CI 构建；契约经脚本过滤消费同一份权威 OpenAPI 导出）。
 
 ## 2026-10 — iOS Native Preview（最高优先级）
 

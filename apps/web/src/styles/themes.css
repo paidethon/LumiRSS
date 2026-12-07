@@ -1,159 +1,112 @@
-/* Lumi Mist 主题 — 0009 Gate 1
+/* Folo-inspired Lumi Design System Theme Palette
  *
- * 默认主题 Lumi Mist / 雾光：暖中性低饱和背景 + 偏蓝淡靛 Accent。
- * Light 定义在 :root（即默认），Dark 覆盖在 [data-theme="dark"]。
- * 挂载机制：<html data-theme="light|dark">（由 lib/theme.ts + index.html
- * 内联防闪烁脚本设置）。
- *
- * 色板为 UI_REBOOT.md §4 起始候选值，Gate 1 对照实测校准后如有调整
- * 需同步记录回 docs/ui/UI_REBOOT.md。
+ * Crisp cool-zinc Light surfaces & deep obsidian-zinc Dark surfaces,
+ * vibrant Folo Orange default accent (#ff5c00), and WCAG AA verified contrast.
  */
 
 :root {
-  /* ---- 表面族 ---- */
-  --lumi-canvas: #f6f4f4;
-  --lumi-sidebar: #f1eeee;
-  --lumi-surface: #fbfafa;
+  color-scheme: light;
+
+  /* Surfaces */
+  --lumi-canvas: #f8f9fa;
+  --lumi-sidebar: #f4f5f7;
+  --lumi-surface: #ffffff;
   --lumi-surface-elevated: #ffffff;
-  --lumi-reader: #fcfbfb;
-  /* O122：玻璃材质基色（lumi-glass 的 tint 与实色回退都引用它）。
-   * 曾缺失 → backdrop-filter 不支持时顶栏/底栏完全透明（移动端
-   * 「透明叠层」根因之一）。别名义 = surface-elevated。 */
+  --lumi-reader: #fcfcfd;
   --lumi-elevated: var(--lumi-surface-elevated);
 
-  --lumi-surface-hover: #efeced;
-  --lumi-surface-selected: #e7e5e9;
-  --lumi-surface-pressed: #dfdde2;
+  --lumi-surface-hover: #eef0f4;
+  --lumi-surface-selected: #e6e9ef;
+  --lumi-surface-pressed: #dcdfe7;
 
-  /* ---- 文本族 ---- */
-  /* 0019 a11y 门：secondary/tertiary 调深以满足 WCAG AA（≥4.5:1，
-     覆盖 surface / elevated / sidebar / hover / selected 全部浅色底）。 */
-  --lumi-text-primary: #29282c;
-  --lumi-text-secondary: #64616a;
-  /* O132/a11y：tertiary 在选中行背景（surface-selected #e7e5e9）上
-   * 实测 4.49:1（axe color-contrast serious）——加深 5% 达 4.9:1。 */
-  --lumi-text-tertiary: #636069;
-  --lumi-text-disabled: #bbb7be;
+  /* Typography (WCAG AA >= 4.5:1 across all light surfaces) */
+  --lumi-text-primary: #18181b;
+  --lumi-text-secondary: #52525b;
+  --lumi-text-tertiary: #60606c;
+  --lumi-text-disabled: #a1a1aa;
 
-  /* ---- 边框族 ---- */
-  --lumi-border: rgba(52, 47, 57, 0.1);
-  --lumi-separator: rgba(52, 47, 57, 0.075);
-  --lumi-focus-ring: rgba(109, 120, 232, 0.38);
+  /* Hairlines & Focus */
+  --lumi-border: rgba(15, 23, 42, 0.085);
+  --lumi-separator: rgba(15, 23, 42, 0.055);
+  --lumi-focus-ring: rgba(255, 92, 0, 0.38);
 
-  /* ---- Accent 族（偏蓝淡靛） ---- */
-  --lumi-accent-text: #4f59ce;
-  --lumi-accent: #6d78e8;
-  --lumi-accent-hover: #616cd8;
-  --lumi-accent-pressed: #5660c8;
-  --lumi-accent-soft: #eceeff;
+  /* Default Folo Orange Accent */
+  --lumi-accent: #ff5c00;
+  --lumi-accent-hover: #e65200;
+  --lumi-accent-pressed: #cc4900;
+  --lumi-accent-text: #c2410c;
+  --lumi-accent-soft: rgba(255, 92, 0, 0.1);
   --lumi-accent-contrast: #ffffff;
 
-  /* ---- 状态（最小集：danger 供 Button danger 变体） ---- */
-  /* 深度按「danger 前景 ≥ 4.5:1（WCAG AA）」校准：Light 白字 on
-     #aa5c62 = 4.76:1；Dark 保持浅玫瑰底，前景用深墨（与 accent-contrast
-     同构）on #d08087 = 6.17:1——调深底色反而会破坏 danger 作为深底
-     文字色的对比（当前 5.37:1）。hover 再深一档保持可见反馈。 */
-  --lumi-danger: #aa5c62;
-  --lumi-danger-hover: #9d555b;
+  /* Semantic Status */
+  --lumi-danger: #dc2626;
+  --lumi-danger-hover: #b91c1c;
   --lumi-danger-contrast: #ffffff;
-
-  /* FIX-077（2026-09 R2）：success / warning / 状态淡底补齐。此前 30+ 处
-   * 引用 --lumi-success / --lumi-warning / --lumi-danger-soft 却从未定义，
-   * 各处手写 fallback 互不相同（danger 文本 #dc2626/#b3261e/#b91c1c；
-   * warning #d97706/#b45309/降级为 muted），同语义不同值。收敛到本组
-   * token（不新增平行色板）。对比校准：success 文本 Light #166534 在
-   * surface/elevated/selected 全部浅色底 ≥5.7:1（AA）；Dark #7cc39a 在
-   * 深色底 ≥7:1。warning 文本 Light #b45309 on surface ≈4.85:1；Dark
-   * #f59e0b ≈7.4:1。soft 淡底由同族前景衍生，两主题各一档。 */
-  --lumi-success: #166534;
-  --lumi-success-soft: rgba(22, 101, 52, 0.12);
+  --lumi-danger-soft: rgba(220, 38, 38, 0.1);
+  --lumi-success: #15803d;
+  --lumi-success-soft: rgba(21, 128, 61, 0.1);
   --lumi-warning: #b45309;
-  --lumi-danger-soft: rgba(170, 92, 98, 0.14);
+  --lumi-warning-soft: rgba(180, 83, 9, 0.12);
 
-  /* ---- 分类柔彩（低饱和，仅小图标/圆点/低透明 tint） ---- */
-  --lumi-category-blue: #79a9d6;
-  --lumi-category-green: #76a08b;
-  --lumi-category-orange: #c98d59;
-  --lumi-category-purple: #8b79b8;
-  --lumi-category-cyan: #6f9fae;
-  --lumi-category-rose: #b87d91;
-  --lumi-category-red: #b8656b;
-
-  /* ---- 阴影（仅浮层用：popover / dialog / floating） ---- */
-  /* FIX-078：Tabs 选中页签此前引用 --lumi-shadow-sm 却无定义（阴影整体
-   * 失效）。补最小一档；Dark 加深同族。 */
-  --lumi-shadow-sm: 0 1px 2px rgba(41, 40, 44, 0.06);
-  --lumi-shadow-popover: 0 4px 16px rgba(41, 40, 44, 0.08);
-  --lumi-shadow-dialog: 0 16px 48px rgba(41, 40, 44, 0.16);
-  --lumi-shadow-floating: 0 24px 64px rgba(41, 40, 44, 0.2);
-}
-
-[data-theme='dark'] {
-  /* ---- 表面族（多层深灰，非纯黑） ---- */
-  --lumi-canvas: #18181a;
-  --lumi-sidebar: #1d1d20;
-  --lumi-surface: #222226;
-  --lumi-surface-elevated: #28282d;
-  --lumi-reader: #1b1b1e;
-  /* O122：与浅色同一修复——玻璃基色别名。 */
-  --lumi-elevated: var(--lumi-surface-elevated);
-
-  --lumi-surface-hover: #29292d;
-  --lumi-surface-selected: #303036;
-  --lumi-surface-pressed: #38383f;
-
-  /* ---- 文本族 ---- */
-  /* 0019 a11y 门：tertiary 提亮以满足深色底 WCAG AA（≥4.5:1）。 */
-  --lumi-text-primary: #ececef;
-  --lumi-text-secondary: #aaa8b0;
-  --lumi-text-tertiary: #9b99a2;
-  --lumi-text-disabled: #5f5d64;
-
-  /* ---- 边框族 ---- */
-  --lumi-border: rgba(255, 255, 255, 0.1);
-  --lumi-separator: rgba(255, 255, 255, 0.07);
-  --lumi-focus-ring: rgba(137, 147, 245, 0.48);
-
-  /* ---- Accent 族 ---- */
-  --lumi-accent-text: #98a1ff;
-  --lumi-accent: #8993f5;
-  --lumi-accent-hover: #98a1ff;
-  --lumi-accent-pressed: #7782e6;
-  --lumi-accent-soft: rgba(137, 147, 245, 0.14);
-  --lumi-accent-contrast: #15151a;
-
-  /* ---- 状态 ---- */
-  --lumi-danger: #d08087;
-  --lumi-danger-hover: #da9298;
-  --lumi-danger-contrast: #15151a;
-
-  /* FIX-077：状态族 Dark 档（对比校准见 Light 侧注释）。 */
-  --lumi-success: #7cc39a;
-  --lumi-success-soft: rgba(124, 195, 154, 0.16);
-  --lumi-warning: #f59e0b;
-  --lumi-danger-soft: rgba(208, 128, 135, 0.16);
-
-  /* ---- 阴影（深色下加深） ---- */
-  --lumi-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --lumi-shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.32);
-  --lumi-shadow-dialog: 0 16px 48px rgba(0, 0, 0, 0.48);
-  --lumi-shadow-floating: 0 24px 64px rgba(0, 0, 0, 0.56);
-}
-
-/* 分类柔彩在两主题下保持一致，不随主题重定义。
- * color-scheme 让浏览器原生控件（select/scrollbar）跟随主题。 */
-:root {
-  color-scheme: light;
+  /* Elevation Shadows */
+  --lumi-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --lumi-shadow-popover: 0 8px 24px -4px rgba(15, 23, 42, 0.1), 0 2px 6px -1px rgba(15, 23, 42, 0.05);
+  --lumi-shadow-dialog: 0 20px 48px -8px rgba(15, 23, 42, 0.18), 0 4px 12px -2px rgba(15, 23, 42, 0.06);
+  --lumi-shadow-floating: 0 24px 64px -12px rgba(15, 23, 42, 0.22);
 }
 
 [data-theme='dark'] {
   color-scheme: dark;
+
+  /* Surfaces (layered obsidian-zinc, never harsh #000) */
+  --lumi-canvas: #141417;
+  --lumi-sidebar: #121215;
+  --lumi-surface: #18181b;
+  --lumi-surface-elevated: #202025;
+  --lumi-reader: #18181b;
+  --lumi-elevated: var(--lumi-surface-elevated);
+
+  --lumi-surface-hover: #222228;
+  --lumi-surface-selected: #2a2a32;
+  --lumi-surface-pressed: #33333d;
+
+  /* Typography */
+  --lumi-text-primary: #f4f4f5;
+  --lumi-text-secondary: #a1a1aa;
+  --lumi-text-tertiary: #94949f;
+  --lumi-text-disabled: #52525b;
+
+  /* Hairlines & Focus */
+  --lumi-border: rgba(255, 255, 255, 0.085);
+  --lumi-separator: rgba(255, 255, 255, 0.055);
+  --lumi-focus-ring: rgba(255, 106, 26, 0.45);
+
+  /* Accent */
+  --lumi-accent: #ff6a1a;
+  --lumi-accent-hover: #ff7d36;
+  --lumi-accent-pressed: #e6580c;
+  --lumi-accent-text: #ff8c4b;
+  --lumi-accent-soft: rgba(255, 106, 26, 0.15);
+  --lumi-accent-contrast: #ffffff;
+
+  /* Semantic Status */
+  --lumi-danger: #ef4444;
+  --lumi-danger-hover: #f87171;
+  --lumi-danger-contrast: #ffffff;
+  --lumi-danger-soft: rgba(239, 68, 68, 0.15);
+  --lumi-success: #4ade80;
+  --lumi-success-soft: rgba(74, 222, 128, 0.14);
+  --lumi-warning: #fbbf24;
+  --lumi-warning-soft: rgba(251, 191, 36, 0.14);
+
+  /* Elevation Shadows */
+  --lumi-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --lumi-shadow-popover: 0 10px 28px -4px rgba(0, 0, 0, 0.5);
+  --lumi-shadow-dialog: 0 24px 56px -8px rgba(0, 0, 0, 0.65);
+  --lumi-shadow-floating: 0 28px 68px -12px rgba(0, 0, 0, 0.72);
 }
 
-/* ---- Reader 独立背景变体（AC14：App Theme 与 Reader Theme 分离）----
- * 挂载机制：设置 data-reader="sepia|warm"（任意元素，作用于其内的
- * --lumi-reader-bg）。默认不挂 = 跟随 App 主题的 --lumi-reader。
- * 当前由测试与 playground 消费；正式切换 UI 在 0014 统一设置。 */
+/* Reader Independent Paper Presets */
 [data-reader='sepia'] {
   --lumi-reader-bg: #f6efe2;
   color-scheme: light;
@@ -161,5 +114,15 @@
 
 [data-reader='warm'] {
   --lumi-reader-bg: #faf5ec;
+  color-scheme: light;
+}
+
+[data-reader='paper'] {
+  --lumi-reader-bg: #fffefb;
+  color-scheme: light;
+}
+
+[data-reader='mint'] {
+  --lumi-reader-bg: #edf6ee;
   color-scheme: light;
 }

@@ -88,68 +88,62 @@ selected rows；不复制布局。
 
 ---
 
-## 4. Default theme — Lumi Mist / 雾光
+## 4. Default theme — Folo Clean Zinc + Vibrant Orange
 
 ### 4.1 Light palette
 
 ```css
 :root,
-[data-theme="lumi-mist-light"] {
-  --lumi-canvas: #f6f4f4;
-  --lumi-sidebar: #f1eeee;
-  --lumi-surface: #fbfafa;
+[data-theme="light"] {
+  --lumi-canvas: #fcfcfd;
+  --lumi-sidebar: #f5f6f8;
+  --lumi-surface: #ffffff;
   --lumi-surface-elevated: #ffffff;
-  --lumi-reader: #fcfbfb;
 
-  --lumi-surface-hover: #efeced;
-  --lumi-surface-selected: #e7e5e9;
-  --lumi-surface-pressed: #dfdde2;
+  --lumi-surface-hover: rgba(24, 24, 27, 0.045);
+  --lumi-surface-selected: rgba(24, 24, 27, 0.075);
+  --lumi-surface-pressed: rgba(24, 24, 27, 0.105);
 
-  --lumi-text-primary: #29282c;
-  --lumi-text-secondary: #64616a;
-  --lumi-text-tertiary: #6a6770;
-  --lumi-text-disabled: #bbb7be;
+  --lumi-text-primary: #18181b;
+  --lumi-text-secondary: #52525b;
+  --lumi-text-tertiary: #71717a;
+  --lumi-text-disabled: #a1a1aa;
 
-  --lumi-border: rgba(52, 47, 57, 0.10);
-  --lumi-separator: rgba(52, 47, 57, 0.075);
+  --lumi-border: rgba(24, 24, 27, 0.08);
+  --lumi-separator: rgba(24, 24, 27, 0.055);
 
-  --lumi-accent: #6d78e8;
-  --lumi-accent-hover: #616cd8;
-  --lumi-accent-pressed: #5660c8;
-  --lumi-accent-soft: #eceeff;
+  --lumi-accent: #ff5c00;
+  --lumi-accent-soft: rgba(255, 92, 0, 0.11);
   --lumi-accent-contrast: #ffffff;
-  --lumi-focus-ring: rgba(109, 120, 232, 0.38);
+  --lumi-focus-ring: rgba(255, 92, 0, 0.42);
 }
 ```
 
 ### 4.2 Dark palette
 
 ```css
-[data-theme="lumi-mist-dark"] {
-  --lumi-canvas: #18181a;
-  --lumi-sidebar: #1d1d20;
-  --lumi-surface: #222226;
-  --lumi-surface-elevated: #28282d;
-  --lumi-reader: #1b1b1e;
+[data-theme="dark"] {
+  --lumi-canvas: #121215;
+  --lumi-sidebar: #16161a;
+  --lumi-surface: #18181c;
+  --lumi-surface-elevated: #202026;
 
-  --lumi-surface-hover: #29292d;
-  --lumi-surface-selected: #303036;
-  --lumi-surface-pressed: #38383f;
+  --lumi-surface-hover: rgba(255, 255, 255, 0.055);
+  --lumi-surface-selected: rgba(255, 255, 255, 0.09);
+  --lumi-surface-pressed: rgba(255, 255, 255, 0.12);
 
-  --lumi-text-primary: #ececef;
-  --lumi-text-secondary: #aaa8b0;
-  --lumi-text-tertiary: #9b99a2;
-  --lumi-text-disabled: #5f5d64;
+  --lumi-text-primary: #f4f4f5;
+  --lumi-text-secondary: #a1a1aa;
+  --lumi-text-tertiary: #71717a;
+  --lumi-text-disabled: #52525b;
 
-  --lumi-border: rgba(255, 255, 255, 0.10);
-  --lumi-separator: rgba(255, 255, 255, 0.07);
+  --lumi-border: rgba(255, 255, 255, 0.085);
+  --lumi-separator: rgba(255, 255, 255, 0.055);
 
-  --lumi-accent: #8993f5;
-  --lumi-accent-hover: #98a1ff;
-  --lumi-accent-pressed: #7782e6;
-  --lumi-accent-soft: rgba(137, 147, 245, 0.14);
-  --lumi-accent-contrast: #15151a;
-  --lumi-focus-ring: rgba(137, 147, 245, 0.48);
+  --lumi-accent: #ff6a1a;
+  --lumi-accent-soft: rgba(255, 106, 26, 0.16);
+  --lumi-accent-contrast: #ffffff;
+  --lumi-focus-ring: rgba(255, 106, 26, 0.42);
 }
 ```
 

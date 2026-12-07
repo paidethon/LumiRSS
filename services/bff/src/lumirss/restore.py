@@ -801,6 +801,9 @@ class RestoreService:
                 "The backup database failed its integrity check; the live "
                 "database was left untouched."
             )
+        from lumirss.storage import close_pool
+
+        close_pool(db_path)
         source = sqlite3.connect(str(restored_snapshot))
         try:
             destination = sqlite3.connect(str(db_path), timeout=10.0)

@@ -47,8 +47,25 @@ const FORBID_TAGS = [
  */
 const FORBID_COLOR_ATTRS = ['color', 'bgcolor', 'background']
 
+let hookInstalled = false
+
+function ensureSafeLinkHook(): void {
+  if (hookInstalled) return
+  hookInstalled = true
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (node.tagName === 'A') {
+      const href = node.getAttribute('href')
+      if (href && !href.startsWith('#')) {
+        node.setAttribute('target', '_blank')
+        node.setAttribute('rel', 'noopener noreferrer')
+      }
+    }
+  })
+}
+
 /** 清洗不可信的 RSS 文章 HTML，返回可安全渲染的字符串。 */
 export function sanitizeArticleHtml(html: string): string {
+  ensureSafeLinkHook()
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true }, // 纯 HTML：不允许 SVG / MathML 命名空间
     FORBID_TAGS,

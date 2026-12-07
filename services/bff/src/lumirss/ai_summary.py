@@ -288,16 +288,6 @@ class SummaryService(CachedAiArtifactService):
                 *identity.row_params(),
             ),
         )
-        # F027：成功生成才落一版（失败不产生新版本；重生成保留旧版）。
-        from lumirss.ai_summary_versions import SummaryVersionStore
-
-        await SummaryVersionStore(self._db).record_version(
-            entry_ref=identity.entry_ref,
-            content_hash=identity.content_hash,
-            summary=summary,
-            provider=identity.provider,
-            model=identity.model,
-        )
         row = await self._fetch_row(identity)
         assert row is not None  # just written
         return self._state_from_row(row, cached=False)
