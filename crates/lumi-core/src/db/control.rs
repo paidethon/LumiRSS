@@ -272,6 +272,32 @@ impl ControlStore {
         Ok(())
     }
 
+    /// Checks whether `candidate_password` matches the Argon2id login password hash of `user_id`.
+    /// Used to enforce zero-knowledge separation (forbidding reuse of the `lumid` account password
+    /// as an E2EE vault passphrase).
+    pub fn matches_user_password(
+        &self,
+        user_id: &str,
+        candidate_password: &str,
+    ) -> LumiResult<bool> {
+        if user_id.trim().is_empty() || candidate_password.is_empty() {
+            return Ok(false);
+        }
+        let stored_hash: Option<String> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                [user_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(hash) = stored_hash else {
+            return Ok(false);
+        };
+        Ok(verify_password(candidate_password, &hash).is_ok())
+    }
+
     pub fn create_invite(
         &self,
         admin_user_id: &str,

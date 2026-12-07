@@ -22,20 +22,39 @@
 - [x] Gallery masonry view, threaded forum view (source-scoped `thread_parent_id` + cycle-safe query-time `thread_root_id`), clean audio/video/podcast/HLS player with `ReadingCursor.media_position_ms` LWW cross-device resume (playback sync without auto-marking `is_read`)
 - [x] On-device CJK Bigram / Latin stemmer TF-IDF anti-bubble rerank, 64-bit SimHash cross-source story deduplication, ReDoS-safe linear-time `IF-THEN` filter rules (command-expanded at ingest & manual apply), and `(published_at, id)` keyset cursor stream pagination (`AntiBubble` + `Chronological` sort modes)
 
-## M3 — Bookshelf Unification, Offline Translation & E2EE Sync (Next)
+## M3 — Bookshelf Unification, Offline Translation & E2EE Sync (Completed)
 
-- [ ] `foliate-js` integration for EPUB / PDF / Markdown / IMAP Newsletters sharing the unified coordinate model
-- [ ] Paragraph-level bilingual translation (offline neural + BYOK DeepL/LLM) & inline dictionary/vocabulary deck
-- [ ] WebDAV / S3 end-to-end encrypted (E2EE) event & blob sync
+**Pillar 1 — Multi-chapter bookshelf, per-tenant CAS & newsletter mailbox**
 
-## M4 — Coordinate-Aware Reading Agent & Living Memory
+- [x] Physical per-tenant CAS (`users/<uid>/blobs/<sha256[0..2]>/<sha256>`, `0600` on Unix) with `blob_objects` / `blob_upload_sessions` operational truth, resumable chunked upload (`init` → `PUT` chunk → `complete`, ≤32 active sessions, 200 MiB cap) and tenant projection reference authorization (`403 Forbidden` when unreferenced, retryable `404 BlobMissing` when referenced-but-unsynced); blob responses hardened with `application/octet-stream` + `nosniff` + `attachment` + `CSP: sandbox; default-src 'none'`
+- [x] Hardened pure-Rust parsers: EPUB 2/3 (ZIP bomb 100:1 per-entry & cumulative, path traversal, symlink, duplicate/case-collision entry guard, `<!ENTITY` / internal-DTD XXE rejection, linear spine vs `linear="no"` nonlinear footnote chapters), PDF (`/JS` & `/OpenAction` stripping, pre-`lopdf` nesting pre-scan, object-walk depth guard), Markdown (`# H1` chapter splitting **outside** ```` ``` ````/`~~~` fences), and RFC 822 `.eml` + implicit-TLS IMAP puller (`mailbox.rs`, port 993 only, credentials in `SecretVault`, never logged)
+- [x] Multi-part chapter event slicing (`ImportLibraryDocument` + `AttachLibraryChapter` ≤192 KiB per event on exact UTF-8 `char` boundaries; order-independent `apply_event` reassembly gated on `documents` + `library_document_meta` + `revision_id` + complete part set, verifying `expected_chapter_sha256` & `expected_char_count`) with $O(N)$ FTS5 book indexing, plus `foliate-js` EPUB CFI ↔ `(chapter_index, block_index, sentence_index)` bridge (`apps/web/src/lib/foliate-bridge.ts`)
 
-- [ ] `<reading_cursor>` context assembly, Spoiler Fence, `<source trusted="false">` prompt-injection defense
+**Pillar 2 — Non-destructive bilingual translation, offline dictionary & FSRS-5 vocabulary**
+
+- [x] `SecretVault` v2 (`XChaCha20-Poly1305` encrypted secret values with machine-key derivation, one-way migration, no legacy fallback for malformed v2 envelopes) + `TranslationService` (`local_neural` offline engine plus BYOK OpenAI-compatible / DeepL / Anthropic / Ollama with zero-redirect `SsrfGuard`, origin-bound API keys, key-redacted errors), caching into operational `translation_blocks` keyed by `(content_sha256, chapter_index, block_index, block_sha256, target_lang, provider_id)` with **zero** mutation of `plain_text`, coordinates or `is_read`
+- [x] Plaintext-sanitized offline dictionary (`dictionary_entries` + compiled-in `BUILTIN_CORE_DICTIONARY` + deterministic morphological lemma fallback) and the FSRS-5 vocabulary engine (`vc_<uuidv8>` derived from `(lang, normalized_lemma)`, pure `schedule_fsrs5_review` with 19 default weights, independent `(meta_hlc, meta_event_id)` and `(fsrs_hlc, fsrs_event_id)` LWW convergence so a late upsert cannot rewind a newer review)
+
+**Pillar 3 — Lumi E2EE v3 lock-free WebDAV / S3 zero-knowledge sync**
+
+- [x] `VaultManifestV3` (`argon2id` `m=65536 KiB, t=3, p=4`, `deny_unknown_fields`, strict **pre-KDF** parameter whitelist, 87-byte canonical binary AAD, versioned `vault.<gen>.json` passphrase rotation via `put_object_if_absent` + monotonic `min_wrap_generation` without re-encrypting packs/blobs, login-password reuse rejection)
+- [x] Four domain-separated `HKDF-SHA256` subkeys (`k_pack_aead`, `k_blob_aead`, `k_path_hmac`, `k_head_mac`), write-ahead immutable `e2ee_outbox` (`sealed_bytes` eliminating retry nonce reuse), 72-byte-header `LPK1` chunked event packs, 84-byte-header `LBLOB1` 256 KiB framed encrypted blobs under an opaque `blob_path_hmac` key, `k_head_mac`-signed `PeerHeadManifest` + `peers/<hmac>/packs/` directory enumeration, `store_epoch` fork detection with automatic `local_peer_id` rotation, and `e2ee_processed_packs` echo suppression
+- [x] WebDAV / S3 / memory object-store backends, per-tenant sync mutex, and the complete M3 projection vs operational table split preserved across `rebuild_projections()`
+
+**Verification gates**
+
+- [x] `pnpm check` green: docs allowlist (exactly 4 `.md` files), UI boundary lint, `pnpm typegen:check` zero contract drift, TypeScript, Vitest, `cargo fmt --check`, Clippy, and the full Cargo test suite
+- [x] Gate coverage in `crates/lumi-core`: CAS reference authorization (`403`/`404`/byte ranges/`0600`), EPUB/PDF/Markdown/`.eml` hostile-input rejection, out-of-order multi-chapter + FSRS-5 convergence preserving operational tables, `LPK1`/`LBLOB1` tamper/truncation/cross-peer-transplant rejection, passphrase rotation preserving historical pack & blob decryption, `PeerHeadManifest` HMAC tamper detection, and forked same-`pack_seq` peer enumeration
+
+## M4 — Reading Agent (Spoiler-Free), Local Knowledge Synthesis & Plugin Sandbox (Next)
+
+- [ ] Coordinate-aware Reading Agent: `<reading_cursor>` context assembly, Spoiler Fence, `<source trusted="false">` prompt-injection defense
 - [ ] Cross-stream & cross-book entity/highlight memory consolidation over SQLite FTS5 + offline `TF-IDF + TextRank` instant summaries
 - [ ] Scheduled citation-linked daily digests
+- [ ] QuickJS / WASM unified `Domains / Contributions / Services` plugin sandbox (UI + Agent shared contract)
 
-## M5 — Sandboxed WASM Plugins, MCP Server & Mobile Builds
+## M5 — Plugin Registry, MCP Server & Mobile Builds
 
-- [ ] QuickJS / WASM unified `Domains / Contributions / Services` plugin runtime (UI + Agent shared contract)
+- [ ] Signed plugin registry & capability grants for the M4 `Domains / Contributions / Services` sandbox
 - [ ] Built-in MCP Server & Agent `SKILL.md`
 - [ ] Signed desktop bundles + Tauri Mobile (Android / iOS) release pipelines

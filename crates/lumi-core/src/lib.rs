@@ -1,19 +1,27 @@
+pub mod blobs;
 pub mod capture;
 pub mod coordinates;
 pub mod db;
+pub mod dictionary;
 pub mod discovery;
+pub mod e2ee;
 pub mod error;
 pub mod feed;
 pub mod fetcher;
 pub mod ingest;
 pub mod intelligence;
+pub mod library;
+pub mod mailbox;
 pub mod models;
 pub mod net;
+pub mod object_store;
 pub mod opml;
 pub mod readability;
 pub mod rules;
 pub mod secrets;
 pub mod sync;
+pub mod translation;
+pub mod vocab;
 
 pub use db::control::ControlStore;
 pub use db::user::UserStore;

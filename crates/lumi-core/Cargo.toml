@@ -9,26 +9,39 @@ workspace = true
 
 [dependencies]
 argon2.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
 httpdate.workspace = true
 ipnet.workspace = true
+lopdf.workspace = true
 parking_lot.workspace = true
+pulldown-cmark.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 ts-rs.workspace = true
 url.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"

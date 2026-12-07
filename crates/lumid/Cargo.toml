@@ -11,6 +11,7 @@ workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 lumi-core = { path = "../lumi-core" }
 mime_guess = "2.0"
 parking_lot.workspace = true

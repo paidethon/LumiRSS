@@ -4,15 +4,30 @@ import type {
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
+  BlobObjectMeta,
+  BlobUploadInitRequest,
+  BlobUploadSession,
   BootstrapStatus,
   CommitBatchResponse,
+  ConfigureE2eeRequest,
+  ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DictionaryLookupResponse,
+  DocumentChapterView,
   DocumentStreamPage,
   DocumentStreamQuery,
   DocumentView,
   DomainCommand,
+  E2eeStatusSnapshot,
+  E2eeSyncReport,
   FilterRule,
+  ImapMailboxConfig,
+  ImapPullResponse,
+  ImportDictionaryRequest,
+  ImportDictionaryResponse,
+  ImportLibraryFileRequest,
+  ImportLibraryFileResponse,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
@@ -25,6 +40,9 @@ import type {
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
+  ReviewVocabCardRequest,
+  ReviewVocabCardResponse,
+  RotateE2eePassphraseRequest,
   SearchHit,
   SetupRequest,
   SiteCatalogEntry,
@@ -34,9 +52,42 @@ import type {
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
+  TranslateBlocksRequest,
+  TranslateBlocksResponse,
+  TranslationProviderConfig,
+  UnlockE2eeRequest,
+  UpsertTranslationProviderRequest,
   UserSummary,
+  VocabCard,
+  VocabStatsSnapshot,
   WorkspaceSnapshot,
 } from "@lumi/contracts";
+
+const BASE64_CHUNK_SIZE = 0x8000;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return "";
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + BASE64_CHUNK_SIZE, bytes.byteLength));
+    let chunkStr = "";
+    for (let j = 0; j < slice.length; j += 1) {
+      chunkStr += String.fromCharCode(slice[j] ?? 0);
+    }
+    parts.push(chunkStr);
+  }
+  return btoa(parts.join(""));
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  if (!base64) return new Uint8Array(0);
+  const binary = atob(base64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
 export class TauriIpcTransport implements LumiTransport {
   readonly kind = "tauri" as const;
@@ -75,6 +126,16 @@ export class TauriIpcTransport implements LumiTransport {
 
   getDocument(documentId: string): Promise<DocumentView | null> {
     return invoke<DocumentView | null>("lumi_get_document", { documentId });
+  }
+
+  getDocumentChapter(
+    documentId: string,
+    chapterIndex: number,
+  ): Promise<DocumentChapterView | null> {
+    return invoke<DocumentChapterView | null>("lumi_get_document_chapter", {
+      documentId,
+      chapterIndex,
+    });
   }
 
   discoverSite(req: SiteDiscoverRequest): Promise<SiteDiscoverResponse> {
@@ -163,5 +224,117 @@ export class TauriIpcTransport implements LumiTransport {
 
   setRegistrationPolicy(_allowPublicRegistration: boolean): Promise<boolean> {
     return Promise.resolve(false);
+  }
+
+  // M3 Pillar 1: CAS Blobs, Multi-Chapter Bookshelf & Newsletter Mailbox
+
+  initBlobUpload(req: BlobUploadInitRequest): Promise<BlobUploadSession> {
+    return invoke<BlobUploadSession>("lumi_blob_init_upload", { req });
+  }
+
+  uploadBlobChunk(
+    uploadId: string,
+    chunk: Uint8Array,
+    offset?: number,
+  ): Promise<BlobUploadSession> {
+    return invoke<BlobUploadSession>("lumi_blob_upload_chunk", {
+      uploadId,
+      chunkBase64: bytesToBase64(chunk),
+      offset,
+    });
+  }
+
+  completeBlobUpload(uploadId: string): Promise<BlobObjectMeta> {
+    return invoke<BlobObjectMeta>("lumi_blob_complete_upload", { uploadId });
+  }
+
+  async fetchBlobBytes(
+    sha256: string,
+    range?: { start: number; end?: number },
+  ): Promise<Uint8Array> {
+    const res = await invoke<{ bytes_base64: string }>("lumi_blob_read", {
+      sha256,
+      start: range?.start ?? null,
+      end: range?.end ?? null,
+    });
+    return base64ToBytes(res.bytes_base64);
+  }
+
+  importLibraryFile(req: ImportLibraryFileRequest): Promise<ImportLibraryFileResponse> {
+    return invoke<ImportLibraryFileResponse>("lumi_import_library_file", { req });
+  }
+
+  getImapConfig(): Promise<ImapMailboxConfig | null> {
+    return invoke<ImapMailboxConfig | null>("lumi_get_imap_config");
+  }
+
+  configureImap(req: ConfigureImapRequest): Promise<ImapMailboxConfig> {
+    return invoke<ImapMailboxConfig>("lumi_configure_imap", { req });
+  }
+
+  pullImapNewsletters(): Promise<ImapPullResponse> {
+    return invoke<ImapPullResponse>("lumi_pull_imap");
+  }
+
+  // M3 Pillar 2: Non-Destructive Bilingual Translation, Offline Dictionary & FSRS-5 Vocab
+
+  listTranslationProviders(): Promise<TranslationProviderConfig[]> {
+    return invoke<TranslationProviderConfig[]>("lumi_list_translation_providers");
+  }
+
+  upsertTranslationProvider(
+    req: UpsertTranslationProviderRequest,
+  ): Promise<TranslationProviderConfig> {
+    return invoke<TranslationProviderConfig>("lumi_upsert_translation_provider", { req });
+  }
+
+  deleteTranslationProvider(providerId: string): Promise<boolean> {
+    return invoke<boolean>("lumi_delete_translation_provider", { providerId });
+  }
+
+  translateBlocks(req: TranslateBlocksRequest): Promise<TranslateBlocksResponse> {
+    return invoke<TranslateBlocksResponse>("lumi_translate_blocks", { req });
+  }
+
+  lookupDictionary(query: string, limit = 10): Promise<DictionaryLookupResponse> {
+    return invoke<DictionaryLookupResponse>("lumi_lookup_dictionary", { query, limit });
+  }
+
+  importDictionary(req: ImportDictionaryRequest): Promise<ImportDictionaryResponse> {
+    return invoke<ImportDictionaryResponse>("lumi_import_dictionary", { req });
+  }
+
+  listVocabCards(dueOnly = false): Promise<VocabCard[]> {
+    return invoke<VocabCard[]>("lumi_list_vocab_cards", { dueOnly });
+  }
+
+  getVocabStats(): Promise<VocabStatsSnapshot> {
+    return invoke<VocabStatsSnapshot>("lumi_vocab_stats");
+  }
+
+  reviewVocabCard(req: ReviewVocabCardRequest): Promise<ReviewVocabCardResponse> {
+    return invoke<ReviewVocabCardResponse>("lumi_review_vocab_card", { req });
+  }
+
+  // M3 Pillar 3: Zero-Knowledge Lock-Free WebDAV / S3 E2EE Sync
+
+  getE2eeStatus(): Promise<E2eeStatusSnapshot> {
+    return invoke<E2eeStatusSnapshot>("lumi_e2ee_status");
+  }
+
+  configureE2ee(req: ConfigureE2eeRequest): Promise<E2eeStatusSnapshot> {
+    return invoke<E2eeStatusSnapshot>("lumi_configure_e2ee", { req });
+  }
+
+  unlockE2ee(req: UnlockE2eeRequest): Promise<E2eeStatusSnapshot> {
+    return invoke<E2eeStatusSnapshot>("lumi_unlock_e2ee", { req });
+  }
+
+  rotateE2eePassphrase(req: RotateE2eePassphraseRequest): Promise<E2eeStatusSnapshot> {
+    return invoke<E2eeStatusSnapshot>("lumi_rotate_e2ee_passphrase", { req });
+  }
+
+  triggerE2eeSync(): Promise<E2eeSyncReport> {
+    return invoke<E2eeSyncReport>("lumi_trigger_e2ee_sync");
   }
 }

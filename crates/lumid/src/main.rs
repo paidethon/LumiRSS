@@ -1,17 +1,13 @@
-mod routes;
-mod scheduler;
-mod tenant;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use lumid::routes::build_router;
+use lumid::scheduler;
+use lumid::tenant::AppState;
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use tracing::info;
-
-use crate::routes::build_router;
-use crate::tenant::AppState;
 
 #[derive(Debug, Parser)]
 #[command(

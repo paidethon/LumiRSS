@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::coordinates::{build_coordinates, reanchor_quote_coordinates};
+use crate::coordinates::{build_coordinates, chapter_content_sha256, reanchor_quote_coordinates};
 use crate::db::{ensure_schema_kind, now_ms, open_wal_connection};
 use crate::error::{ErrorCode, LumiError, LumiResult, PUBLIC_SSRF_BLOCKED_MESSAGE};
 use crate::fetcher::{compute_backoff_until, compute_next_poll_at};
@@ -15,12 +15,14 @@ use crate::intelligence::{
 };
 use crate::models::{
     Annotation, ApplyFilterRulesRequest, ApplyFilterRulesResponse, CommitBatchResponse,
-    DocumentCoordinates, DocumentKind, DocumentState, DocumentStreamItem, DocumentStreamPage,
-    DocumentStreamQuery, DocumentView, DomainCommand, DomainEvent, EventActor, FilterRule,
+    DocumentChapterSummary, DocumentChapterView, DocumentCoordinates, DocumentKind, DocumentState,
+    DocumentStreamItem, DocumentStreamPage, DocumentStreamQuery, DocumentView, DomainCommand,
+    DomainEvent, EventActor, FilterRule, FsrsMemoryState, LibraryDocumentMeta, LibraryFormat,
     MediaAttachment, ReadingCursor, RebuildReport, RuleValidationState, SearchHit, SiteCaptureRule,
     Source, SourceCaptureRuleRecord, SourceFetchStatus, SourceKind, StoryClusterSummary,
     StreamCursor, StreamFilterKind, StreamSortMode, Subscription, SyncPullResponse,
-    SyncPushResponse, SyncRejectedEvent, ViewMode, WorkspaceSnapshot, PROTOCOL_VERSION,
+    SyncPushResponse, SyncRejectedEvent, TocEntry, ViewMode, VocabCard, VocabCardState,
+    WorkspaceSnapshot, PROTOCOL_VERSION,
 };
 use crate::rules::{
     plan_ingest_rule_commands, plan_manual_rule_commands, validate_filter_rule_input,
@@ -462,7 +464,279 @@ impl UserStore {
         )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_documents_keyset ON documents(published_at DESC, id DESC);
-             CREATE INDEX IF NOT EXISTS idx_documents_source_keyset ON documents(source_id, published_at DESC, id DESC);",
+             CREATE INDEX IF NOT EXISTS idx_documents_source_keyset ON documents(source_id, published_at DESC, id DESC);
+
+             -- ==================== M3 DOMAIN PROJECTION TABLES ====================
+             CREATE TABLE IF NOT EXISTS library_document_meta (
+                 document_id TEXT PRIMARY KEY NOT NULL,
+                 format TEXT NOT NULL,
+                 blob_sha256 TEXT,
+                 blob_mime TEXT,
+                 blob_bytes INTEGER,
+                 total_chapters INTEGER NOT NULL DEFAULT 1,
+                 linear_chapters INTEGER NOT NULL DEFAULT 1,
+                 toc_json TEXT NOT NULL DEFAULT '[]',
+                 language TEXT,
+                 isbn TEXT,
+                 publisher TEXT,
+                 revision_id TEXT NOT NULL,
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_library_meta_blob_sha256 ON library_document_meta(blob_sha256);
+
+             CREATE TABLE IF NOT EXISTS document_chapter_parts (
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 part_index INTEGER NOT NULL,
+                 total_parts INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 content_html_part TEXT NOT NULL,
+                 plain_text_part TEXT NOT NULL,
+                 is_nonlinear INTEGER NOT NULL DEFAULT 0,
+                 source_href TEXT,
+                 chapter_key TEXT,
+                 expected_chapter_sha256 TEXT,
+                 expected_char_count INTEGER,
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (document_id, revision_id, chapter_index, part_index)
+             );
+
+             CREATE TABLE IF NOT EXISTS document_chapters (
+                 document_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 content_html TEXT NOT NULL,
+                 plain_text TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 is_nonlinear INTEGER NOT NULL DEFAULT 0,
+                 source_href TEXT,
+                 chapter_key TEXT,
+                 char_count INTEGER NOT NULL DEFAULT 0,
+                 block_count INTEGER NOT NULL DEFAULT 1,
+                 sentence_count INTEGER NOT NULL DEFAULT 1,
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (document_id, chapter_index)
+             );
+
+             CREATE TABLE IF NOT EXISTS vocab_cards (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 word TEXT NOT NULL,
+                 normalized_lemma TEXT NOT NULL,
+                 phonetic TEXT,
+                 definition TEXT NOT NULL,
+                 translation TEXT,
+                 document_id TEXT,
+                 chapter_index INTEGER NOT NULL DEFAULT 0,
+                 block_index INTEGER NOT NULL DEFAULT 0,
+                 sentence_index INTEGER NOT NULL DEFAULT 0,
+                 context_sentence TEXT NOT NULL DEFAULT '',
+                 source_title TEXT,
+                 stability REAL NOT NULL DEFAULT 0.0,
+                 difficulty REAL NOT NULL DEFAULT 5.0,
+                 elapsed_days REAL NOT NULL DEFAULT 0.0,
+                 scheduled_days REAL NOT NULL DEFAULT 0.0,
+                 reps INTEGER NOT NULL DEFAULT 0,
+                 lapses INTEGER NOT NULL DEFAULT 0,
+                 card_state TEXT NOT NULL DEFAULT 'new',
+                 due_at INTEGER NOT NULL DEFAULT 0,
+                 last_reviewed_at INTEGER,
+                 created_at INTEGER NOT NULL,
+                 meta_hlc INTEGER NOT NULL,
+                 meta_event_id TEXT NOT NULL DEFAULT '',
+                 fsrs_hlc INTEGER NOT NULL,
+                 fsrs_event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_vocab_cards_lemma ON vocab_cards(normalized_lemma);
+
+             CREATE TABLE IF NOT EXISTS vocab_reviews (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 card_id TEXT NOT NULL,
+                 rating TEXT NOT NULL,
+                 reviewed_at INTEGER NOT NULL,
+                 scheduled_days REAL NOT NULL,
+                 elapsed_days REAL NOT NULL DEFAULT 0.0,
+                 reps INTEGER NOT NULL DEFAULT 0,
+                 lapses INTEGER NOT NULL DEFAULT 0,
+                 card_state TEXT NOT NULL DEFAULT 'review',
+                 next_due_at INTEGER NOT NULL,
+                 stability REAL NOT NULL,
+                 difficulty REAL NOT NULL,
+                 event_hlc INTEGER NOT NULL,
+                 event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_vocab_reviews_card_id ON vocab_reviews(card_id, reviewed_at DESC);
+
+             -- ==================== M3 OPERATIONAL / CACHE TABLES ====================
+             CREATE TABLE IF NOT EXISTS blob_objects (
+                 sha256 TEXT PRIMARY KEY NOT NULL,
+                 byte_length INTEGER NOT NULL,
+                 mime TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK (state IN ('incoming', 'ready')),
+                 received_bytes INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS blob_upload_sessions (
+                 upload_id TEXT PRIMARY KEY NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 byte_length INTEGER NOT NULL,
+                 mime TEXT NOT NULL,
+                 received_bytes INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS translation_blocks (
+                 content_sha256 TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 block_index INTEGER NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 block_sha256 TEXT NOT NULL,
+                 translated_text TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (content_sha256, chapter_index, block_index, target_lang, provider_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_translation_blocks_bsha
+                 ON translation_blocks(block_sha256, target_lang, provider_id);
+
+             CREATE TABLE IF NOT EXISTS translation_jobs (
+                 job_key TEXT PRIMARY KEY NOT NULL,
+                 document_id TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 block_index INTEGER NOT NULL,
+                 block_sha256 TEXT NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 priority INTEGER NOT NULL DEFAULT 0,
+                 state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed')),
+                 last_error TEXT,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_translation_jobs_sched
+                 ON translation_jobs(state, priority DESC, updated_at ASC);
+
+             CREATE TABLE IF NOT EXISTS translation_providers (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 endpoint_url TEXT,
+                 model TEXT,
+                 allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS translation_provider_runtime (
+                 provider_id TEXT PRIMARY KEY NOT NULL,
+                 consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                 backoff_until INTEGER,
+                 last_latency_ms INTEGER,
+                 last_error TEXT,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS dictionary_entries (
+                 word_lower TEXT NOT NULL,
+                 word TEXT NOT NULL,
+                 phonetic TEXT,
+                 pos TEXT,
+                 definition TEXT NOT NULL,
+                 translation TEXT,
+                 exchange TEXT,
+                 PRIMARY KEY (word_lower)
+             );
+             CREATE INDEX IF NOT EXISTS idx_dictionary_prefix ON dictionary_entries(word_lower);
+
+             CREATE TABLE IF NOT EXISTS e2ee_config (
+                 singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 backend TEXT NOT NULL DEFAULT 'web_dav',
+                 endpoint_url TEXT NOT NULL DEFAULT '',
+                 bucket_or_root TEXT NOT NULL DEFAULT '',
+                 region TEXT,
+                 allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
+                 store_epoch TEXT,
+                 vault_id_hex TEXT,
+                 local_peer_id_hex TEXT,
+                 min_wrap_generation INTEGER NOT NULL DEFAULT 0,
+                 last_pushed_local_seq INTEGER NOT NULL DEFAULT 0,
+                 last_synced_at INTEGER,
+                 last_error TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS e2ee_peers (
+                 peer_hmac_hex TEXT PRIMARY KEY NOT NULL,
+                 peer_id_hex TEXT,
+                 last_pack_seq INTEGER NOT NULL DEFAULT 0,
+                 last_seen_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS e2ee_processed_packs (
+                 peer_hmac_hex TEXT NOT NULL,
+                 pack_seq INTEGER NOT NULL,
+                 pack_id_hex TEXT NOT NULL,
+                 processed_at INTEGER NOT NULL,
+                 PRIMARY KEY (peer_hmac_hex, pack_seq, pack_id_hex)
+             );
+
+             CREATE TABLE IF NOT EXISTS e2ee_outbox (
+                 pack_seq INTEGER PRIMARY KEY NOT NULL,
+                 pack_id_hex TEXT NOT NULL,
+                 min_local_seq INTEGER NOT NULL,
+                 max_local_seq INTEGER NOT NULL,
+                 sealed_bytes BLOB NOT NULL,
+                 uploaded INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS e2ee_synced_blobs (
+                 blob_sha256 TEXT PRIMARY KEY NOT NULL,
+                 remote_hmac_hex TEXT NOT NULL,
+                 byte_length INTEGER NOT NULL,
+                 synced_at INTEGER NOT NULL
+             );",
+        )?;
+        ensure_column_exists(conn, "document_chapter_parts", "chapter_key", "TEXT")?;
+        ensure_column_exists(
+            conn,
+            "document_chapter_parts",
+            "expected_chapter_sha256",
+            "TEXT",
+        )?;
+        ensure_column_exists(
+            conn,
+            "document_chapter_parts",
+            "expected_char_count",
+            "INTEGER",
+        )?;
+        ensure_column_exists(conn, "document_chapters", "chapter_key", "TEXT")?;
+        ensure_column_exists(conn, "e2ee_config", "store_epoch", "TEXT")?;
+        ensure_column_exists(
+            conn,
+            "vocab_reviews",
+            "elapsed_days",
+            "REAL NOT NULL DEFAULT 0.0",
+        )?;
+        ensure_column_exists(conn, "vocab_reviews", "reps", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column_exists(
+            conn,
+            "vocab_reviews",
+            "lapses",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column_exists(
+            conn,
+            "vocab_reviews",
+            "card_state",
+            "TEXT NOT NULL DEFAULT 'review'",
         )?;
 
         let epoch: Option<String> = conn
@@ -486,6 +760,206 @@ impl UserStore {
     pub fn store_epoch(&self) -> LumiResult<String> {
         let conn = self.conn.lock();
         read_store_epoch_on_conn(&conn)
+    }
+
+    pub fn with_connection<T, F>(&self, f: F) -> LumiResult<T>
+    where
+        F: FnOnce(&Connection) -> LumiResult<T>,
+    {
+        let conn = self.conn.lock();
+        f(&conn)
+    }
+
+    pub fn with_immediate_tx<T, F>(&self, f: F) -> LumiResult<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> LumiResult<T>,
+    {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn is_blob_referenced(&self, sha256: &str) -> LumiResult<bool> {
+        let trimmed = sha256.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM library_document_meta WHERE blob_sha256 = ?1 LIMIT 1",
+                [trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_referenced_blob_sha256s(&self) -> LumiResult<Vec<(String, String)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT blob_sha256, COALESCE(blob_mime, 'application/octet-stream')
+             FROM library_document_meta
+             WHERE blob_sha256 IS NOT NULL AND TRIM(blob_sha256) != ''
+             ORDER BY blob_sha256 ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_library_document_meta(
+        &self,
+        document_id: &str,
+    ) -> LumiResult<Option<LibraryDocumentMeta>> {
+        let conn = self.conn.lock();
+        read_library_meta_for_doc_on_conn(&conn, document_id)
+    }
+
+    pub fn list_document_chapter_summaries(
+        &self,
+        document_id: &str,
+    ) -> LumiResult<Vec<DocumentChapterSummary>> {
+        let conn = self.conn.lock();
+        read_chapter_summaries_for_doc_on_conn(&conn, document_id)
+    }
+
+    pub fn get_document_chapter(
+        &self,
+        document_id: &str,
+        chapter_index: u32,
+    ) -> LumiResult<Option<DocumentChapterView>> {
+        let conn = self.conn.lock();
+        let row: Option<(String, String, String, String, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT title, content_html, plain_text, content_sha256, is_nonlinear, source_href
+                 FROM document_chapters
+                 WHERE document_id = ?1 AND chapter_index = ?2",
+                params![document_id, chapter_index],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((title, content_html, plain_text, content_sha256, nonlin, source_href)) = row {
+            let coordinates = read_coords_on_conn(&conn, document_id, chapter_index)?
+                .unwrap_or_else(|| build_coordinates(chapter_index, &plain_text));
+            return Ok(Some(DocumentChapterView {
+                document_id: document_id.to_string(),
+                chapter_index,
+                title,
+                content_html,
+                plain_text,
+                content_sha256,
+                is_nonlinear: nonlin != 0,
+                source_href,
+                coordinates,
+            }));
+        }
+
+        if chapter_index == 0 {
+            let doc_row: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT title, content_html, plain_text FROM documents WHERE id = ?1",
+                    [document_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((title, content_html, plain_text)) = doc_row {
+                let coordinates = read_coords_on_conn(&conn, document_id, 0)?
+                    .unwrap_or_else(|| build_coordinates(0, &plain_text));
+                let content_sha256 = chapter_content_sha256(&plain_text);
+                return Ok(Some(DocumentChapterView {
+                    document_id: document_id.to_string(),
+                    chapter_index: 0,
+                    title,
+                    content_html,
+                    plain_text,
+                    content_sha256,
+                    is_nonlinear: false,
+                    source_href: None,
+                    coordinates,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn get_chapter_plain_and_coords(
+        &self,
+        document_id: &str,
+        chapter_index: u32,
+    ) -> LumiResult<Option<(String, DocumentCoordinates)>> {
+        Ok(self
+            .get_document_chapter(document_id, chapter_index)?
+            .map(|ch| (ch.plain_text, ch.coordinates)))
+    }
+
+    pub fn pull_e2ee_local_events(
+        &self,
+        after_local_seq: i64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> LumiResult<(Vec<DomainEvent>, BTreeMap<String, String>, i64)> {
+        let bounded = limit.clamp(1, 500) as i64;
+        let byte_budget = max_bytes.max(16 * 1024);
+        let conn = self.conn.lock();
+
+        let mut stmt = conn.prepare(
+            "SELECT seq, event_id, hlc_ts, actor, command_json
+             FROM domain_events
+             WHERE seq > ?1
+               AND (origin_peer IS NULL OR origin_peer NOT LIKE 'e2ee:%')
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_local_seq, bounded], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+
+        let mut events = Vec::new();
+        let mut raw_commands = BTreeMap::new();
+        let mut max_scanned_seq = after_local_seq;
+        let mut used_bytes = 0usize;
+
+        for row in rows {
+            let (seq, event_id, hlc_ts, actor_str, cmd_json) = row?;
+            let approx_len = cmd_json.len().saturating_add(128);
+            if !events.is_empty() && used_bytes.saturating_add(approx_len) > byte_budget {
+                break;
+            }
+            max_scanned_seq = seq;
+            let Ok(command) = serde_json::from_str::<DomainCommand>(&cmd_json) else {
+                continue;
+            };
+            used_bytes = used_bytes.saturating_add(approx_len);
+            raw_commands.insert(event_id.clone(), cmd_json);
+            events.push(DomainEvent {
+                seq,
+                event_id,
+                hlc_ts,
+                actor: EventActor::parse(&actor_str),
+                command,
+            });
+        }
+
+        Ok((events, raw_commands, max_scanned_seq))
     }
 
     fn ensure_seed_onboarding(&self) -> LumiResult<()> {
@@ -561,6 +1035,124 @@ impl UserStore {
                     }
                     DomainCommand::UpsertSourceCaptureRule { rule, .. } => {
                         crate::capture::validate_capture_rule(rule)?;
+                    }
+                    DomainCommand::ImportLibraryDocument {
+                        document_id,
+                        title,
+                        total_chapters,
+                        linear_chapters,
+                        revision_id,
+                        ..
+                    } => {
+                        if document_id.trim().is_empty()
+                            || title.trim().is_empty()
+                            || revision_id.trim().is_empty()
+                            || *total_chapters == 0
+                            || *total_chapters > 10_000
+                            || *linear_chapters == 0
+                            || *linear_chapters > *total_chapters
+                        {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "Invalid ImportLibraryDocument metadata or chapter bounds",
+                            ));
+                        }
+                        if serde_json::to_string(cmd)?.len() > 256 * 1024 {
+                            return Err(LumiError::new(
+                                ErrorCode::QuotaExceeded,
+                                "Single ImportLibraryDocument event exceeds 256 KiB limit",
+                            ));
+                        }
+                    }
+                    DomainCommand::AttachLibraryChapter {
+                        document_id,
+                        revision_id,
+                        chapter_index,
+                        part_index,
+                        total_parts,
+                        ..
+                    } => {
+                        if document_id.trim().is_empty()
+                            || revision_id.trim().is_empty()
+                            || *chapter_index >= 10_000
+                            || *total_parts == 0
+                            || *total_parts > 1_024
+                            || *part_index >= *total_parts
+                        {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "Invalid AttachLibraryChapter part or chapter bounds",
+                            ));
+                        }
+                        if serde_json::to_string(cmd)?.len() > 256 * 1024 {
+                            return Err(LumiError::new(
+                                ErrorCode::QuotaExceeded,
+                                "Single AttachLibraryChapter event exceeds 256 KiB limit",
+                            ));
+                        }
+                    }
+                    DomainCommand::SetDocumentState {
+                        document_id,
+                        cursor: Some(c),
+                        ..
+                    } if c.chapter_index > 0 => {
+                        let conn_chk = self.conn.lock();
+                        if let Some(linear_cap) = conn_chk
+                            .query_row(
+                                "SELECT linear_chapters FROM library_document_meta WHERE document_id = ?1",
+                                [document_id.trim()],
+                                |r| r.get::<_, u32>(0),
+                            )
+                            .optional()?
+                        {
+                            if c.chapter_index >= linear_cap {
+                                return Err(LumiError::new(
+                                    ErrorCode::ValidationFailed,
+                                    "Nonlinear footnote or out-of-range chapter cannot overwrite primary reading cursor",
+                                ));
+                            }
+                        }
+                    }
+                    DomainCommand::UpsertVocabCard { id, word, fsrs, .. } => {
+                        if id.trim().is_empty() || word.trim().is_empty() {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "VocabCard id and word are required",
+                            ));
+                        }
+                        if !fsrs.stability.is_finite()
+                            || !fsrs.difficulty.is_finite()
+                            || !fsrs.elapsed_days.is_finite()
+                            || !fsrs.scheduled_days.is_finite()
+                        {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "VocabCard FSRS state must contain finite numbers",
+                            ));
+                        }
+                    }
+                    DomainCommand::RecordVocabReview {
+                        review_id,
+                        card_id,
+                        next_fsrs,
+                        ..
+                    } => {
+                        if review_id.trim().is_empty() || card_id.trim().is_empty() {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "VocabReview review_id and card_id are required",
+                            ));
+                        }
+                        if !next_fsrs.stability.is_finite()
+                            || !next_fsrs.difficulty.is_finite()
+                            || !next_fsrs.elapsed_days.is_finite()
+                            || !next_fsrs.scheduled_days.is_finite()
+                        {
+                            return Err(LumiError::new(
+                                ErrorCode::ValidationFailed,
+                                "VocabReview next_fsrs must contain finite numbers",
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -798,6 +1390,11 @@ impl UserStore {
         tx.execute_batch(
             "DELETE FROM documents_fts;
              DELETE FROM deleted_tombstones;
+             DELETE FROM vocab_reviews;
+             DELETE FROM vocab_cards;
+             DELETE FROM document_chapters;
+             DELETE FROM document_chapter_parts;
+             DELETE FROM library_document_meta;
              DELETE FROM document_extracted_contents;
              DELETE FROM document_library_promotions;
              DELETE FROM document_view_overrides;
@@ -1044,6 +1641,9 @@ impl UserStore {
             raw_docs.push(tup);
         }
 
+        let mut lib_meta_map = read_all_library_metas_map_on_conn(&conn)?;
+        let mut chapters_by_doc = read_all_chapter_summaries_map_on_conn(&conn)?;
+
         let mut documents = Vec::with_capacity(raw_docs.len());
         for (
             id,
@@ -1086,6 +1686,7 @@ impl UserStore {
             };
             let view_mode_override = view_mode_raw.as_deref().map(ViewMode::parse);
             let coordinates = coords_map.remove(&id);
+            let doc_id_for_meta = id.clone();
             documents.push(DocumentView {
                 id: id.clone(),
                 source_id,
@@ -1112,6 +1713,8 @@ impl UserStore {
                 thread_parent_id,
                 thread_root_id,
                 view_mode_override,
+                library_meta: lib_meta_map.remove(&doc_id_for_meta),
+                chapters: chapters_by_doc.remove(&doc_id_for_meta),
             });
         }
 
@@ -1141,6 +1744,8 @@ impl UserStore {
 
         let capture_rules = read_capture_rules_on_conn(&conn)?;
         let filter_rules = read_filter_rules_on_conn(&conn)?;
+        let vocab_cards = read_vocab_cards_on_conn(&conn)?;
+        let library_metas = read_all_library_metas_on_conn(&conn)?;
 
         Ok(WorkspaceSnapshot {
             head_seq: head_seq.unwrap_or(0),
@@ -1150,6 +1755,8 @@ impl UserStore {
             annotations,
             capture_rules: Some(capture_rules),
             filter_rules: Some(filter_rules),
+            vocab_cards: Some(vocab_cards),
+            library_metas: Some(library_metas),
         })
     }
 
@@ -1974,6 +2581,14 @@ impl UserStore {
             })
             .transpose()?;
 
+        let library_meta = read_library_meta_for_doc_on_conn(&conn, &id)?;
+        let chapters_vec = read_chapter_summaries_for_doc_on_conn(&conn, &id)?;
+        let chapters = if chapters_vec.is_empty() {
+            None
+        } else {
+            Some(chapters_vec)
+        };
+
         Ok(Some(DocumentView {
             id: id.clone(),
             source_id,
@@ -2000,6 +2615,8 @@ impl UserStore {
             thread_parent_id,
             thread_root_id,
             view_mode_override,
+            library_meta,
+            chapters,
         }))
     }
 
@@ -2037,11 +2654,16 @@ impl UserStore {
         let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
         let mut stmt = conn.prepare(
             "SELECT id, title, summary, kind, published_at
-             FROM documents
-             WHERE title LIKE ?1 ESCAPE '\\'
-                OR summary LIKE ?1 ESCAPE '\\'
-                OR plain_text LIKE ?1 ESCAPE '\\'
-             ORDER BY published_at DESC
+             FROM documents d
+             WHERE d.title LIKE ?1 ESCAPE '\\'
+                OR d.summary LIKE ?1 ESCAPE '\\'
+                OR d.plain_text LIKE ?1 ESCAPE '\\'
+                OR EXISTS (
+                    SELECT 1 FROM document_chapters dc
+                    WHERE dc.document_id = d.id
+                      AND (dc.title LIKE ?1 ESCAPE '\\' OR dc.plain_text LIKE ?1 ESCAPE '\\')
+                )
+             ORDER BY d.published_at DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![like_pat, bounded], |r| {
@@ -4255,42 +4877,35 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             let mut eff_ss = *start_sentence;
             let mut eff_eb = *end_block;
             let mut eff_es = *end_sentence;
-            if *chapter_index == 0 {
-                let doc_plain: Option<String> = tx
-                    .query_row(
-                        "SELECT plain_text FROM documents WHERE id = ?1",
-                        [document_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let doc_coords: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT block_offsets_json, sentence_offsets_json
-                         FROM document_coordinates
-                         WHERE document_id = ?1 AND chapter_index = 0",
-                        [document_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let (Some(pt), Some((b_json, s_json))) = (doc_plain, doc_coords) {
-                    if let (Ok(b_off), Ok(s_off)) = (
-                        serde_json::from_str::<Vec<u32>>(&b_json),
-                        serde_json::from_str::<Vec<u32>>(&s_json),
-                    ) {
-                        let coords = DocumentCoordinates {
-                            chapter_index: 0,
-                            block_offsets: b_off,
-                            sentence_offsets: s_off,
-                        };
-                        if let Some((sb, ss, eb, es)) =
-                            reanchor_quote_coordinates(&pt, &coords, quote_text)
-                        {
-                            eff_sb = sb;
-                            eff_ss = ss;
-                            eff_eb = eb;
-                            eff_es = es;
-                        }
-                    }
+            let ch_plain_opt: Option<String> = tx
+                .query_row(
+                    "SELECT plain_text FROM document_chapters WHERE document_id = ?1 AND chapter_index = ?2",
+                    params![document_id, chapter_index],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let target_plain: Option<String> = if ch_plain_opt.is_some() {
+                ch_plain_opt
+            } else if *chapter_index == 0 {
+                tx.query_row(
+                    "SELECT plain_text FROM documents WHERE id = ?1",
+                    [document_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let (Some(pt), Some(coords)) = (
+                target_plain,
+                read_coords_on_conn(tx, document_id, *chapter_index)?,
+            ) {
+                if let Some((sb, ss, eb, es)) = reanchor_quote_coordinates(&pt, &coords, quote_text)
+                {
+                    eff_sb = sb;
+                    eff_ss = ss;
+                    eff_eb = eb;
+                    eff_es = es;
                 }
             }
 
@@ -4359,6 +4974,507 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 params![id, ts, eid],
             )?;
         }
+        DomainCommand::ImportLibraryDocument {
+            document_id,
+            source_id,
+            format,
+            title,
+            author,
+            summary,
+            published_at,
+            blob_sha256,
+            blob_mime,
+            blob_bytes,
+            total_chapters,
+            linear_chapters,
+            toc,
+            language,
+            isbn,
+            publisher,
+            revision_id,
+        } => {
+            let doc_id = document_id.trim();
+            let rev_id = revision_id.trim();
+            let clean_title = title.trim();
+            if doc_id.is_empty()
+                || rev_id.is_empty()
+                || clean_title.is_empty()
+                || *total_chapters == 0
+                || *total_chapters > 10_000
+                || *linear_chapters == 0
+                || *linear_chapters > *total_chapters
+            {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "library_document", doc_id, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "library_document", doc_id, ts, eid)?;
+
+            let clean_blob_sha = blob_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase());
+            let toc_json = serde_json::to_string(toc).unwrap_or_else(|_| "[]".to_string());
+            let simhash_i64 = compute_document_simhash(clean_title, summary) as i64;
+            let feed_hash = crate::feed::compute_feed_content_hash_v2(
+                clean_title,
+                None,
+                "",
+                summary,
+                &[],
+                None,
+            );
+
+            tx.execute(
+                "INSERT INTO documents
+                    (id, source_id, kind, canonical_url, title, author, summary, content_html, plain_text,
+                     feed_content_hash, has_extracted_content, ingest_hlc, ingest_event_id,
+                     published_at, published_at_estimated, attachments_json, thread_parent_id, simhash, created_at)
+                 VALUES (?1, ?2, 'library_item', NULL, ?3, ?4, ?5, '', ?5, ?6, 1, ?7, ?8, ?9, 0, '[]', NULL, ?10, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    created_at = MIN(documents.created_at, excluded.created_at),
+                    kind = 'library_item',
+                    has_extracted_content = 1,
+                    source_id = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN COALESCE(excluded.source_id, documents.source_id)
+                        ELSE COALESCE(documents.source_id, excluded.source_id) END,
+                    title = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.title ELSE documents.title END,
+                    author = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.author ELSE documents.author END,
+                    summary = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.summary ELSE documents.summary END,
+                    published_at = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.published_at ELSE documents.published_at END,
+                    ingest_event_id = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.ingest_event_id ELSE documents.ingest_event_id END,
+                    ingest_hlc = CASE
+                        WHEN excluded.ingest_hlc > COALESCE(documents.ingest_hlc, 0)
+                          OR (excluded.ingest_hlc = COALESCE(documents.ingest_hlc, 0) AND excluded.ingest_event_id >= COALESCE(documents.ingest_event_id, ''))
+                        THEN excluded.ingest_hlc ELSE documents.ingest_hlc END",
+                params![
+                    doc_id,
+                    source_id,
+                    clean_title,
+                    author,
+                    summary,
+                    feed_hash,
+                    ts,
+                    eid,
+                    published_at,
+                    simhash_i64,
+                ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO document_states (document_id, is_read, is_starred)
+                 VALUES (?1, 0, 0)",
+                [doc_id],
+            )?;
+
+            tx.execute(
+                "INSERT INTO library_document_meta
+                    (document_id, format, blob_sha256, blob_mime, blob_bytes,
+                     total_chapters, linear_chapters, toc_json, language, isbn, publisher,
+                     revision_id, updated_hlc, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(document_id) DO UPDATE SET
+                    format = excluded.format,
+                    blob_sha256 = excluded.blob_sha256,
+                    blob_mime = excluded.blob_mime,
+                    blob_bytes = excluded.blob_bytes,
+                    total_chapters = excluded.total_chapters,
+                    linear_chapters = excluded.linear_chapters,
+                    toc_json = excluded.toc_json,
+                    language = excluded.language,
+                    isbn = excluded.isbn,
+                    publisher = excluded.publisher,
+                    revision_id = excluded.revision_id,
+                    updated_hlc = excluded.updated_hlc,
+                    updated_event_id = excluded.updated_event_id
+                 WHERE excluded.updated_hlc > library_document_meta.updated_hlc
+                    OR (excluded.updated_hlc = library_document_meta.updated_hlc
+                        AND excluded.updated_event_id >= library_document_meta.updated_event_id)",
+                params![
+                    doc_id,
+                    format.as_str(),
+                    clean_blob_sha,
+                    blob_mime,
+                    blob_bytes.map(|b| b.min(i64::MAX as u64) as i64),
+                    total_chapters,
+                    linear_chapters,
+                    toc_json,
+                    language,
+                    isbn,
+                    publisher,
+                    rev_id,
+                    ts,
+                    eid,
+                ],
+            )?;
+
+            let winning_meta: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT revision_id, total_chapters FROM library_document_meta WHERE document_id = ?1",
+                    [doc_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((win_rev, win_total)) = winning_meta {
+                tx.execute(
+                    "DELETE FROM document_chapters
+                     WHERE document_id = ?1 AND (revision_id != ?2 OR chapter_index >= ?3)",
+                    params![doc_id, win_rev, win_total],
+                )?;
+                tx.execute(
+                    "DELETE FROM document_coordinates
+                     WHERE document_id = ?1 AND chapter_index >= ?2",
+                    params![doc_id, win_total],
+                )?;
+
+                let buffered_chapters: Vec<u32> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT DISTINCT chapter_index
+                         FROM document_chapter_parts
+                         WHERE document_id = ?1 AND revision_id = ?2 AND chapter_index < ?3
+                         ORDER BY chapter_index ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![doc_id, win_rev, win_total], |r| r.get::<_, u32>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for ch_idx in buffered_chapters {
+                    try_materialize_library_chapter(tx, doc_id, &win_rev, ch_idx, false)?;
+                }
+                refresh_library_document_fts_if_ready(tx, doc_id, true)?;
+            }
+        }
+        DomainCommand::AttachLibraryChapter {
+            document_id,
+            revision_id,
+            chapter_index,
+            part_index,
+            total_parts,
+            title,
+            content_html_part,
+            plain_text_part,
+            is_nonlinear,
+            source_href,
+            chapter_key,
+            expected_chapter_sha256,
+            expected_char_count,
+        } => {
+            let doc_id = document_id.trim();
+            let rev_id = revision_id.trim();
+            if doc_id.is_empty()
+                || rev_id.is_empty()
+                || *chapter_index >= 10_000
+                || *total_parts == 0
+                || *total_parts > 1_024
+                || *part_index >= *total_parts
+            {
+                return Ok(());
+            }
+
+            tx.execute(
+                "INSERT INTO document_chapter_parts
+                    (document_id, revision_id, chapter_index, part_index, total_parts,
+                     title, content_html_part, plain_text_part, is_nonlinear, source_href,
+                     chapter_key, expected_chapter_sha256, expected_char_count,
+                     updated_hlc, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(document_id, revision_id, chapter_index, part_index) DO UPDATE SET
+                    total_parts = excluded.total_parts,
+                    title = excluded.title,
+                    content_html_part = excluded.content_html_part,
+                    plain_text_part = excluded.plain_text_part,
+                    is_nonlinear = excluded.is_nonlinear,
+                    source_href = excluded.source_href,
+                    chapter_key = excluded.chapter_key,
+                    expected_chapter_sha256 = excluded.expected_chapter_sha256,
+                    expected_char_count = excluded.expected_char_count,
+                    updated_hlc = excluded.updated_hlc,
+                    updated_event_id = excluded.updated_event_id
+                 WHERE excluded.updated_hlc > document_chapter_parts.updated_hlc
+                    OR (excluded.updated_hlc = document_chapter_parts.updated_hlc
+                        AND excluded.updated_event_id >= document_chapter_parts.updated_event_id)",
+                params![
+                    doc_id,
+                    rev_id,
+                    chapter_index,
+                    part_index,
+                    total_parts,
+                    title,
+                    content_html_part,
+                    plain_text_part,
+                    i64::from(*is_nonlinear),
+                    source_href,
+                    chapter_key,
+                    expected_chapter_sha256,
+                    expected_char_count,
+                    ts,
+                    eid,
+                ],
+            )?;
+
+            try_materialize_library_chapter(tx, doc_id, rev_id, *chapter_index, true)?;
+        }
+        DomainCommand::UpsertVocabCard {
+            id,
+            word,
+            normalized_lemma,
+            phonetic,
+            definition,
+            translation,
+            document_id,
+            chapter_index,
+            block_index,
+            sentence_index,
+            context_sentence,
+            source_title,
+            fsrs,
+        } => {
+            let card_id = id.trim();
+            let clean_word = word.trim();
+            if card_id.is_empty()
+                || clean_word.is_empty()
+                || !fsrs.stability.is_finite()
+                || !fsrs.difficulty.is_finite()
+                || !fsrs.elapsed_days.is_finite()
+                || !fsrs.scheduled_days.is_finite()
+            {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "vocab_card", card_id, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "vocab_card", card_id, ts, eid)?;
+
+            let clean_lemma = if normalized_lemma.trim().is_empty() {
+                clean_word.to_ascii_lowercase()
+            } else {
+                normalized_lemma.trim().to_ascii_lowercase()
+            };
+
+            tx.execute(
+                "INSERT INTO vocab_cards
+                    (id, word, normalized_lemma, phonetic, definition, translation,
+                     document_id, chapter_index, block_index, sentence_index, context_sentence, source_title,
+                     stability, difficulty, elapsed_days, scheduled_days, reps, lapses, card_state, due_at, last_reviewed_at,
+                     created_at, meta_hlc, meta_event_id, fsrs_hlc, fsrs_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                         ?22, ?22, ?23, ?22, ?23)
+                 ON CONFLICT(id) DO UPDATE SET
+                    created_at = MIN(vocab_cards.created_at, excluded.created_at),
+                    word = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.word ELSE vocab_cards.word END,
+                    normalized_lemma = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.normalized_lemma ELSE vocab_cards.normalized_lemma END,
+                    phonetic = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.phonetic ELSE vocab_cards.phonetic END,
+                    definition = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.definition ELSE vocab_cards.definition END,
+                    translation = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.translation ELSE vocab_cards.translation END,
+                    document_id = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.document_id ELSE vocab_cards.document_id END,
+                    chapter_index = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.chapter_index ELSE vocab_cards.chapter_index END,
+                    block_index = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.block_index ELSE vocab_cards.block_index END,
+                    sentence_index = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.sentence_index ELSE vocab_cards.sentence_index END,
+                    context_sentence = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.context_sentence ELSE vocab_cards.context_sentence END,
+                    source_title = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.source_title ELSE vocab_cards.source_title END,
+                    meta_event_id = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.meta_event_id ELSE vocab_cards.meta_event_id END,
+                    meta_hlc = CASE
+                        WHEN excluded.meta_hlc > vocab_cards.meta_hlc
+                          OR (excluded.meta_hlc = vocab_cards.meta_hlc AND excluded.meta_event_id >= vocab_cards.meta_event_id)
+                        THEN excluded.meta_hlc ELSE vocab_cards.meta_hlc END,
+                    stability = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.stability ELSE vocab_cards.stability END,
+                    difficulty = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.difficulty ELSE vocab_cards.difficulty END,
+                    elapsed_days = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.elapsed_days ELSE vocab_cards.elapsed_days END,
+                    scheduled_days = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.scheduled_days ELSE vocab_cards.scheduled_days END,
+                    reps = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.reps ELSE vocab_cards.reps END,
+                    lapses = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.lapses ELSE vocab_cards.lapses END,
+                    card_state = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.card_state ELSE vocab_cards.card_state END,
+                    due_at = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.due_at ELSE vocab_cards.due_at END,
+                    last_reviewed_at = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.last_reviewed_at ELSE vocab_cards.last_reviewed_at END,
+                    fsrs_event_id = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.fsrs_event_id ELSE vocab_cards.fsrs_event_id END,
+                    fsrs_hlc = CASE
+                        WHEN excluded.fsrs_hlc > vocab_cards.fsrs_hlc
+                          OR (excluded.fsrs_hlc = vocab_cards.fsrs_hlc AND excluded.fsrs_event_id >= vocab_cards.fsrs_event_id)
+                        THEN excluded.fsrs_hlc ELSE vocab_cards.fsrs_hlc END",
+                params![
+                    card_id,
+                    clean_word,
+                    clean_lemma,
+                    phonetic,
+                    definition,
+                    translation,
+                    document_id,
+                    chapter_index,
+                    block_index,
+                    sentence_index,
+                    context_sentence,
+                    source_title,
+                    fsrs.stability,
+                    fsrs.difficulty,
+                    fsrs.elapsed_days,
+                    fsrs.scheduled_days,
+                    fsrs.reps,
+                    fsrs.lapses,
+                    fsrs.state.as_str(),
+                    fsrs.due_at,
+                    fsrs.last_reviewed_at,
+                    ts,
+                    eid,
+                ],
+            )?;
+
+            // Out-of-order convergence: if a newer `RecordVocabReview` arrived BEFORE `UpsertVocabCard`,
+            // promote the card's FSRS memory snapshot to that winning review deterministically!
+            sync_card_fsrs_with_winning_review(tx, card_id)?;
+        }
+        DomainCommand::DeleteVocabCard { id } => {
+            let card_id = id.trim();
+            if card_id.is_empty() {
+                return Ok(());
+            }
+            record_tombstone(tx, "vocab_card", card_id, ts, eid)?;
+            tx.execute(
+                "DELETE FROM vocab_cards
+                 WHERE id = ?1
+                   AND (meta_hlc < ?2 OR (meta_hlc = ?2 AND meta_event_id <= ?3))
+                   AND (fsrs_hlc < ?2 OR (fsrs_hlc = ?2 AND fsrs_event_id <= ?3))",
+                params![card_id, ts, eid],
+            )?;
+            tx.execute(
+                "DELETE FROM vocab_reviews
+                 WHERE card_id = ?1
+                   AND (event_hlc < ?2 OR (event_hlc == ?2 AND event_id <= ?3))",
+                params![card_id, ts, eid],
+            )?;
+        }
+        DomainCommand::RecordVocabReview {
+            review_id,
+            card_id,
+            rating,
+            reviewed_at,
+            next_fsrs,
+        } => {
+            let rev_id = review_id.trim();
+            let cid = card_id.trim();
+            if rev_id.is_empty()
+                || cid.is_empty()
+                || !next_fsrs.stability.is_finite()
+                || !next_fsrs.difficulty.is_finite()
+                || !next_fsrs.elapsed_days.is_finite()
+                || !next_fsrs.scheduled_days.is_finite()
+            {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "vocab_card", cid, ts, eid)? {
+                return Ok(());
+            }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO vocab_reviews
+                    (id, card_id, rating, reviewed_at, scheduled_days, elapsed_days,
+                     reps, lapses, card_state, next_due_at, stability, difficulty,
+                     event_hlc, event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    rev_id,
+                    cid,
+                    rating.as_str(),
+                    reviewed_at,
+                    next_fsrs.scheduled_days,
+                    next_fsrs.elapsed_days,
+                    next_fsrs.reps,
+                    next_fsrs.lapses,
+                    next_fsrs.state.as_str(),
+                    next_fsrs.due_at,
+                    next_fsrs.stability,
+                    next_fsrs.difficulty,
+                    ts,
+                    eid,
+                ],
+            )?;
+
+            sync_card_fsrs_with_winning_review(tx, cid)?;
+        }
         DomainCommand::Unknown => {}
     }
     Ok(())
@@ -4416,6 +5532,585 @@ fn update_coordinates_and_reanchor_annotations(
         "INSERT INTO documents_fts (document_id, title, summary, plain_text)
          VALUES (?1, ?2, ?3, ?4)",
         params![document_id, title, summary, plain_text],
+    )?;
+    Ok(())
+}
+
+fn read_coords_on_conn(
+    conn: &Connection,
+    document_id: &str,
+    chapter_index: u32,
+) -> LumiResult<Option<DocumentCoordinates>> {
+    conn.query_row(
+        "SELECT block_offsets_json, sentence_offsets_json
+         FROM document_coordinates
+         WHERE document_id = ?1 AND chapter_index = ?2",
+        params![document_id, chapter_index],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .optional()?
+    .map(|(b_json, s_json)| -> LumiResult<DocumentCoordinates> {
+        Ok(DocumentCoordinates {
+            chapter_index,
+            block_offsets: serde_json::from_str(&b_json)?,
+            sentence_offsets: serde_json::from_str(&s_json)?,
+        })
+    })
+    .transpose()
+}
+
+fn parse_library_meta_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryDocumentMeta> {
+    let fmt_raw: String = r.get(1)?;
+    let blob_bytes_i64: Option<i64> = r.get(4)?;
+    let toc_raw: String = r.get(7)?;
+    let toc: Vec<TocEntry> = serde_json::from_str(&toc_raw).unwrap_or_default();
+    Ok(LibraryDocumentMeta {
+        document_id: r.get(0)?,
+        format: LibraryFormat::parse(&fmt_raw),
+        blob_sha256: r.get(2)?,
+        blob_mime: r.get(3)?,
+        blob_bytes: blob_bytes_i64.map(|b| b.max(0) as u64),
+        total_chapters: r.get(5)?,
+        linear_chapters: r.get(6)?,
+        toc,
+        language: r.get(8)?,
+        isbn: r.get(9)?,
+        publisher: r.get(10)?,
+        revision_id: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
+fn read_library_meta_for_doc_on_conn(
+    conn: &Connection,
+    document_id: &str,
+) -> LumiResult<Option<LibraryDocumentMeta>> {
+    conn.query_row(
+        "SELECT document_id, format, blob_sha256, blob_mime, blob_bytes,
+                total_chapters, linear_chapters, toc_json, language, isbn, publisher,
+                revision_id, updated_hlc
+         FROM library_document_meta
+         WHERE document_id = ?1",
+        [document_id],
+        parse_library_meta_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_all_library_metas_on_conn(conn: &Connection) -> LumiResult<Vec<LibraryDocumentMeta>> {
+    let mut stmt = conn.prepare(
+        "SELECT document_id, format, blob_sha256, blob_mime, blob_bytes,
+                total_chapters, linear_chapters, toc_json, language, isbn, publisher,
+                revision_id, updated_hlc
+         FROM library_document_meta
+         ORDER BY updated_hlc DESC, document_id ASC",
+    )?;
+    let rows = stmt.query_map([], parse_library_meta_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn read_all_library_metas_map_on_conn(
+    conn: &Connection,
+) -> LumiResult<HashMap<String, LibraryDocumentMeta>> {
+    let list = read_all_library_metas_on_conn(conn)?;
+    Ok(list
+        .into_iter()
+        .map(|m| (m.document_id.clone(), m))
+        .collect())
+}
+
+fn read_chapter_summaries_for_doc_on_conn(
+    conn: &Connection,
+    document_id: &str,
+) -> LumiResult<Vec<DocumentChapterSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT chapter_index, title, is_nonlinear, char_count, block_count, sentence_count, content_sha256
+         FROM document_chapters
+         WHERE document_id = ?1
+         ORDER BY chapter_index ASC",
+    )?;
+    let rows = stmt.query_map([document_id], |r| {
+        Ok(DocumentChapterSummary {
+            chapter_index: r.get(0)?,
+            title: r.get(1)?,
+            is_nonlinear: r.get::<_, i64>(2)? != 0,
+            char_count: r.get(3)?,
+            block_count: r.get(4)?,
+            sentence_count: r.get(5)?,
+            content_sha256: r.get(6)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn read_all_chapter_summaries_map_on_conn(
+    conn: &Connection,
+) -> LumiResult<HashMap<String, Vec<DocumentChapterSummary>>> {
+    let mut stmt = conn.prepare(
+        "SELECT document_id, chapter_index, title, is_nonlinear, char_count, block_count, sentence_count, content_sha256
+         FROM document_chapters
+         ORDER BY document_id ASC, chapter_index ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            DocumentChapterSummary {
+                chapter_index: r.get(1)?,
+                title: r.get(2)?,
+                is_nonlinear: r.get::<_, i64>(3)? != 0,
+                char_count: r.get(4)?,
+                block_count: r.get(5)?,
+                sentence_count: r.get(6)?,
+                content_sha256: r.get(7)?,
+            },
+        ))
+    })?;
+    let mut map: HashMap<String, Vec<DocumentChapterSummary>> = HashMap::new();
+    for row in rows {
+        let (doc_id, summary) = row?;
+        map.entry(doc_id).or_default().push(summary);
+    }
+    Ok(map)
+}
+
+fn read_vocab_cards_on_conn(conn: &Connection) -> LumiResult<Vec<VocabCard>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, word, normalized_lemma, phonetic, definition, translation,
+                document_id, chapter_index, block_index, sentence_index, context_sentence, source_title,
+                stability, difficulty, elapsed_days, scheduled_days, reps, lapses, card_state, due_at, last_reviewed_at,
+                created_at, MAX(meta_hlc, fsrs_hlc)
+         FROM vocab_cards
+         ORDER BY due_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let state_str: String = r.get(18)?;
+        Ok(VocabCard {
+            id: r.get(0)?,
+            word: r.get(1)?,
+            normalized_lemma: r.get(2)?,
+            phonetic: r.get(3)?,
+            definition: r.get(4)?,
+            translation: r.get(5)?,
+            document_id: r.get(6)?,
+            chapter_index: r.get(7)?,
+            block_index: r.get(8)?,
+            sentence_index: r.get(9)?,
+            context_sentence: r.get(10)?,
+            source_title: r.get(11)?,
+            fsrs: FsrsMemoryState {
+                stability: r.get(12)?,
+                difficulty: r.get(13)?,
+                elapsed_days: r.get(14)?,
+                scheduled_days: r.get(15)?,
+                reps: r.get(16)?,
+                lapses: r.get(17)?,
+                state: VocabCardState::parse(&state_str),
+                due_at: r.get(19)?,
+                last_reviewed_at: r.get(20)?,
+            },
+            created_at: r.get(21)?,
+            updated_at: r.get(22)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn sync_card_fsrs_with_winning_review(tx: &Transaction<'_>, card_id: &str) -> LumiResult<()> {
+    let cur_card: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT fsrs_hlc, COALESCE(fsrs_event_id, '') FROM vocab_cards WHERE id = ?1",
+            [card_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((cur_fsrs_hlc, cur_fsrs_eid)) = cur_card else {
+        return Ok(());
+    };
+
+    type WinningRevRow = (f64, f64, f64, f64, u32, u32, String, i64, i64, i64, String);
+    let best_rev: Option<WinningRevRow> = tx
+        .query_row(
+            "SELECT stability, difficulty, elapsed_days, scheduled_days, reps, lapses,
+                    card_state, next_due_at, reviewed_at, event_hlc, COALESCE(event_id, '')
+             FROM vocab_reviews
+             WHERE card_id = ?1
+             ORDER BY event_hlc DESC, event_id DESC
+             LIMIT 1",
+            [card_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((
+        stab,
+        diff,
+        elapsed,
+        sched,
+        reps,
+        lapses,
+        state_str,
+        due_at,
+        reviewed_at,
+        rev_hlc,
+        rev_eid,
+    )) = best_rev
+    {
+        if hlc_wins(rev_hlc, &rev_eid, cur_fsrs_hlc, &cur_fsrs_eid) {
+            tx.execute(
+                "UPDATE vocab_cards
+                 SET stability = ?2,
+                     difficulty = ?3,
+                     elapsed_days = ?4,
+                     scheduled_days = ?5,
+                     reps = ?6,
+                     lapses = ?7,
+                     card_state = ?8,
+                     due_at = ?9,
+                     last_reviewed_at = ?10,
+                     fsrs_hlc = ?11,
+                     fsrs_event_id = ?12
+                 WHERE id = ?1",
+                params![
+                    card_id,
+                    stab,
+                    diff,
+                    elapsed,
+                    sched,
+                    reps,
+                    lapses,
+                    state_str,
+                    due_at,
+                    reviewed_at,
+                    rev_hlc,
+                    rev_eid,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn try_materialize_library_chapter(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    revision_id: &str,
+    chapter_index: u32,
+    refresh_fts: bool,
+) -> LumiResult<()> {
+    // Gate 1 H1 & H2: Materialize ONLY when both `documents` row AND `library_document_meta` row exist
+    // and `meta.revision_id == revision_id` with `chapter_index < meta.total_chapters`.
+    let doc_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM documents WHERE id = ?1",
+            [document_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if doc_exists.is_none() {
+        return Ok(());
+    }
+
+    let meta_row: Option<(String, u32)> = tx
+        .query_row(
+            "SELECT revision_id, total_chapters FROM library_document_meta WHERE document_id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((active_rev, total_chapters)) = meta_row else {
+        return Ok(());
+    };
+    if active_rev != revision_id || chapter_index >= total_chapters {
+        return Ok(());
+    }
+
+    struct RawChapterPart {
+        part_index: u32,
+        total_parts: u32,
+        title: String,
+        html: String,
+        plain: String,
+        is_nonlinear: bool,
+        source_href: Option<String>,
+        chapter_key: Option<String>,
+        expected_sha256: Option<String>,
+        expected_chars: Option<u32>,
+        updated_hlc: i64,
+        updated_eid: String,
+    }
+
+    let parts: Vec<RawChapterPart> = {
+        let mut stmt = tx.prepare(
+            "SELECT part_index, total_parts, title, content_html_part, plain_text_part,
+                    is_nonlinear, source_href, chapter_key, expected_chapter_sha256,
+                    expected_char_count, updated_hlc, COALESCE(updated_event_id, '')
+             FROM document_chapter_parts
+             WHERE document_id = ?1 AND revision_id = ?2 AND chapter_index = ?3
+             ORDER BY part_index ASC",
+        )?;
+        let rows = stmt.query_map(params![document_id, revision_id, chapter_index], |r| {
+            Ok(RawChapterPart {
+                part_index: r.get(0)?,
+                total_parts: r.get(1)?,
+                title: r.get(2)?,
+                html: r.get(3)?,
+                plain: r.get(4)?,
+                is_nonlinear: r.get::<_, i64>(5)? != 0,
+                source_href: r.get(6)?,
+                chapter_key: r.get(7)?,
+                expected_sha256: r.get(8)?,
+                expected_chars: r.get(9)?,
+                updated_hlc: r.get(10)?,
+                updated_eid: r.get(11)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let Some(first) = parts.first() else {
+        return Ok(());
+    };
+    let expected_total = first.total_parts as usize;
+    if expected_total == 0 || parts.len() != expected_total {
+        return Ok(());
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if part.part_index as usize != idx || part.total_parts as usize != expected_total {
+            return Ok(());
+        }
+    }
+
+    // Gate 1 H3: Parts are exact UTF-8 char-boundary slices of the normalized canonical string,
+    // joined strictly with `""` (never inserting extra `\n\n` or re-normalizing).
+    let mut full_html = String::with_capacity(parts.iter().map(|p| p.html.len()).sum());
+    let mut full_plain = String::with_capacity(parts.iter().map(|p| p.plain.len()).sum());
+    let mut max_hlc = first.updated_hlc;
+    let mut max_eid = first.updated_eid.as_str();
+    for part in &parts {
+        full_html.push_str(&part.html);
+        full_plain.push_str(&part.plain);
+        if hlc_wins(part.updated_hlc, &part.updated_eid, max_hlc, max_eid) {
+            max_hlc = part.updated_hlc;
+            max_eid = part.updated_eid.as_str();
+        }
+    }
+
+    let actual_sha = chapter_content_sha256(&full_plain);
+    let char_count = full_plain.chars().count() as u32;
+    if let Some(ref exp_sha) = first.expected_sha256 {
+        if !exp_sha.trim().is_empty() && !exp_sha.eq_ignore_ascii_case(&actual_sha) {
+            return Ok(());
+        }
+    }
+    if let Some(exp_chars) = first.expected_chars {
+        if exp_chars != char_count {
+            return Ok(());
+        }
+    }
+
+    let coords = build_coordinates(chapter_index, &full_plain);
+    let block_count = coords.block_offsets.len() as u32;
+    let sentence_count = coords.sentence_offsets.len() as u32;
+    let max_eid_owned = max_eid.to_string();
+
+    tx.execute(
+        "INSERT INTO document_chapters
+            (document_id, chapter_index, revision_id, title, content_html, plain_text,
+             content_sha256, is_nonlinear, source_href, chapter_key,
+             char_count, block_count, sentence_count, updated_hlc, updated_event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(document_id, chapter_index) DO UPDATE SET
+            revision_id = excluded.revision_id,
+            title = excluded.title,
+            content_html = excluded.content_html,
+            plain_text = excluded.plain_text,
+            content_sha256 = excluded.content_sha256,
+            is_nonlinear = excluded.is_nonlinear,
+            source_href = excluded.source_href,
+            chapter_key = excluded.chapter_key,
+            char_count = excluded.char_count,
+            block_count = excluded.block_count,
+            sentence_count = excluded.sentence_count,
+            updated_hlc = excluded.updated_hlc,
+            updated_event_id = excluded.updated_event_id",
+        params![
+            document_id,
+            chapter_index,
+            revision_id,
+            first.title,
+            full_html,
+            full_plain,
+            actual_sha,
+            i64::from(first.is_nonlinear),
+            first.source_href,
+            first.chapter_key,
+            char_count,
+            block_count,
+            sentence_count,
+            max_hlc,
+            max_eid_owned,
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO document_coordinates (document_id, chapter_index, block_offsets_json, sentence_offsets_json)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(document_id, chapter_index) DO UPDATE SET
+            block_offsets_json = excluded.block_offsets_json,
+            sentence_offsets_json = excluded.sentence_offsets_json",
+        params![
+            document_id,
+            chapter_index,
+            serde_json::to_string(&coords.block_offsets)?,
+            serde_json::to_string(&coords.sentence_offsets)?,
+        ],
+    )?;
+
+    let existing_anns: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, quote_text FROM annotations
+             WHERE document_id = ?1 AND chapter_index = ?2",
+        )?;
+        let rows = stmt.query_map(params![document_id, chapter_index], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (ann_id, quote) in existing_anns {
+        if let Some((sb, ss, eb, es)) = reanchor_quote_coordinates(&full_plain, &coords, &quote) {
+            tx.execute(
+                "UPDATE annotations
+                 SET start_block = ?2, start_sentence = ?3, end_block = ?4, end_sentence = ?5
+                 WHERE id = ?1",
+                params![ann_id, sb, ss, eb, es],
+            )?;
+        }
+    }
+
+    if chapter_index == 0 {
+        let doc_title: String = tx
+            .query_row(
+                "SELECT title FROM documents WHERE id = ?1",
+                [document_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| first.title.clone());
+        let simhash_i64 = compute_document_simhash(&doc_title, &full_plain) as i64;
+        tx.execute(
+            "UPDATE documents
+             SET content_html = ?2,
+                 plain_text = ?3,
+                 has_extracted_content = 1,
+                 simhash = ?4
+             WHERE id = ?1",
+            params![document_id, full_html, full_plain, simhash_i64],
+        )?;
+    }
+
+    if refresh_fts {
+        refresh_library_document_fts_if_ready(tx, document_id, false)?;
+    }
+    Ok(())
+}
+
+/// Refreshes `documents_fts` in O(N) once all linear chapters of the active revision are
+/// materialized (or immediately when `force_partial` is true during `ImportLibraryDocument`).
+fn refresh_library_document_fts_if_ready(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    force_partial: bool,
+) -> LumiResult<()> {
+    let meta: Option<(String, u32, u32)> = tx
+        .query_row(
+            "SELECT revision_id, total_chapters, linear_chapters
+             FROM library_document_meta WHERE document_id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((rev_id, total_chapters, linear_chapters)) = meta else {
+        return Ok(());
+    };
+
+    let (ready_total, ready_linear): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_nonlinear = 0 THEN 1 ELSE 0 END), 0)
+         FROM document_chapters
+         WHERE document_id = ?1 AND revision_id = ?2",
+        params![document_id, rev_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let all_linear_ready = ready_linear >= i64::from(linear_chapters);
+    let all_total_ready = ready_total >= i64::from(total_chapters);
+    if !force_partial && !all_linear_ready && !all_total_ready {
+        return Ok(());
+    }
+
+    let Some((doc_title, doc_summary, fallback_plain)): Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT title, summary, plain_text FROM documents WHERE id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+
+    const MAX_BOOK_FTS_CHARS: usize = 1_500_000;
+    let mut combined = String::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT title, plain_text FROM document_chapters
+             WHERE document_id = ?1 AND revision_id = ?2
+             ORDER BY is_nonlinear ASC, chapter_index ASC",
+        )?;
+        let rows = stmt.query_map(params![document_id, rev_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (ch_title, ch_plain) = row?;
+            if combined.len() >= MAX_BOOK_FTS_CHARS {
+                break;
+            }
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            if !ch_title.trim().is_empty() {
+                combined.push_str(ch_title.trim());
+                combined.push('\n');
+            }
+            combined.push_str(&ch_plain);
+        }
+    }
+    if combined.is_empty() {
+        combined = fallback_plain;
+    }
+
+    tx.execute(
+        "DELETE FROM documents_fts WHERE document_id = ?1",
+        [document_id],
+    )?;
+    tx.execute(
+        "INSERT INTO documents_fts (document_id, title, summary, plain_text)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![document_id, doc_title, doc_summary, combined],
     )?;
     Ok(())
 }
@@ -4592,5 +6287,264 @@ mod tests {
         let push2 = store_b.apply_remote_events(&pulled.events).unwrap();
         assert_eq!(push2.accepted, 0);
         assert_eq!(store_b.snapshot().unwrap().annotations.len(), 1);
+    }
+
+    #[test]
+    fn m3_out_of_order_multichapter_and_vocab_fsrs_convergence_preserves_operational_tables() {
+        use crate::coordinates::normalize_plain_text;
+        use crate::models::VocabReviewRating;
+
+        let dir = tempdir().unwrap();
+        let store_origin = UserStore::open_empty(dir.path().join("origin.sqlite")).unwrap();
+
+        let ch0_plain =
+            normalize_plain_text("第一章第一段。第一章第二句！\n\nChapter one block two.");
+        let ch0_sha = chapter_content_sha256(&ch0_plain);
+        let ch1_plain = normalize_plain_text("第二章量子密码学导论。非破坏式双语对齐验证！");
+        let ch1_sha = chapter_content_sha256(&ch1_plain);
+        let split_at = ch1_plain
+            .char_indices()
+            .nth(8)
+            .map(|(b, _)| b)
+            .unwrap_or(ch1_plain.len());
+
+        let cmds = vec![
+            DomainCommand::ImportLibraryDocument {
+                document_id: "book_1".into(),
+                source_id: None,
+                format: LibraryFormat::Epub,
+                title: "Lumi M3 Architecture Monograph".into(),
+                author: Some("Zephyr".into()),
+                summary: "Unified coordinate bookshelf & E2EE protocol.".into(),
+                published_at: 1_700_100_000_000,
+                blob_sha256: Some("a".repeat(64)),
+                blob_mime: Some("application/epub+zip".into()),
+                blob_bytes: Some(12_345),
+                total_chapters: 3,
+                linear_chapters: 2,
+                toc: vec![
+                    TocEntry {
+                        title: "Chapter 1".into(),
+                        chapter_index: 0,
+                        block_index: None,
+                        level: 1,
+                        href: Some("ch1.xhtml".into()),
+                    },
+                    TocEntry {
+                        title: "Chapter 2".into(),
+                        chapter_index: 1,
+                        block_index: None,
+                        level: 1,
+                        href: Some("ch2.xhtml".into()),
+                    },
+                ],
+                language: Some("zh-CN".into()),
+                isbn: None,
+                publisher: None,
+                revision_id: "rev_v1".into(),
+            },
+            DomainCommand::AttachLibraryChapter {
+                document_id: "book_1".into(),
+                revision_id: "rev_v1".into(),
+                chapter_index: 0,
+                part_index: 0,
+                total_parts: 1,
+                title: "Chapter 1".into(),
+                content_html_part:
+                    "<p>第一章第一段。第一章第二句！</p><p>Chapter one block two.</p>".into(),
+                plain_text_part: ch0_plain.clone(),
+                is_nonlinear: false,
+                source_href: Some("ch1.xhtml".into()),
+                chapter_key: Some("ch1.xhtml".into()),
+                expected_chapter_sha256: Some(ch0_sha.clone()),
+                expected_char_count: Some(ch0_plain.chars().count() as u32),
+            },
+            DomainCommand::AttachLibraryChapter {
+                document_id: "book_1".into(),
+                revision_id: "rev_v1".into(),
+                chapter_index: 1,
+                part_index: 0,
+                total_parts: 2,
+                title: "Chapter 2".into(),
+                content_html_part: "<p>第二章量子密码学导论。".into(),
+                plain_text_part: ch1_plain[..split_at].to_string(),
+                is_nonlinear: false,
+                source_href: Some("ch2.xhtml".into()),
+                chapter_key: Some("ch2.xhtml".into()),
+                expected_chapter_sha256: Some(ch1_sha.clone()),
+                expected_char_count: Some(ch1_plain.chars().count() as u32),
+            },
+            DomainCommand::AttachLibraryChapter {
+                document_id: "book_1".into(),
+                revision_id: "rev_v1".into(),
+                chapter_index: 1,
+                part_index: 1,
+                total_parts: 2,
+                title: "Chapter 2".into(),
+                content_html_part: "非破坏式双语对齐验证！</p>".into(),
+                plain_text_part: ch1_plain[split_at..].to_string(),
+                is_nonlinear: false,
+                source_href: Some("ch2.xhtml".into()),
+                chapter_key: Some("ch2.xhtml".into()),
+                expected_chapter_sha256: Some(ch1_sha.clone()),
+                expected_char_count: Some(ch1_plain.chars().count() as u32),
+            },
+            DomainCommand::AttachLibraryChapter {
+                document_id: "book_1".into(),
+                revision_id: "rev_v1".into(),
+                chapter_index: 2,
+                part_index: 0,
+                total_parts: 1,
+                title: "Footnotes".into(),
+                content_html_part: "<aside id=\"fn1\">Footnote body.</aside>".into(),
+                plain_text_part: "Footnote body.".into(),
+                is_nonlinear: true,
+                source_href: Some("notes.xhtml".into()),
+                chapter_key: Some("notes.xhtml".into()),
+                expected_chapter_sha256: None,
+                expected_char_count: None,
+            },
+            DomainCommand::UpsertVocabCard {
+                id: "vc_idempotent".into(),
+                word: "idempotent".into(),
+                normalized_lemma: "idempotent".into(),
+                phonetic: Some("/ˌaɪdɛmˈpoʊtənt/".into()),
+                definition:
+                    "Denoting an operation that leaves state unchanged when applied repeatedly."
+                        .into(),
+                translation: Some("幂等的".into()),
+                document_id: Some("book_1".into()),
+                chapter_index: 1,
+                block_index: 0,
+                sentence_index: 0,
+                context_sentence: "第二章量子密码学导论。".into(),
+                source_title: Some("Lumi M3 Architecture Monograph".into()),
+                fsrs: FsrsMemoryState {
+                    stability: 0.4,
+                    difficulty: 5.0,
+                    elapsed_days: 0.0,
+                    scheduled_days: 0.0,
+                    reps: 0,
+                    lapses: 0,
+                    state: VocabCardState::New,
+                    due_at: 1_700_100_000_000,
+                    last_reviewed_at: None,
+                },
+            },
+            DomainCommand::RecordVocabReview {
+                review_id: "rev_1".into(),
+                card_id: "vc_idempotent".into(),
+                rating: VocabReviewRating::Good,
+                reviewed_at: 1_700_100_060_000,
+                next_fsrs: FsrsMemoryState {
+                    stability: 3.17,
+                    difficulty: 4.85,
+                    elapsed_days: 0.0,
+                    scheduled_days: 3.0,
+                    reps: 1,
+                    lapses: 0,
+                    state: VocabCardState::Review,
+                    due_at: 1_700_359_260_000,
+                    last_reviewed_at: Some(1_700_100_060_000),
+                },
+            },
+        ];
+
+        let committed = store_origin.commit_events(EventActor::User, &cmds).unwrap();
+        assert_eq!(committed.head_seq, 7);
+        assert!(store_origin.is_blob_referenced(&"a".repeat(64)).unwrap());
+        assert!(!store_origin.is_blob_referenced(&"b".repeat(64)).unwrap());
+
+        // Nonlinear footnote chapter (index 2 >= linear_chapters 2) MUST reject cursor overwrite!
+        let bad_cursor = store_origin.commit_events(
+            EventActor::User,
+            &[DomainCommand::SetDocumentState {
+                document_id: "book_1".into(),
+                is_read: None,
+                is_starred: None,
+                read_later: None,
+                progress_observed_at: Some(5_000),
+                cursor: Some(ReadingCursor {
+                    chapter_index: 2,
+                    block_index: 0,
+                    sentence_index: 0,
+                    scroll_ratio: 0.0,
+                    media_position_ms: None,
+                }),
+                rule_id: None,
+            }],
+        );
+        assert_eq!(bad_cursor.unwrap_err().code(), ErrorCode::ValidationFailed);
+
+        // Apply events in COMPLETELY REVERSED order on `store_rev` (RecordVocabReview before UpsertVocabCard,
+        // AttachLibraryChapter parts before ImportLibraryDocument) and verify 100% identical convergence!
+        let mut reversed_events = store_origin.pull_events(0, 100).unwrap().events;
+        reversed_events.reverse();
+        let store_rev = UserStore::open_empty(dir.path().join("reversed.sqlite")).unwrap();
+        let applied = store_rev.apply_remote_events(&reversed_events).unwrap();
+        assert_eq!(applied.accepted, 7);
+
+        let ch1_a = store_origin
+            .get_document_chapter("book_1", 1)
+            .unwrap()
+            .unwrap();
+        let ch1_b = store_rev
+            .get_document_chapter("book_1", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch1_a.plain_text, ch1_plain);
+        assert_eq!(ch1_a, ch1_b);
+        assert_eq!(store_rev.search("量子密码学", 10).unwrap().len(), 1);
+
+        let snap_a = store_origin.snapshot().unwrap();
+        let snap_b = store_rev.snapshot().unwrap();
+        assert_eq!(snap_a.vocab_cards, snap_b.vocab_cards);
+        assert_eq!(snap_b.vocab_cards.as_ref().unwrap()[0].fsrs.reps, 1);
+
+        // Seed operational tables in `store_rev` and verify `rebuild_projections()` preserves all of them!
+        store_rev
+            .with_immediate_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO blob_objects (sha256, byte_length, mime, state, received_bytes, updated_at)
+                     VALUES (?1, 12345, 'application/epub+zip', 'ready', 12345, 1000)",
+                    ["a".repeat(64)],
+                )?;
+                tx.execute(
+                    "INSERT INTO translation_blocks (content_sha256, chapter_index, block_index, target_lang, provider_id, block_sha256, translated_text, created_at)
+                     VALUES (?1, 1, 0, 'en', 'local_neural', 'bsha1', 'Chapter 2 intro', 1000)",
+                    [&ch1_sha],
+                )?;
+                tx.execute(
+                    "INSERT INTO e2ee_peers (peer_hmac_hex, peer_id_hex, last_pack_seq, last_seen_at)
+                     VALUES ('peerhmac1', 'peer1', 5, 1000)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        store_rev.rebuild_projections().unwrap();
+        assert_eq!(
+            store_rev.snapshot().unwrap().vocab_cards,
+            snap_a.vocab_cards
+        );
+        assert_eq!(
+            store_rev
+                .get_document_chapter("book_1", 1)
+                .unwrap()
+                .unwrap(),
+            ch1_a
+        );
+        let preserved_counts: (i64, i64, i64) = store_rev
+            .with_connection(|conn| {
+                let b: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM blob_objects", [], |r| r.get(0))?;
+                let t: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM translation_blocks", [], |r| r.get(0))?;
+                let e: i64 = conn.query_row("SELECT COUNT(*) FROM e2ee_peers", [], |r| r.get(0))?;
+                Ok((b, t, e))
+            })
+            .unwrap();
+        assert_eq!(preserved_counts, (1, 1, 1));
     }
 }

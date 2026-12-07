@@ -756,6 +756,12 @@ pub struct DocumentView {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub view_mode_override: Option<ViewMode>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub library_meta: Option<LibraryDocumentMeta>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub chapters: Option<Vec<DocumentChapterSummary>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -923,6 +929,86 @@ pub enum DomainCommand {
     DeleteAnnotation {
         id: String,
     },
+    ImportLibraryDocument {
+        document_id: String,
+        #[serde(default)]
+        source_id: Option<String>,
+        format: LibraryFormat,
+        title: String,
+        #[serde(default)]
+        author: Option<String>,
+        summary: String,
+        #[ts(type = "number")]
+        published_at: i64,
+        #[serde(default)]
+        blob_sha256: Option<String>,
+        #[serde(default)]
+        blob_mime: Option<String>,
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        blob_bytes: Option<u64>,
+        total_chapters: u32,
+        linear_chapters: u32,
+        #[serde(default)]
+        toc: Vec<TocEntry>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        isbn: Option<String>,
+        #[serde(default)]
+        publisher: Option<String>,
+        revision_id: String,
+    },
+    AttachLibraryChapter {
+        document_id: String,
+        revision_id: String,
+        chapter_index: u32,
+        part_index: u32,
+        total_parts: u32,
+        title: String,
+        content_html_part: String,
+        plain_text_part: String,
+        #[serde(default)]
+        is_nonlinear: bool,
+        #[serde(default)]
+        source_href: Option<String>,
+        #[serde(default)]
+        chapter_key: Option<String>,
+        #[serde(default)]
+        expected_chapter_sha256: Option<String>,
+        #[serde(default)]
+        expected_char_count: Option<u32>,
+    },
+    UpsertVocabCard {
+        id: String,
+        word: String,
+        normalized_lemma: String,
+        #[serde(default)]
+        phonetic: Option<String>,
+        definition: String,
+        #[serde(default)]
+        translation: Option<String>,
+        #[serde(default)]
+        document_id: Option<String>,
+        chapter_index: u32,
+        block_index: u32,
+        sentence_index: u32,
+        context_sentence: String,
+        #[serde(default)]
+        source_title: Option<String>,
+        fsrs: FsrsMemoryState,
+    },
+    DeleteVocabCard {
+        id: String,
+    },
+    RecordVocabReview {
+        review_id: String,
+        card_id: String,
+        rating: VocabReviewRating,
+        #[ts(type = "number")]
+        reviewed_at: i64,
+        next_fsrs: FsrsMemoryState,
+    },
     #[serde(other)]
     #[ts(skip)]
     Unknown,
@@ -1020,6 +1106,12 @@ pub struct WorkspaceSnapshot {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub filter_rules: Option<Vec<FilterRule>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub vocab_cards: Option<Vec<VocabCard>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub library_metas: Option<Vec<LibraryDocumentMeta>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1160,4 +1252,625 @@ pub struct SyncStatusSnapshot {
     #[ts(type = "number | null")]
     pub backoff_until: Option<i64>,
     pub last_error: Option<String>,
+}
+
+// ==================== M3: CAS BLOBS, BOOKSHELF, BILINGUAL, VOCAB & E2EE ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobObjectState {
+    Incoming,
+    Ready,
+}
+
+impl BlobObjectState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incoming => "incoming",
+            Self::Ready => "ready",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw == "ready" {
+            Self::Ready
+        } else {
+            Self::Incoming
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BlobUploadInitRequest {
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BlobUploadSession {
+    pub upload_id: String,
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub received_bytes: u64,
+    pub state: BlobObjectState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BlobObjectMeta {
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub mime: String,
+    pub state: BlobObjectState,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryFormat {
+    Epub,
+    Pdf,
+    Markdown,
+    Email,
+}
+
+impl LibraryFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+            Self::Markdown => "markdown",
+            Self::Email => "email",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "epub" => Self::Epub,
+            "pdf" => Self::Pdf,
+            "email" | "eml" | "rfc822" => Self::Email,
+            _ => Self::Markdown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TocEntry {
+    pub title: String,
+    pub chapter_index: u32,
+    #[serde(default)]
+    pub block_index: Option<u32>,
+    pub level: u32,
+    #[serde(default)]
+    pub href: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LibraryDocumentMeta {
+    pub document_id: String,
+    pub format: LibraryFormat,
+    #[serde(default)]
+    pub blob_sha256: Option<String>,
+    #[serde(default)]
+    pub blob_mime: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub blob_bytes: Option<u64>,
+    pub total_chapters: u32,
+    pub linear_chapters: u32,
+    #[serde(default)]
+    pub toc: Vec<TocEntry>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub isbn: Option<String>,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    pub revision_id: String,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DocumentChapterSummary {
+    pub chapter_index: u32,
+    pub title: String,
+    pub is_nonlinear: bool,
+    pub char_count: u32,
+    pub block_count: u32,
+    pub sentence_count: u32,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DocumentChapterView {
+    pub document_id: String,
+    pub chapter_index: u32,
+    pub title: String,
+    pub content_html: String,
+    pub plain_text: String,
+    pub content_sha256: String,
+    pub is_nonlinear: bool,
+    #[serde(default)]
+    pub source_href: Option<String>,
+    pub coordinates: DocumentCoordinates,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImportLibraryFileRequest {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    #[serde(default)]
+    pub blob_sha256: Option<String>,
+    #[serde(default)]
+    pub title_override: Option<String>,
+    #[serde(default)]
+    pub author_override: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImportLibraryFileResponse {
+    pub document: DocumentView,
+    pub meta: LibraryDocumentMeta,
+    pub chapters_count: u32,
+    #[serde(default)]
+    pub blob_sha256: Option<String>,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImapMailboxConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub folder: String,
+    pub use_tls: bool,
+    pub has_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ConfigureImapRequest {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    pub use_tls: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImapPullResponse {
+    #[ts(type = "number")]
+    pub fetched_messages: usize,
+    #[ts(type = "number")]
+    pub imported_documents: usize,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BilingualDisplayMode {
+    #[default]
+    Original,
+    Interlinear,
+    SideBySide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationProviderKind {
+    LocalNeural,
+    OpenAiCompatible,
+    DeepL,
+    Anthropic,
+    Ollama,
+}
+
+impl TranslationProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalNeural => "local_neural",
+            Self::OpenAiCompatible => "open_ai_compatible",
+            Self::DeepL => "deep_l",
+            Self::Anthropic => "anthropic",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "open_ai_compatible" | "openai" => Self::OpenAiCompatible,
+            "deep_l" | "deepl" => Self::DeepL,
+            "anthropic" => Self::Anthropic,
+            "ollama" => Self::Ollama,
+            _ => Self::LocalNeural,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TranslationProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: TranslationProviderKind,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub allow_private_endpoint: bool,
+    pub enabled: bool,
+    pub has_secret: bool,
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub backoff_until: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct UpsertTranslationProviderRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: TranslationProviderKind,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TranslateBlocksRequest {
+    pub document_id: String,
+    pub chapter_index: u32,
+    pub block_indices: Vec<u32>,
+    pub target_lang: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TranslatedBlockItem {
+    pub chapter_index: u32,
+    pub block_index: u32,
+    pub block_sha256: String,
+    pub source_text: String,
+    pub translated_text: String,
+    pub target_lang: String,
+    pub provider_id: String,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TranslateBlocksResponse {
+    pub document_id: String,
+    pub chapter_index: u32,
+    pub content_sha256: String,
+    pub items: Vec<TranslatedBlockItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DictionaryEntry {
+    pub word: String,
+    pub lemma: String,
+    #[serde(default)]
+    pub phonetic: Option<String>,
+    #[serde(default)]
+    pub pos: Option<String>,
+    pub definition: String,
+    #[serde(default)]
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub exchange: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct DictionaryLookupResponse {
+    pub query: String,
+    pub normalized_query: String,
+    #[serde(default)]
+    pub exact: Option<DictionaryEntry>,
+    pub suggestions: Vec<DictionaryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImportDictionaryRequest {
+    pub format: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ImportDictionaryResponse {
+    #[ts(type = "number")]
+    pub imported_entries: usize,
+    #[ts(type = "number")]
+    pub total_entries: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum VocabCardState {
+    #[default]
+    New,
+    Learning,
+    Review,
+    Relearning,
+}
+
+impl VocabCardState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Learning => "learning",
+            Self::Review => "review",
+            Self::Relearning => "relearning",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "learning" => Self::Learning,
+            "review" => Self::Review,
+            "relearning" => Self::Relearning,
+            _ => Self::New,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum VocabReviewRating {
+    Again,
+    Hard,
+    Good,
+    Easy,
+}
+
+impl VocabReviewRating {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Again => "again",
+            Self::Hard => "hard",
+            Self::Good => "good",
+            Self::Easy => "easy",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "again" => Self::Again,
+            "hard" => Self::Hard,
+            "easy" => Self::Easy,
+            _ => Self::Good,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Again => 1,
+            Self::Hard => 2,
+            Self::Good => 3,
+            Self::Easy => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FsrsMemoryState {
+    pub stability: f64,
+    pub difficulty: f64,
+    pub elapsed_days: f64,
+    pub scheduled_days: f64,
+    pub reps: u32,
+    pub lapses: u32,
+    pub state: VocabCardState,
+    #[ts(type = "number")]
+    pub due_at: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_reviewed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VocabCard {
+    pub id: String,
+    pub word: String,
+    pub normalized_lemma: String,
+    #[serde(default)]
+    pub phonetic: Option<String>,
+    pub definition: String,
+    #[serde(default)]
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub document_id: Option<String>,
+    pub chapter_index: u32,
+    pub block_index: u32,
+    pub sentence_index: u32,
+    pub context_sentence: String,
+    #[serde(default)]
+    pub source_title: Option<String>,
+    pub fsrs: FsrsMemoryState,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VocabReviewRecord {
+    pub id: String,
+    pub card_id: String,
+    pub rating: VocabReviewRating,
+    #[ts(type = "number")]
+    pub reviewed_at: i64,
+    pub scheduled_days: f64,
+    #[ts(type = "number")]
+    pub next_due_at: i64,
+    pub stability: f64,
+    pub difficulty: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ReviewVocabCardRequest {
+    pub card_id: String,
+    pub rating: VocabReviewRating,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub now_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ReviewVocabCardResponse {
+    pub card: VocabCard,
+    pub review: VocabReviewRecord,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct VocabStatsSnapshot {
+    #[ts(type = "number")]
+    pub total_cards: usize,
+    #[ts(type = "number")]
+    pub due_now: usize,
+    #[ts(type = "number")]
+    pub new_count: usize,
+    #[ts(type = "number")]
+    pub learning_count: usize,
+    #[ts(type = "number")]
+    pub review_count: usize,
+    #[ts(type = "number")]
+    pub relearning_count: usize,
+    #[ts(type = "number")]
+    pub total_reviews: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum E2eeBackendKind {
+    Memory,
+    #[default]
+    WebDav,
+    S3,
+}
+
+impl E2eeBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::WebDav => "web_dav",
+            Self::S3 => "s3",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "memory" => Self::Memory,
+            "s3" => Self::S3,
+            _ => Self::WebDav,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct E2eeStatusSnapshot {
+    pub enabled: bool,
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub backend: E2eeBackendKind,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub bucket_or_root: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    pub allow_private_endpoint: bool,
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    #[serde(default)]
+    pub local_peer_id: Option<String>,
+    pub wrap_generation: u32,
+    pub has_credentials: bool,
+    #[ts(type = "number")]
+    pub last_pushed_local_seq: i64,
+    #[ts(type = "number")]
+    pub peers_known: usize,
+    #[ts(type = "number")]
+    pub blobs_synced: usize,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_synced_at: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ConfigureE2eeRequest {
+    pub enabled: bool,
+    pub backend: E2eeBackendKind,
+    pub endpoint_url: String,
+    pub bucket_or_root: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub access_key_or_user: Option<String>,
+    #[serde(default)]
+    pub secret_key_or_password: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct UnlockE2eeRequest {
+    pub passphrase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct RotateE2eePassphraseRequest {
+    pub old_passphrase: String,
+    pub new_passphrase: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct E2eeSyncReport {
+    #[ts(type = "number")]
+    pub pushed_packs: usize,
+    #[ts(type = "number")]
+    pub pushed_events: usize,
+    #[ts(type = "number")]
+    pub pulled_packs: usize,
+    #[ts(type = "number")]
+    pub pulled_events_accepted: usize,
+    #[ts(type = "number")]
+    pub uploaded_blobs: usize,
+    #[ts(type = "number")]
+    pub downloaded_blobs: usize,
+    pub wrap_generation: u32,
+    #[ts(type = "number")]
+    pub head_seq: i64,
 }

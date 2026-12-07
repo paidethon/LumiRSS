@@ -1,6 +1,7 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use lumi_core::blobs::DEFAULT_ORPHAN_STAGING_TTL_MS;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -11,6 +12,7 @@ const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const MAX_SOURCES_PER_TENANT_TICK: usize = 16;
 const MAX_CONCURRENT_SCHEDULER_WORKERS: usize = 16;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const STAGING_GC_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// 24/7 background feed scheduler with round-robin multi-tenant fairness,
 /// non-blocking per-source worker dispatch (slow WAN feeds never stall subsequent ticks),
@@ -26,6 +28,7 @@ pub async fn run_scheduler_with_interval(
 ) {
     let mut ticker = tokio::time::interval(tick_interval);
     let mut round_robin_cursor: usize = 0;
+    let mut last_staging_gc: Option<Instant> = None;
     let worker_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCHEDULER_WORKERS));
     let mut active_workers: JoinSet<()> = JoinSet::new();
 
@@ -41,6 +44,12 @@ pub async fn run_scheduler_with_interval(
                 while active_workers.try_join_next().is_some() {}
                 if *shutdown_rx.borrow() {
                     break;
+                }
+                if last_staging_gc.is_none_or(|prev| prev.elapsed() >= STAGING_GC_INTERVAL) {
+                    if let Err(err) = gc_all_tenant_orphan_staging(&state, &shutdown_rx).await {
+                        warn!("lumid orphan blob staging GC error: {}", err);
+                    }
+                    last_staging_gc = Some(Instant::now());
                 }
                 if let Err(err) = dispatch_due_tick(
                     &state,
@@ -155,5 +164,35 @@ async fn dispatch_due_tick(
         }
     }
 
+    Ok(())
+}
+
+async fn gc_all_tenant_orphan_staging(
+    state: &Arc<AppState>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> lumi_core::LumiResult<()> {
+    let st_users = Arc::clone(state);
+    let users = tokio::task::spawn_blocking(move || st_users.control.list_users())
+        .await
+        .map_err(|e| lumi_core::LumiError::new(lumi_core::ErrorCode::Internal, e.to_string()))??;
+
+    for user in users {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let st = Arc::clone(state);
+        let uid = user.id;
+        let _ = tokio::task::spawn_blocking(move || -> lumi_core::LumiResult<()> {
+            let tenant = st.tenant(&uid)?;
+            let removed = tenant
+                .cas
+                .gc_orphan_staging(&tenant.store, DEFAULT_ORPHAN_STAGING_TTL_MS)?;
+            if removed > 0 {
+                info!(user_id = %uid, removed, "GC cleaned stale CAS upload staging artifacts");
+            }
+            Ok(())
+        })
+        .await;
+    }
     Ok(())
 }

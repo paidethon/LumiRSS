@@ -1,36 +1,60 @@
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
-    extract::{DefaultBodyLimit, Query, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use lumi_core::{
     capture::list_site_catalog,
+    dictionary,
     discovery::DiscoveryOptions,
+    e2ee::{can_allow_private_endpoint, SharedPasswordReuseChecker},
+    library::import_library_file,
+    mailbox,
     models::{
-        ActivateInviteRequest, ApplyFilterRulesRequest, CommitBatchRequest, CreateInviteRequest,
-        DocumentStreamQuery, EventActor, ExtractDocumentRequest, LoginRequest, OpmlImportRequest,
-        PreviewCaptureRequest, RefreshSourcesRequest, SetupRequest, SiteDiscoverRequest,
-        StreamCursor, StreamFilterKind, StreamSortMode, SubscribeCaptureRequest,
-        SubscribeSourceRequest, SyncPushRequest, UpdateRegistrationPolicyRequest, UserRole,
-        UserSummary, ViewMode, APP_VERSION, PROTOCOL_VERSION,
+        ActivateInviteRequest, ApplyFilterRulesRequest, BlobUploadInitRequest, CommitBatchRequest,
+        ConfigureE2eeRequest, ConfigureImapRequest, CreateInviteRequest, DocumentStreamQuery,
+        EventActor, ExtractDocumentRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
+        LoginRequest, OpmlImportRequest, PreviewCaptureRequest, RefreshSourcesRequest,
+        ReviewVocabCardRequest, RotateE2eePassphraseRequest, RuntimeHabitat, SetupRequest,
+        SiteDiscoverRequest, StreamCursor, StreamFilterKind, StreamSortMode,
+        SubscribeCaptureRequest, SubscribeSourceRequest, SyncPushRequest, TranslateBlocksRequest,
+        UnlockE2eeRequest, UpdateRegistrationPolicyRequest, UpsertTranslationProviderRequest,
+        UserRole, UserSummary, ViewMode, APP_VERSION, PROTOCOL_VERSION,
     },
     net::AllowlistPolicy,
-    ErrorCode, LumiError, LumiResult,
+    vocab, ErrorCode, LumiError, LumiResult,
 };
 
 use crate::tenant::AppState;
 
 const SESSION_COOKIE_NAME: &str = "lumi_session";
 const LARGE_PAYLOAD_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const BLOB_AND_BOOK_BODY_LIMIT: usize = 64 * 1024 * 1024;
+const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const LEGACY_SW_CLEANUP_JS: &str = "\
+self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch (_) {}
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    for (const client of clients) { client.navigate(client.url); }
+  })());
+});
+";
 
 #[derive(RustEmbed)]
 #[folder = "../../apps/web/dist"]
@@ -51,12 +75,13 @@ impl IntoResponse for HttpError {
             ErrorCode::Forbidden | ErrorCode::RegistrationDisabled | ErrorCode::SsrfBlocked => {
                 StatusCode::FORBIDDEN
             }
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotFound | ErrorCode::BlobMissing => StatusCode::NOT_FOUND,
             ErrorCode::Conflict | ErrorCode::SetupAlreadyCompleted | ErrorCode::SetupRequired => {
                 StatusCode::CONFLICT
             }
             ErrorCode::ValidationFailed | ErrorCode::InvalidInvite => StatusCode::BAD_REQUEST,
-            ErrorCode::ParseFailed => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ParseFailed | ErrorCode::CryptoFailed => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
             ErrorCode::FetchFailed => StatusCode::BAD_GATEWAY,
@@ -80,6 +105,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/sync/push", post(sync_push_handler))
         .route("/opml/import", post(opml_import_handler))
         .layer(DefaultBodyLimit::max(LARGE_PAYLOAD_BODY_LIMIT));
+
+    let blob_and_book_routes = Router::new()
+        .route(
+            "/blobs/uploads/{upload_id}",
+            put(blob_upload_chunk_handler).delete(blob_abort_upload_handler),
+        )
+        .route("/library/import", post(import_library_file_handler))
+        .route("/dictionary/import", post(import_dictionary_handler))
+        .layer(DefaultBodyLimit::max(BLOB_AND_BOOK_BODY_LIMIT));
 
     let api = Router::new()
         .route("/health", get(health_handler))
@@ -115,6 +149,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(query_document_stream_get_handler).post(query_document_stream_post_handler),
         )
         .route("/documents/detail", get(get_document_detail_handler))
+        .route(
+            "/documents/{id}/chapters/{chapter_index}",
+            get(get_document_chapter_handler),
+        )
         .route("/documents/extract", post(extract_document_handler))
         .route("/rules", get(list_filter_rules_handler))
         .route("/rules/apply", post(apply_filter_rules_handler))
@@ -125,9 +163,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/maintenance/rebuild-projections",
             post(rebuild_projections_handler),
         )
-        .merge(large_routes);
+        .route("/blobs/uploads", post(blob_init_upload_handler))
+        .route(
+            "/blobs/uploads/{upload_id}/complete",
+            post(blob_complete_upload_handler),
+        )
+        .route("/blobs/{sha256}", get(blob_get_handler))
+        .route(
+            "/mailbox/imap",
+            get(get_imap_config_handler).put(configure_imap_handler),
+        )
+        .route("/mailbox/imap/pull", post(pull_imap_handler))
+        .route(
+            "/translation/providers",
+            get(list_translation_providers_handler).post(upsert_translation_provider_handler),
+        )
+        .route(
+            "/translation/providers/{id}",
+            delete(delete_translation_provider_handler),
+        )
+        .route("/translation/blocks", post(translate_blocks_handler))
+        .route("/dictionary/lookup", get(lookup_dictionary_handler))
+        .route("/vocab/cards", get(list_vocab_cards_handler))
+        .route("/vocab/stats", get(vocab_stats_handler))
+        .route("/vocab/review", post(review_vocab_card_handler))
+        .route("/e2ee/status", get(e2ee_status_handler))
+        .route("/e2ee/configure", post(e2ee_configure_handler))
+        .route("/e2ee/unlock", post(e2ee_unlock_handler))
+        .route(
+            "/e2ee/rotate-passphrase",
+            post(e2ee_rotate_passphrase_handler),
+        )
+        .route("/e2ee/sync", post(e2ee_sync_handler))
+        .merge(large_routes)
+        .merge(blob_and_book_routes);
 
     Router::new()
+        .route("/sw.js", get(legacy_sw_cleanup_handler))
+        .route("/service-worker.js", get(legacy_sw_cleanup_handler))
         .nest("/api/v1", api)
         .fallback(static_asset_fallback)
         .layer(SetResponseHeaderLayer::overriding(
@@ -677,6 +750,595 @@ async fn rebuild_projections_handler(
         store.rebuild_projections()
     })
     .await?;
+    Ok(Json(report))
+}
+
+async fn legacy_sw_cleanup_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )
+        .header(
+            header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate, max-age=0",
+        )
+        .header("Service-Worker-Allowed", "/")
+        .body(Body::from(LEGACY_SW_CLEANUP_JS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ==================== M3 Pillar 1: CAS Blobs, Bookshelf & Mailbox ====================
+
+async fn blob_init_upload_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BlobUploadInitRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let session = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        tenant.cas.init_upload(&tenant.store, &req)
+    })
+    .await?;
+    Ok(Json(session))
+}
+
+async fn blob_upload_chunk_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(upload_id): Path<String>,
+    chunk: Bytes,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::PUT, &headers).await?;
+    let expected_offset = match headers.get("x-lumi-chunk-offset") {
+        Some(raw_val) => {
+            let text = raw_val.to_str().map_err(|_| {
+                LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Invalid X-Lumi-Chunk-Offset header",
+                )
+            })?;
+            let parsed = text.trim().parse::<u64>().map_err(|_| {
+                LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "X-Lumi-Chunk-Offset must be a non-negative integer",
+                )
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let session = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        tenant
+            .cas
+            .write_chunk(&tenant.store, &upload_id, expected_offset, &chunk)
+    })
+    .await?;
+    Ok(Json(session))
+}
+
+async fn blob_complete_upload_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(upload_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let meta = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        tenant.cas.complete_upload(&tenant.store, &upload_id)
+    })
+    .await?;
+    Ok(Json(meta))
+}
+
+async fn blob_abort_upload_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(upload_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    let aborted = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        tenant.cas.abort_upload(&tenant.store, &upload_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "aborted": aborted })))
+}
+
+fn parse_http_byte_range(raw: &str) -> LumiResult<(u64, Option<u64>)> {
+    let rest = raw.trim().strip_prefix("bytes=").ok_or_else(|| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Range header must use bytes=start-[end] format",
+        )
+    })?;
+    if rest.contains(',') {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Multi-part Range headers are not supported",
+        ));
+    }
+    let (start_str, end_str) = rest.split_once('-').ok_or_else(|| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Malformed Range header: expected bytes=start-[end]",
+        )
+    })?;
+    let start = start_str.trim().parse::<u64>().map_err(|_| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Range start offset must be a non-negative integer",
+        )
+    })?;
+    let end_trimmed = end_str.trim();
+    let end = if end_trimmed.is_empty() {
+        None
+    } else {
+        Some(end_trimmed.parse::<u64>().map_err(|_| {
+            LumiError::new(
+                ErrorCode::ValidationFailed,
+                "Range end offset must be a non-negative integer",
+            )
+        })?)
+    };
+    Ok((start, end))
+}
+
+async fn blob_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+) -> ApiResult<Response> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let requested_range = match headers.get(header::RANGE) {
+        Some(val) => {
+            let raw = val.to_str().map_err(|_| {
+                LumiError::new(ErrorCode::ValidationFailed, "Malformed Range header")
+            })?;
+            Some(parse_http_byte_range(raw)?)
+        }
+        None => None,
+    };
+
+    let stream_permit = Arc::clone(&state.blob_stream_semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|_| LumiError::new(ErrorCode::Internal, "Blob stream semaphore closed"))?;
+
+    let opened = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        tenant
+            .cas
+            .authorize_and_open_range(&tenant.store, &sha256, requested_range)
+    })
+    .await?;
+
+    let content_length = opened.content_length();
+    let status = if opened.is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let disposition = format!("attachment; filename=\"{}.bin\"", opened.sha256);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'",
+        )
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, content_length.to_string());
+
+    if opened.is_partial {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!(
+                "bytes {}-{}/{}",
+                opened.start, opened.end_inclusive, opened.total_bytes
+            ),
+        );
+    }
+
+    let async_file = tokio::fs::File::from_std(opened.file);
+    let stream = futures_util::stream::unfold(
+        (async_file, content_length, stream_permit),
+        |(mut file, remaining, permit)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let to_read = usize::try_from(remaining.min(BLOB_STREAM_CHUNK_BYTES as u64))
+                .unwrap_or(BLOB_STREAM_CHUNK_BYTES);
+            let mut buf = vec![0u8; to_read];
+            match file.read(&mut buf).await {
+                Ok(0) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "CAS blob truncated during stream",
+                    )),
+                    (file, 0, permit),
+                )),
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok(Bytes::from(buf)),
+                        (file, remaining.saturating_sub(n as u64), permit),
+                    ))
+                }
+                Err(err) => Some((Err(err), (file, 0, permit))),
+            }
+        },
+    );
+
+    Ok(builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+async fn import_library_file_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ImportLibraryFileRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let _permit = state
+        .heavy_parse_semaphore
+        .acquire()
+        .await
+        .map_err(|_| LumiError::new(ErrorCode::Internal, "Heavy parse semaphore closed"))?;
+    let st = Arc::clone(&state);
+    let resp = run_blocking(move || {
+        let tenant = st.tenant(&user.id)?;
+        import_library_file(&tenant.store, &tenant.cas, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn get_document_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((doc_id, chapter_index)): Path<(String, u32)>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let chapter = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        store.get_document_chapter(&doc_id, chapter_index)
+    })
+    .await?
+    .ok_or_else(|| LumiError::new(ErrorCode::NotFound, "Document chapter not found"))?;
+    Ok(Json(chapter))
+}
+
+async fn get_imap_config_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let cfg = run_blocking(move || {
+        let vault = state.user_vault(&user.id)?;
+        mailbox::load_imap_config(&vault)
+    })
+    .await?
+    .ok_or_else(|| LumiError::new(ErrorCode::NotFound, "IMAP mailbox is not configured"))?;
+    Ok(Json(cfg))
+}
+
+async fn configure_imap_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ConfigureImapRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::PUT, &headers).await?;
+    let policy = tenant_allowlist_policy(&user);
+    let cfg = run_blocking(move || {
+        let vault = state.user_vault(&user.id)?;
+        mailbox::save_imap_config(&vault, &state.ssrf_guard, policy, &req)
+    })
+    .await?;
+    Ok(Json(cfg))
+}
+
+async fn pull_imap_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let st = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st.tenant(&uid)).await?;
+    let resp = mailbox::pull_imap_newsletters(tenant.store, tenant.cas, tenant.vault).await?;
+    Ok(Json(resp))
+}
+
+// ==================== M3 Pillar 2: Translation, Dictionary & FSRS-5 Vocab ====================
+
+async fn list_translation_providers_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let providers = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        state
+            .translator
+            .list_providers(&tenant.store, &tenant.vault)
+    })
+    .await?;
+    Ok(Json(providers))
+}
+
+async fn upsert_translation_provider_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertTranslationProviderRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let provider = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        state
+            .translator
+            .upsert_provider(&tenant.store, &tenant.vault, caller_allows_private, &req)
+    })
+    .await?;
+    Ok(Json(provider))
+}
+
+async fn delete_translation_provider_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    let deleted = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        state
+            .translator
+            .delete_provider(&tenant.store, &tenant.vault, &provider_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn translate_blocks_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TranslateBlocksRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let st = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st.tenant(&uid)).await?;
+    let resp = state
+        .translator
+        .translate_blocks(tenant.store, tenant.vault, caller_allows_private, req)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn lookup_dictionary_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let query = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(10);
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        dictionary::lookup_word(&store, &query, limit)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn import_dictionary_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ImportDictionaryRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let _permit = state
+        .heavy_parse_semaphore
+        .acquire()
+        .await
+        .map_err(|_| LumiError::new(ErrorCode::Internal, "Heavy parse semaphore closed"))?;
+    let st = Arc::clone(&state);
+    let resp = run_blocking(move || {
+        let store = st.user_store(&user.id)?;
+        dictionary::import_dictionary_corpus(&store, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VocabCardsQuery {
+    due_only: Option<bool>,
+}
+
+async fn list_vocab_cards_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<VocabCardsQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let due_cutoff = if q.due_only.unwrap_or(false) {
+        Some(lumi_core::db::now_ms())
+    } else {
+        None
+    };
+    let cards = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        vocab::list_vocab_cards(&store, due_cutoff)
+    })
+    .await?;
+    Ok(Json(cards))
+}
+
+async fn vocab_stats_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let stats = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        vocab::get_vocab_stats(&store, lumi_core::db::now_ms())
+    })
+    .await?;
+    Ok(Json(stats))
+}
+
+async fn review_vocab_card_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReviewVocabCardRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        vocab::commit_vocab_review(&store, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+// ==================== M3 Pillar 3: Zero-Knowledge E2EE Sync ====================
+
+async fn e2ee_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let status = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        state.e2ee.status(&tenant.store, &tenant.vault)
+    })
+    .await?;
+    Ok(Json(status))
+}
+
+async fn reject_if_login_password_reused(
+    state: &Arc<AppState>,
+    user_id: &str,
+    candidate_passphrase: &str,
+) -> LumiResult<()> {
+    if candidate_passphrase.is_empty() {
+        return Ok(());
+    }
+    state.acquire_password_check_slot(user_id)?;
+    let st = Arc::clone(state);
+    let uid = user_id.to_string();
+    let pass = candidate_passphrase.to_string();
+    let reused = run_blocking(move || st.control.matches_user_password(&uid, &pass)).await?;
+    if reused {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "E2EE passphrase must differ from your account login password",
+        ));
+    }
+    Ok(())
+}
+
+async fn e2ee_configure_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ConfigureE2eeRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    if (req.backend == lumi_core::models::E2eeBackendKind::Memory || req.allow_private_endpoint)
+        && !allow_private
+    {
+        return Err(HttpError(LumiError::new(
+            ErrorCode::Forbidden,
+            "Requested E2EE backend or private endpoint requires administrator privileges",
+        )));
+    }
+    if let Some(ref pass) = req.passphrase {
+        reject_if_login_password_reused(&state, &user.id, pass).await?;
+    }
+    let st = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st.tenant(&uid)).await?;
+    let status = state
+        .e2ee
+        .configure(tenant.store, tenant.vault, req, allow_private, None)
+        .await?;
+    Ok(Json(status))
+}
+
+async fn e2ee_unlock_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UnlockE2eeRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    let st = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st.tenant(&uid)).await?;
+    let status = state
+        .e2ee
+        .unlock_with_policy(tenant.store, tenant.vault, req, allow_private)
+        .await?;
+    Ok(Json(status))
+}
+
+async fn e2ee_rotate_passphrase_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RotateE2eePassphraseRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    let st_tenant = Arc::clone(&state);
+    let uid = user.id;
+    let uid_check = uid.clone();
+    let st_check = Arc::clone(&state);
+    let tenant = run_blocking(move || st_tenant.tenant(&uid)).await?;
+    let post_auth_checker: SharedPasswordReuseChecker = Arc::new(move |candidate: &str| {
+        if candidate.is_empty() {
+            return Ok(false);
+        }
+        st_check.acquire_password_check_slot(&uid_check)?;
+        st_check
+            .control
+            .matches_user_password(&uid_check, candidate)
+    });
+    let status = state
+        .e2ee
+        .rotate_passphrase_with_policy(
+            tenant.store,
+            tenant.vault,
+            req,
+            allow_private,
+            Some(post_auth_checker),
+        )
+        .await?;
+    Ok(Json(status))
+}
+
+async fn e2ee_sync_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    let st = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st.tenant(&uid)).await?;
+    let report = state
+        .e2ee
+        .sync_now_with_policy(tenant.store, tenant.cas, tenant.vault, allow_private)
+        .await?;
     Ok(Json(report))
 }
 

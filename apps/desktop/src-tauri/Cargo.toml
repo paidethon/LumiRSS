@@ -15,6 +15,7 @@ workspace = true
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
+base64.workspace = true
 lumi-core = { path = "../../../crates/lumi-core" }
 parking_lot.workspace = true
 serde.workspace = true

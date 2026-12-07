@@ -577,6 +577,8 @@ mod tests {
             annotations: Vec::new(),
             capture_rules: None,
             filter_rules: None,
+            vocab_cards: None,
+            library_metas: None,
         }
     }
 

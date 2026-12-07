@@ -5,6 +5,44 @@ import { App } from "./App";
 import { createDefaultTransport } from "./transport";
 import "./styles.css";
 
+function cleanupLegacyServiceWorkers(): void {
+  try {
+    if (
+      typeof window === "undefined" ||
+      typeof navigator === "undefined" ||
+      !("serviceWorker" in navigator)
+    ) {
+      return;
+    }
+    const sw = navigator.serviceWorker;
+    if (!sw || typeof sw.getRegistrations !== "function") {
+      return;
+    }
+    void sw
+      .getRegistrations()
+      .then(async (registrations) => {
+        if (!Array.isArray(registrations) || registrations.length === 0) {
+          return;
+        }
+        const hadActive =
+          Boolean(sw.controller) ||
+          registrations.some((registration) => Boolean(registration.active));
+        await Promise.all(
+          registrations.map((registration) => registration.unregister().catch(() => false)),
+        );
+        if (hadActive && "caches" in window && typeof window.caches?.keys === "function") {
+          const cacheKeys = await window.caches.keys();
+          await Promise.all(cacheKeys.map((key) => window.caches.delete(key).catch(() => false)));
+        }
+      })
+      .catch(() => undefined);
+  } catch {
+    // Ignore restricted/sandboxed environments (jsdom, SSR, opaque origins).
+  }
+}
+
+cleanupLegacyServiceWorkers();
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -16,10 +54,13 @@ const queryClient = new QueryClient({
 
 const transport = createDefaultTransport();
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <App transport={transport} />
-    </QueryClientProvider>
-  </React.StrictMode>,
-);
+const rootElement = document.getElementById("root");
+if (rootElement) {
+  ReactDOM.createRoot(rootElement).render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <App transport={transport} />
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+}

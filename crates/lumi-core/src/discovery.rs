@@ -28,6 +28,7 @@ use crate::net::{AllowlistPolicy, SsrfGuard, ValidatedUrlSyntax};
 pub const MAX_DISCOVERY_FETCHES_TOTAL: usize = 8;
 
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(20);
+const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_JSON_LD_BLOCKS: usize = 16;
 const MAX_JSON_LD_BYTES: usize = 256 * 1024;
 const JSON_LD_MAX_DEPTH: usize = 8;
@@ -144,10 +145,21 @@ pub async fn discover_site_with_policy(
     let pending = discover_within_budget(fetcher, req, opts, &normalized, &hop0, policy);
     match tokio::time::timeout(DISCOVERY_DEADLINE, pending).await {
         Ok(result) => result,
-        Err(_) => Err(LumiError::retryable(
-            ErrorCode::FetchFailed,
-            "Site discovery exceeded the 20s time budget",
-        )),
+        Err(_) => {
+            let mut fallback = Vec::new();
+            append_rsshub_candidates(fetcher, req, opts, &hop0.url, policy, &mut fallback);
+            if !fallback.is_empty() {
+                return Ok(SiteDiscoverResponse {
+                    normalized_site_url: normalized,
+                    page_title: None,
+                    candidates: finalize_candidates(fallback),
+                });
+            }
+            Err(LumiError::retryable(
+                ErrorCode::FetchFailed,
+                "Site discovery exceeded the 20s time budget",
+            ))
+        }
     }
 }
 
@@ -306,16 +318,24 @@ async fn discovery_fetch(
         ));
     }
     *fetches += 1;
-    fetcher
-        .fetch_with_limit_and_policy(
+    match tokio::time::timeout(
+        DISCOVERY_PROBE_TIMEOUT,
+        fetcher.fetch_with_limit_and_policy(
             url,
             &FetchConditionalHeaders::default(),
             DEFAULT_ARTICLE_MAX_BYTES,
             DISCOVERY_ACCEPT,
             policy,
-        )
-        .await
-        .map_err(FetchFailure::into_lumi_error)
+        ),
+    )
+    .await
+    {
+        Ok(res) => res.map_err(FetchFailure::into_lumi_error),
+        Err(_) => Err(LumiError::retryable(
+            ErrorCode::FetchFailed,
+            "Discovery HTTP probe timed out",
+        )),
+    }
 }
 
 fn fetched_document(outcome: FetchOutcome) -> LumiResult<(Url, Vec<u8>)> {

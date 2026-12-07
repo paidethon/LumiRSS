@@ -364,3 +364,4 @@ export function StatusBanner({
 }
 
 export * from "./multi-modal";
+export * from "./bookshelf-bilingual";

@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  BilingualDisplayMode,
   BootstrapStatus,
+  DocumentCoordinates,
   DocumentView,
+  LibraryDocumentMeta,
   LumiTransport,
   MediaAttachment,
   OpmlExportResponse,
@@ -17,6 +20,7 @@ import type {
 import {
   Badge,
   Button,
+  ChapterTocList,
   CleanMediaPlayerBar,
   IconButton,
   ModalDialog,
@@ -24,12 +28,17 @@ import {
   TextField,
   isSafeMediaHttpUrl,
 } from "@lumi/ui";
+import { lumiCoordinateToCfi, shouldPersistReadingProgress } from "./lib/foliate-bridge";
 import { resolveBlockIndexForSentence, sanitizeArticleHtml, sliceCoordinateSentences } from "./lib/sanitize";
 import { useUiStore, type StreamFilter, type ThemeScheme } from "./store/ui-store";
 import { isTauriRuntime } from "./transport";
+import { BilingualReaderControls } from "./views/BilingualReaderControls";
+import { BookshelfModal } from "./views/BookshelfModal";
 import { DiscoveryCaptureModal, type AddSourceTab } from "./views/DiscoveryCaptureModal";
+import { E2eeVaultModal } from "./views/E2eeVaultModal";
 import { FilterRulesModal } from "./views/FilterRulesModal";
 import { MultiModalStreamPane, ReaderMediaActions } from "./views/MultiModalStreamPane";
+import { VocabDeckModal, type VocabJumpTarget } from "./views/VocabDeckModal";
 import {
   STREAM_PAGE_LIMIT,
   dedupeStreamRows,
@@ -287,12 +296,29 @@ function WorkspaceShell({
   const [adminOpen, setAdminOpen] = useState(false);
   const [opmlOpen, setOpmlOpen] = useState(false);
   const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
+  const [bookshelfOpen, setBookshelfOpen] = useState(false);
+  const [vocabOpen, setVocabOpen] = useState(false);
+  const [e2eeOpen, setE2eeOpen] = useState(false);
+  const [activeChapterIndex, setActiveChapterIndex] = useState(0);
+  const [focusedBlockIndex, setFocusedBlockIndex] = useState<number | null>(null);
+  const [jumpIndicator, setJumpIndicator] = useState<VocabJumpTarget | null>(null);
+  const [tocOpen, setTocOpen] = useState(false);
+  const [footnotePreviewChapterIndex, setFootnotePreviewChapterIndex] = useState<number | null>(null);
+  const [bilingualMode, setBilingualMode] = useState<BilingualDisplayMode>("original");
+  const [missingBlobHashes, setMissingBlobHashes] = useState<Set<string>>(() => new Set());
+  const [downloadingBlob, setDownloadingBlob] = useState(false);
   const [noteDraft, setNoteDraft] = useState("");
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
   const [refreshAction, setRefreshAction] = useState<"current" | "all" | null>(null);
 
   const showRemoteSync = boot.habitat === "desktop_local" || transport.kind === "tauri";
   const canStream = typeof transport.queryDocumentStream === "function";
+  const canVocabStats = typeof transport.getVocabStats === "function";
+  const canLoadChapter = typeof transport.getDocumentChapter === "function";
+  const canFetchBlob = typeof transport.fetchBlobBytes === "function";
+  const readerBodyRef = useRef<HTMLDivElement | null>(null);
+  const pendingJumpRef = useRef<VocabJumpTarget | null>(null);
+  const prevActiveDocIdRef = useRef<string | null>(null);
   const activeMediaRef = useRef(activeMedia);
   if (activeMedia) {
     activeMediaRef.current = activeMedia;
@@ -320,6 +346,17 @@ function WorkspaceShell({
     queryFn: () => transport.getSyncStatus(),
     refetchInterval: 10_000,
     enabled: showRemoteSync,
+  });
+
+  const vocabStatsQuery = useQuery({
+    queryKey: ["vocab-stats"],
+    queryFn: () => {
+      if (typeof transport.getVocabStats !== "function") {
+        return Promise.reject(new Error("getVocabStats unavailable"));
+      }
+      return transport.getVocabStats();
+    },
+    enabled: canVocabStats,
   });
 
   const streamQuery = useInfiniteQuery({
@@ -353,6 +390,8 @@ function WorkspaceShell({
       void queryClient.invalidateQueries({ queryKey: ["document-stream"] });
       void queryClient.invalidateQueries({ queryKey: ["document"] });
       void queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
+      void queryClient.invalidateQueries({ queryKey: ["vocab-cards"] });
+      void queryClient.invalidateQueries({ queryKey: ["vocab-stats"] });
     },
   });
 
@@ -502,6 +541,169 @@ function WorkspaceShell({
     ? preferReadableDocument(snapshotFocusDoc, fullDocQuery.data ?? null)
     : legacyActiveDoc;
 
+  const activeLibraryMeta: LibraryDocumentMeta | null = useMemo(() => {
+    if (!activeDoc) return null;
+    if (activeDoc.library_meta) return activeDoc.library_meta;
+    return snapshot?.library_metas?.find((meta) => meta.document_id === activeDoc.id) ?? null;
+  }, [activeDoc, snapshot]);
+
+  const activeChapters = useMemo(() => activeDoc?.chapters ?? [], [activeDoc]);
+  const isMultiChapterDoc = Boolean(activeLibraryMeta) || activeChapters.length > 1;
+
+  const linearChapterIndices = useMemo(() => {
+    if (activeChapters.length > 0) {
+      const linear = activeChapters
+        .filter((ch) => !ch.is_nonlinear)
+        .map((ch) => ch.chapter_index)
+        .sort((a, b) => a - b);
+      if (linear.length > 0) return linear;
+    }
+    if (activeLibraryMeta && activeLibraryMeta.linear_chapters > 0) {
+      return Array.from({ length: activeLibraryMeta.linear_chapters }, (_, idx) => idx);
+    }
+    return [0];
+  }, [activeChapters, activeLibraryMeta]);
+
+  const markBlobMissing = useCallback((sha256: string) => {
+    setMissingBlobHashes((prev) => {
+      if (prev.has(sha256)) return prev;
+      const next = new Set(prev);
+      next.add(sha256);
+      return next;
+    });
+  }, []);
+
+  const clearBlobMissing = useCallback((sha256: string) => {
+    setMissingBlobHashes((prev) => {
+      if (!prev.has(sha256)) return prev;
+      const next = new Set(prev);
+      next.delete(sha256);
+      return next;
+    });
+  }, []);
+
+  // Initialize chapter selection when switching documents (NEVER mutates is_read or ReadingCursor).
+  useEffect(() => {
+    const nextDocId = activeDoc?.id ?? null;
+    if (nextDocId === prevActiveDocIdRef.current) return;
+    prevActiveDocIdRef.current = nextDocId;
+    setFootnotePreviewChapterIndex(null);
+    setTocOpen(false);
+    setJumpIndicator(null);
+
+    if (!activeDoc) {
+      setActiveChapterIndex(0);
+      setFocusedBlockIndex(null);
+      return;
+    }
+
+    const pending = pendingJumpRef.current;
+    if (pending && pending.document_id === activeDoc.id) {
+      pendingJumpRef.current = null;
+      const targetSummary = activeDoc.chapters?.find(
+        (ch) => ch.chapter_index === pending.chapter_index,
+      );
+      if (targetSummary && !shouldPersistReadingProgress(targetSummary.is_nonlinear)) {
+        const firstLinear =
+          activeDoc.chapters?.find((ch) => !ch.is_nonlinear)?.chapter_index ?? 0;
+        setActiveChapterIndex(firstLinear);
+        setFootnotePreviewChapterIndex(pending.chapter_index);
+      } else {
+        setActiveChapterIndex(pending.chapter_index);
+      }
+      setFocusedBlockIndex(pending.block_index);
+      setActiveSentenceIndex(pending.sentence_index);
+      setJumpIndicator(pending);
+      return;
+    }
+
+    const savedChapter = activeDoc.state.cursor?.chapter_index ?? 0;
+    const savedSummary = activeDoc.chapters?.find((ch) => ch.chapter_index === savedChapter);
+    const safeChapter =
+      savedSummary && !shouldPersistReadingProgress(savedSummary.is_nonlinear)
+        ? (activeDoc.chapters?.find((ch) => !ch.is_nonlinear)?.chapter_index ?? 0)
+        : Math.max(0, savedChapter);
+    setActiveChapterIndex(safeChapter);
+    setFocusedBlockIndex(activeDoc.state.cursor?.block_index ?? null);
+  }, [activeDoc, setActiveSentenceIndex]);
+
+  const chapterQuery = useQuery({
+    queryKey: ["document-chapter", activeDoc?.id ?? null, activeChapterIndex],
+    enabled: Boolean(activeDoc && activeChapterIndex > 0 && canLoadChapter),
+    queryFn: () => {
+      if (!activeDoc || typeof transport.getDocumentChapter !== "function") {
+        return Promise.resolve(null);
+      }
+      return transport.getDocumentChapter(activeDoc.id, activeChapterIndex);
+    },
+  });
+
+  const footnoteQuery = useQuery({
+    queryKey: ["document-chapter", activeDoc?.id ?? null, footnotePreviewChapterIndex],
+    enabled: Boolean(activeDoc && footnotePreviewChapterIndex !== null && canLoadChapter),
+    queryFn: () => {
+      if (
+        !activeDoc ||
+        footnotePreviewChapterIndex === null ||
+        typeof transport.getDocumentChapter !== "function"
+      ) {
+        return Promise.resolve(null);
+      }
+      return transport.getDocumentChapter(activeDoc.id, footnotePreviewChapterIndex);
+    },
+  });
+
+  useEffect(() => {
+    const sha = activeLibraryMeta?.blob_sha256;
+    if (!sha) return;
+    if (
+      (chapterQuery.isError && isBlobMissingError(chapterQuery.error)) ||
+      (footnoteQuery.isError && isBlobMissingError(footnoteQuery.error))
+    ) {
+      markBlobMissing(sha);
+    }
+  }, [
+    activeLibraryMeta,
+    chapterQuery.isError,
+    chapterQuery.error,
+    footnoteQuery.isError,
+    footnoteQuery.error,
+    markBlobMissing,
+  ]);
+
+  const activeChapterSummary = useMemo(
+    () => activeChapters.find((ch) => ch.chapter_index === activeChapterIndex) ?? null,
+    [activeChapters, activeChapterIndex],
+  );
+
+  const displayedChapterTitle =
+    activeChapterIndex > 0 && chapterQuery.data
+      ? chapterQuery.data.title
+      : activeChapterSummary?.title ?? null;
+
+  const displayedContentHtml = useMemo(() => {
+    if (!activeDoc) return "";
+    if (activeChapterIndex === 0) return activeDoc.content_html;
+    return chapterQuery.data?.content_html ?? "";
+  }, [activeDoc, activeChapterIndex, chapterQuery.data]);
+
+  const displayedPlainText = useMemo(() => {
+    if (!activeDoc) return "";
+    if (activeChapterIndex === 0) return activeDoc.plain_text;
+    return chapterQuery.data?.plain_text ?? "";
+  }, [activeDoc, activeChapterIndex, chapterQuery.data]);
+
+  const displayedCoordinates: DocumentCoordinates | null = useMemo(() => {
+    if (!activeDoc) return null;
+    if (activeChapterIndex === 0) return activeDoc.coordinates;
+    return chapterQuery.data?.coordinates ?? null;
+  }, [activeDoc, activeChapterIndex, chapterQuery.data]);
+
+  const displayedIsNonlinear =
+    (activeChapterIndex > 0 ? chapterQuery.data?.is_nonlinear : undefined) ??
+    activeChapterSummary?.is_nonlinear ??
+    false;
+
   const docAnnotations = useMemo(() => {
     if (!snapshot || !activeDoc) return [];
     return snapshot.annotations.filter((a) => a.document_id === activeDoc.id);
@@ -509,16 +711,43 @@ function WorkspaceShell({
 
   const sentences = useMemo(() => {
     if (!activeDoc) return [];
-    return sliceCoordinateSentences(
-      activeDoc.plain_text,
-      activeDoc.coordinates?.sentence_offsets,
-    );
-  }, [activeDoc]);
+    return sliceCoordinateSentences(displayedPlainText, displayedCoordinates?.sentence_offsets);
+  }, [activeDoc, displayedPlainText, displayedCoordinates]);
 
   const sanitizedBody = useMemo(() => {
     if (!activeDoc) return "";
-    return sanitizeArticleHtml(activeDoc.content_html);
-  }, [activeDoc]);
+    return sanitizeArticleHtml(displayedContentHtml);
+  }, [activeDoc, displayedContentHtml]);
+
+  const sanitizedFootnoteBody = useMemo(() => {
+    if (footnotePreviewChapterIndex === null) return "";
+    if (footnoteQuery.data?.content_html) {
+      return sanitizeArticleHtml(footnoteQuery.data.content_html);
+    }
+    if (footnotePreviewChapterIndex === 0 && activeDoc?.content_html) {
+      return sanitizeArticleHtml(activeDoc.content_html);
+    }
+    return "";
+  }, [footnotePreviewChapterIndex, footnoteQuery.data, activeDoc]);
+
+  const currentCfi = useMemo(() => {
+    if (!activeDoc || !isMultiChapterDoc) return null;
+    return lumiCoordinateToCfi(
+      activeChapterIndex,
+      focusedBlockIndex ?? 0,
+      activeSentenceIndex,
+      displayedCoordinates,
+      displayedIsNonlinear,
+    );
+  }, [
+    activeDoc,
+    isMultiChapterDoc,
+    activeChapterIndex,
+    focusedBlockIndex,
+    activeSentenceIndex,
+    displayedCoordinates,
+    displayedIsNonlinear,
+  ]);
 
   const commitDocumentEvents = commitMutation.mutate;
   const saveMediaProgress = useCallback(
@@ -544,7 +773,10 @@ function WorkspaceShell({
     void queryClient.invalidateQueries({ queryKey: ["workspace"] });
     void queryClient.invalidateQueries({ queryKey: ["document-stream"] });
     void queryClient.invalidateQueries({ queryKey: ["document"] });
+    void queryClient.invalidateQueries({ queryKey: ["document-chapter"] });
     void queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
+    void queryClient.invalidateQueries({ queryKey: ["vocab-cards"] });
+    void queryClient.invalidateQueries({ queryKey: ["vocab-stats"] });
   }, [queryClient]);
 
   if (workspaceQuery.isLoading) {
@@ -570,6 +802,10 @@ function WorkspaceShell({
   }
 
   const unreadCount = snapshot.documents.filter((d) => !d.state.is_read).length;
+  const fallbackDueVocabCount = (snapshot.vocab_cards ?? []).filter(
+    (card) => card.fsrs.due_at <= Date.now(),
+  ).length;
+  const dueVocabCount = vocabStatsQuery.data?.due_now ?? fallbackDueVocabCount;
   const selectedSubscription = selectedSubscriptionId
     ? snapshot.subscriptions.find((sub) => sub.id === selectedSubscriptionId) ?? null
     : null;
@@ -580,6 +816,124 @@ function WorkspaceShell({
   const streamErrorMessage = canStream && streamQuery.isError ? errorText(streamQuery.error) : null;
   const hasMore = canStream && streamQuery.hasNextPage === true;
   const loadingMore = canStream && streamQuery.isFetchingNextPage;
+
+  const activeBlobSha = activeLibraryMeta?.blob_sha256 ?? null;
+  const activeBlobMissing = Boolean(
+    (activeBlobSha && missingBlobHashes.has(activeBlobSha)) ||
+      (chapterQuery.isError && isBlobMissingError(chapterQuery.error)),
+  );
+  const activeLinearPosition = linearChapterIndices.indexOf(activeChapterIndex);
+  const prevLinearChapter =
+    activeLinearPosition > 0 ? (linearChapterIndices[activeLinearPosition - 1] ?? null) : null;
+  const nextLinearChapter =
+    activeLinearPosition >= 0 && activeLinearPosition < linearChapterIndices.length - 1
+      ? (linearChapterIndices[activeLinearPosition + 1] ?? null)
+      : null;
+
+  const handleSelectChapter = (targetChapterIndex: number, blockIndex?: number | null): void => {
+    const summary = activeChapters.find((ch) => ch.chapter_index === targetChapterIndex);
+    const inferredNonlinear =
+      summary !== undefined
+        ? summary.is_nonlinear === true
+        : activeLibraryMeta !== null &&
+          activeLibraryMeta.total_chapters > activeLibraryMeta.linear_chapters &&
+          targetChapterIndex >= activeLibraryMeta.linear_chapters;
+
+    if (!shouldPersistReadingProgress(inferredNonlinear)) {
+      setFootnotePreviewChapterIndex(targetChapterIndex);
+      return;
+    }
+
+    setFootnotePreviewChapterIndex(null);
+    setJumpIndicator(null);
+    setActiveChapterIndex(targetChapterIndex);
+    const nextBlock = blockIndex ?? 0;
+    setFocusedBlockIndex(nextBlock);
+    setActiveSentenceIndex(0);
+
+    if (!activeDoc) return;
+    const knownLinear =
+      summary !== undefined
+        ? !summary.is_nonlinear
+        : activeLibraryMeta !== null && targetChapterIndex < activeLibraryMeta.linear_chapters;
+    if (knownLinear && shouldPersistReadingProgress(inferredNonlinear)) {
+      commitMutation.mutate([
+        {
+          op: "set_document_state",
+          document_id: activeDoc.id,
+          is_read: null,
+          is_starred: null,
+          read_later: null,
+          progress_observed_at: Date.now(),
+          cursor: {
+            chapter_index: targetChapterIndex,
+            block_index: nextBlock,
+            sentence_index: 0,
+            scroll_ratio: 0,
+            media_position_ms: null,
+          },
+        },
+      ]);
+    }
+  };
+
+  const handleArticleBodyClick = (event: React.MouseEvent<HTMLDivElement>): void => {
+    const target = event.target instanceof Element ? event.target : null;
+    const chapterLink = target?.closest("a[data-lumi-chapter]");
+    if (!chapterLink) return;
+    const rawChapter = chapterLink.getAttribute("data-lumi-chapter");
+    if (rawChapter === null) return;
+    const parsedChapter = Number.parseInt(rawChapter, 10);
+    if (!Number.isSafeInteger(parsedChapter) || parsedChapter < 0) return;
+    event.preventDefault();
+    handleSelectChapter(parsedChapter, null);
+  };
+
+  const handleDownloadActiveBlob = async (): Promise<void> => {
+    if (!activeDoc || !activeLibraryMeta?.blob_sha256 || typeof transport.fetchBlobBytes !== "function") {
+      return;
+    }
+    const sha = activeLibraryMeta.blob_sha256;
+    setDownloadingBlob(true);
+    try {
+      const bytes = await transport.fetchBlobBytes(sha);
+      clearBlobMissing(sha);
+      const safeTitle = (activeDoc.title.trim() || activeDoc.id).replace(/[\\/:*?"<>|]+/g, "_");
+      downloadBinaryBlob(
+        `${safeTitle}.${extensionForLibraryFormat(activeLibraryMeta.format)}`,
+        activeLibraryMeta.blob_mime ?? "application/octet-stream",
+        bytes,
+      );
+    } catch (err) {
+      if (isBlobMissingError(err)) {
+        markBlobMissing(sha);
+      } else {
+        setPageNotice({ tone: "danger", message: errorText(err) });
+      }
+    } finally {
+      setDownloadingBlob(false);
+    }
+  };
+
+  const handleJumpToVocabContext = (target: VocabJumpTarget): void => {
+    if (activeDoc && activeDoc.id === target.document_id) {
+      const targetSummary = activeChapters.find(
+        (ch) => ch.chapter_index === target.chapter_index,
+      );
+      if (targetSummary && !shouldPersistReadingProgress(targetSummary.is_nonlinear)) {
+        setFootnotePreviewChapterIndex(target.chapter_index);
+      } else {
+        setFootnotePreviewChapterIndex(null);
+        setActiveChapterIndex(target.chapter_index);
+      }
+      setFocusedBlockIndex(target.block_index);
+      setActiveSentenceIndex(target.sentence_index);
+      setJumpIndicator(target);
+      return;
+    }
+    pendingJumpRef.current = target;
+    selectDocument(target.document_id);
+  };
 
   const startRefresh = (action: "current" | "all") => {
     if (refreshMutation.isPending) return;
@@ -592,8 +946,17 @@ function WorkspaceShell({
   };
 
   const moveSentence = (doc: DocumentView, nextIndex: number) => {
-    const anchor = sentenceAnchor(doc, nextIndex, sentences.length);
+    const anchor = sentenceAnchor(
+      displayedCoordinates,
+      activeChapterIndex,
+      nextIndex,
+      sentences.length,
+    );
     setActiveSentenceIndex(nextIndex);
+    setFocusedBlockIndex(anchor.blockIndex);
+    if (!shouldPersistReadingProgress(displayedIsNonlinear)) {
+      return;
+    }
     commitMutation.mutate([
       {
         op: "set_document_state",
@@ -713,6 +1076,24 @@ function WorkspaceShell({
           </Button>
           <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setFilterRulesOpen(true)}>
             过滤规则
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setBookshelfOpen(true)}>
+            书架导入 / 邮箱
+          </Button>
+          <Button
+            size="sm"
+            style={{
+              width: "100%",
+              marginBottom: 8,
+              justifyContent: dueVocabCount > 0 ? "space-between" : "center",
+            }}
+            onClick={() => setVocabOpen(true)}
+          >
+            <span>生词本复习</span>
+            {dueVocabCount > 0 ? <Badge tone="accent">{dueVocabCount}</Badge> : null}
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setE2eeOpen(true)}>
+            E2EE 加密同步
           </Button>
           {snapshot.subscriptions.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)" }}>暂无订阅源</div>
@@ -890,7 +1271,7 @@ function WorkspaceShell({
             </div>
           )
         ) : (
-          <article style={{ maxWidth: 700, margin: "0 auto" }}>
+          <article style={{ maxWidth: bilingualMode === "side_by_side" ? 960 : 700, margin: "0 auto" }}>
             <div
               style={{
                 display: "flex",
@@ -1010,7 +1391,13 @@ function WorkspaceShell({
               <Button
                 size="sm"
                 variant={sentenceFocusMode ? "primary" : "secondary"}
-                onClick={() => setSentenceFocusMode(!sentenceFocusMode)}
+                onClick={() => {
+                  const next = !sentenceFocusMode;
+                  if (next && bilingualMode !== "original") {
+                    setBilingualMode("original");
+                  }
+                  setSentenceFocusMode(next);
+                }}
               >
                 {sentenceFocusMode ? "退出逐句专注" : "逐句专注模式"}
               </Button>
@@ -1021,7 +1408,7 @@ function WorkspaceShell({
               style={{
                 fontSize: 13,
                 color: "var(--lumi-fg-muted)",
-                marginBottom: 24,
+                marginBottom: 16,
                 display: "flex",
                 flexWrap: "wrap",
                 gap: 8,
@@ -1030,7 +1417,7 @@ function WorkspaceShell({
             >
               <span>
                 {activeDoc.author ? `${activeDoc.author} · ` : ""}
-                坐标单元：{activeDoc.coordinates?.block_offsets.length ?? 1} 段 / {sentences.length} 句
+                坐标单元：{displayedCoordinates?.block_offsets.length ?? 1} 段 / {sentences.length} 句
                 {activeDoc.canonical_url &&
                 isSafeMediaHttpUrl(activeDoc.canonical_url, { blockPrivateIpLiterals: true }) ? (
                   <>
@@ -1048,9 +1435,280 @@ function WorkspaceShell({
                 ) : null}
               </span>
               {activeDoc.has_extracted_content ? <Badge tone="accent">Readability 全文</Badge> : null}
+              {activeLibraryMeta ? (
+                <Badge tone="accent">{activeLibraryMeta.format.toUpperCase()}</Badge>
+              ) : null}
             </div>
 
-            {sentenceFocusMode && sentences.length > 0 ? (
+            {isMultiChapterDoc ? (
+              <section
+                aria-label="电子书章节导航"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                  padding: "10px 12px",
+                  marginBottom: 14,
+                  borderRadius: "var(--lumi-radius-md)",
+                  border: "1px solid var(--lumi-border)",
+                  background: "var(--lumi-bg-surface)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <Button
+                      size="sm"
+                      variant={tocOpen ? "primary" : "secondary"}
+                      aria-expanded={tocOpen}
+                      onClick={() => setTocOpen((prev) => !prev)}
+                    >
+                      {tocOpen ? "收起目录" : "章节目录"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={prevLinearChapter === null}
+                      onClick={() => {
+                        if (prevLinearChapter !== null) {
+                          handleSelectChapter(prevLinearChapter, 0);
+                        }
+                      }}
+                    >
+                      ← 上一章
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={nextLinearChapter === null}
+                      onClick={() => {
+                        if (nextLinearChapter !== null) {
+                          handleSelectChapter(nextLinearChapter, 0);
+                        }
+                      }}
+                    >
+                      下一章 →
+                    </Button>
+                    {activeBlobSha && canFetchBlob ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={downloadingBlob}
+                        onClick={() => {
+                          void handleDownloadActiveBlob();
+                        }}
+                      >
+                        {downloadingBlob ? "获取原书中…" : "下载原书"}
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <Badge tone="neutral">
+                      第 {activeLinearPosition >= 0 ? activeLinearPosition + 1 : activeChapterIndex + 1} /{" "}
+                      {Math.max(1, linearChapterIndices.length)} 章
+                    </Badge>
+                    {currentCfi ? (
+                      <Badge tone="neutral" title={currentCfi}>
+                        {currentCfi}
+                      </Badge>
+                    ) : null}
+                  </div>
+                </div>
+
+                {displayedChapterTitle ? (
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "var(--lumi-fg-secondary)" }}>
+                    当前章节：{displayedChapterTitle}
+                  </div>
+                ) : null}
+
+                {tocOpen ? (
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--lumi-border)",
+                      paddingTop: 10,
+                      maxHeight: 320,
+                      overflowY: "auto",
+                    }}
+                  >
+                    <ChapterTocList
+                      toc={activeLibraryMeta?.toc ?? []}
+                      chapters={activeChapters}
+                      activeChapterIndex={activeChapterIndex}
+                      onSelectChapter={(chapterIdx, blockIdx) => {
+                        handleSelectChapter(chapterIdx, blockIdx);
+                        const summary = activeChapters.find((c) => c.chapter_index === chapterIdx);
+                        if (!summary?.is_nonlinear) {
+                          setTocOpen(false);
+                        }
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {activeBlobMissing ? (
+              <div style={{ marginBottom: 14 }}>
+                <StatusBanner
+                  tone="warning"
+                  message="原始电子书文件同步中，当前为您展示已同步的纯文本章节投影"
+                />
+              </div>
+            ) : null}
+
+            {jumpIndicator && jumpIndicator.document_id === activeDoc.id ? (
+              <div
+                data-focused-chapter={jumpIndicator.chapter_index}
+                data-focused-block={jumpIndicator.block_index}
+                data-focused-sentence={jumpIndicator.sentence_index}
+                style={{
+                  marginBottom: 14,
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "8px 12px",
+                  borderRadius: "var(--lumi-radius-md)",
+                  border: "1px solid var(--lumi-accent)",
+                  background: "var(--lumi-accent-soft)",
+                  fontSize: 12,
+                }}
+              >
+                <span>
+                  已跳回原句语境：第 {jumpIndicator.chapter_index + 1} 章 · 第{" "}
+                  {jumpIndicator.block_index + 1} 段 · 第 {jumpIndicator.sentence_index + 1} 句
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {!sentenceFocusMode && sentences.length > 0 ? (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        const targetSentence = Math.max(
+                          0,
+                          Math.min(jumpIndicator.sentence_index, sentences.length - 1),
+                        );
+                        setBilingualMode("original");
+                        setSentenceFocusMode(true);
+                        setActiveSentenceIndex(targetSentence);
+                      }}
+                    >
+                      逐句聚焦
+                    </Button>
+                  ) : null}
+                  <Button size="sm" variant="ghost" onClick={() => setJumpIndicator(null)}>
+                    关闭
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {footnotePreviewChapterIndex !== null ? (
+              <aside
+                aria-label="非线性脚注预览"
+                style={{
+                  marginBottom: 16,
+                  padding: "12px 14px",
+                  borderRadius: "var(--lumi-radius-md)",
+                  border: "1px dashed var(--lumi-accent)",
+                  background: "var(--lumi-bg-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 13 }}>
+                      {footnoteQuery.data?.title ||
+                        activeChapters.find((c) => c.chapter_index === footnotePreviewChapterIndex)
+                          ?.title ||
+                        `脚注章节 #${footnotePreviewChapterIndex + 1}`}
+                    </strong>
+                    <Badge tone="neutral">非线性脚注 · 不改进度</Badge>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="关闭脚注预览"
+                    onClick={() => setFootnotePreviewChapterIndex(null)}
+                  >
+                    关闭脚注
+                  </Button>
+                </div>
+                {footnoteQuery.isLoading ? (
+                  <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>
+                    正在加载脚注内容…
+                  </div>
+                ) : footnoteQuery.isError ? (
+                  <StatusBanner
+                    tone={isBlobMissingError(footnoteQuery.error) ? "warning" : "danger"}
+                    message={
+                      isBlobMissingError(footnoteQuery.error)
+                        ? "原始电子书文件同步中，当前为您展示已同步的纯文本章节投影"
+                        : errorText(footnoteQuery.error)
+                    }
+                  />
+                ) : sanitizedFootnoteBody ? (
+                  <div
+                    className="lumi-article-body"
+                    style={{ fontSize: 15, lineHeight: 1.65 }}
+                    dangerouslySetInnerHTML={{ __html: sanitizedFootnoteBody }}
+                  />
+                ) : footnoteQuery.data?.plain_text ? (
+                  <p style={{ margin: 0, fontSize: 14, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
+                    {footnoteQuery.data.plain_text}
+                  </p>
+                ) : (
+                  <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>暂无脚注正文。</div>
+                )}
+              </aside>
+            ) : null}
+
+            <BilingualReaderControls
+              transport={transport}
+              documentId={activeDoc.id}
+              documentTitle={activeDoc.title}
+              documentLanguage={activeLibraryMeta?.language ?? null}
+              chapterIndex={activeChapterIndex}
+              plainText={displayedPlainText}
+              coordinates={displayedCoordinates}
+              mode={bilingualMode}
+              onModeChange={(nextMode) => {
+                if (nextMode !== "original" && sentenceFocusMode) {
+                  setSentenceFocusMode(false);
+                }
+                setBilingualMode(nextMode);
+              }}
+              activeBlockIndex={focusedBlockIndex}
+              activeSentenceIndex={activeSentenceIndex}
+              onSelectBlock={(blockIdx) => setFocusedBlockIndex(blockIdx)}
+              existingVocabCards={snapshot.vocab_cards ?? []}
+              readerContainerRef={readerBodyRef}
+            />
+
+            {activeChapterIndex > 0 && chapterQuery.isLoading ? (
+              <div style={{ fontSize: 14, color: "var(--lumi-fg-muted)", padding: "12px 0" }}>
+                正在载入第 {activeChapterIndex + 1} 章…
+              </div>
+            ) : activeChapterIndex > 0 &&
+              chapterQuery.isError &&
+              !isBlobMissingError(chapterQuery.error) ? (
+              <StatusBanner tone="danger" message={errorText(chapterQuery.error)} />
+            ) : bilingualMode !== "original" ? null : sentenceFocusMode && sentences.length > 0 ? (
               <div
                 style={{
                   background: "var(--lumi-bg-surface)",
@@ -1063,7 +1721,7 @@ function WorkspaceShell({
                 }}
               >
                 <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)", fontWeight: 600 }}>
-                  逐句坐标 [0 : {activeSentenceIndex + 1} / {sentences.length}]
+                  逐句坐标 [{activeChapterIndex} : {activeSentenceIndex + 1} / {sentences.length}]
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {sentences.map((sent, idx) => {
@@ -1134,7 +1792,12 @@ function WorkspaceShell({
                     onClick={() => {
                       const quote = sentences[activeSentenceIndex] ?? "";
                       if (!quote) return;
-                      const anchor = sentenceAnchor(activeDoc, activeSentenceIndex, sentences.length);
+                      const anchor = sentenceAnchor(
+                        displayedCoordinates,
+                        activeChapterIndex,
+                        activeSentenceIndex,
+                        sentences.length,
+                      );
                       commitMutation.mutate([
                         {
                           op: "save_annotation",
@@ -1159,7 +1822,9 @@ function WorkspaceShell({
               </div>
             ) : (
               <div
+                ref={readerBodyRef}
                 className="lumi-article-body"
+                onClick={handleArticleBodyClick}
                 dangerouslySetInnerHTML={{ __html: sanitizedBody }}
               />
             )}
@@ -1191,7 +1856,9 @@ function WorkspaceShell({
                     <div style={{ fontStyle: "italic", marginBottom: 4 }}>
                       “{ann.quote_text}”{" "}
                       <span style={{ fontSize: 11, color: "var(--lumi-fg-muted)" }}>
-                        [句 #{ann.start_sentence + 1}]
+                        {ann.chapter_index > 0
+                          ? `[章 #${ann.chapter_index + 1} · 句 #${ann.start_sentence + 1}]`
+                          : `[句 #${ann.start_sentence + 1}]`}
                       </span>
                     </div>
                     {ann.note_text ? (
@@ -1270,6 +1937,62 @@ function WorkspaceShell({
           sources={snapshot.sources.map((source) => ({ id: source.id, title: source.title }))}
           fallbackRules={snapshot.filter_rules ?? []}
           onChanged={refreshReadingSurfaces}
+        />
+      ) : null}
+
+      {bookshelfOpen ? (
+        <BookshelfModal
+          open={bookshelfOpen}
+          onOpenChange={setBookshelfOpen}
+          transport={transport}
+          documents={snapshot.documents}
+          libraryMetas={snapshot.library_metas ?? []}
+          selectedDocId={activeDoc?.id ?? selectedDocId}
+          missingBlobHashes={missingBlobHashes}
+          onMarkBlobMissing={markBlobMissing}
+          onClearBlobMissing={clearBlobMissing}
+          onOpenDocument={(documentId) => {
+            selectDocument(documentId);
+          }}
+          onImported={(res) => {
+            setPageNotice({
+              tone: "success",
+              message: `已导入《${res.document.title}》（${res.chapters_count} 章）`,
+            });
+            refreshReadingSurfaces();
+          }}
+          onImapPulled={(res) => {
+            setPageNotice({
+              tone: "success",
+              message: `邮箱拉取完成：检查 ${res.fetched_messages} 封，导入 ${res.imported_documents} 篇`,
+            });
+            refreshReadingSurfaces();
+          }}
+        />
+      ) : null}
+
+      {vocabOpen ? (
+        <VocabDeckModal
+          open={vocabOpen}
+          onOpenChange={setVocabOpen}
+          transport={transport}
+          fallbackCards={snapshot.vocab_cards ?? []}
+          onJumpToContext={handleJumpToVocabContext}
+        />
+      ) : null}
+
+      {e2eeOpen ? (
+        <E2eeVaultModal
+          open={e2eeOpen}
+          onOpenChange={setE2eeOpen}
+          transport={transport}
+          onSynced={(report) => {
+            setPageNotice({
+              tone: "success",
+              message: `E2EE 同步完成：推送 ${report.pushed_packs} 包，接受 ${report.pulled_events_accepted} 条事件`,
+            });
+            refreshReadingSurfaces();
+          }}
         />
       ) : null}
 
@@ -1766,7 +2489,12 @@ function AdminConsoleModal({
   );
 }
 
-function sentenceAnchor(doc: DocumentView, sentenceIndex: number, sentenceCount: number): {
+function sentenceAnchor(
+  coordinates: DocumentCoordinates | null | undefined,
+  chapterIndex: number,
+  sentenceIndex: number,
+  sentenceCount: number,
+): {
   chapter: number;
   blockIndex: number;
   cursor: {
@@ -1777,8 +2505,8 @@ function sentenceAnchor(doc: DocumentView, sentenceIndex: number, sentenceCount:
     media_position_ms: number | null;
   };
 } {
-  const blockIndex = resolveBlockIndexForSentence(doc.coordinates, sentenceIndex);
-  const chapter = doc.coordinates?.chapter_index ?? 0;
+  const blockIndex = resolveBlockIndexForSentence(coordinates, sentenceIndex);
+  const chapter = coordinates?.chapter_index ?? chapterIndex;
   return {
     chapter,
     blockIndex,
@@ -1854,7 +2582,69 @@ function syncBadgeTone(status: SyncStatusSnapshot): "neutral" | "accent" | "succ
 
 function errorText(err: unknown): string {
   if (err instanceof Error && err.message.trim()) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
   return "未知错误";
+}
+
+function isBlobMissingError(err: unknown): boolean {
+  if (typeof err === "string") {
+    return /\bblob_missing\b/i.test(err);
+  }
+  if (typeof err === "object" && err !== null) {
+    if ("code" in err && (err as { code?: unknown }).code === "blob_missing") {
+      return true;
+    }
+    if ("payload" in err) {
+      const payload = (err as { payload?: unknown }).payload;
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "code" in payload &&
+        (payload as { code?: unknown }).code === "blob_missing"
+      ) {
+        return true;
+      }
+    }
+  }
+  return err instanceof Error && /\bblob_missing\b/i.test(err.message);
+}
+
+function extensionForLibraryFormat(format: LibraryDocumentMeta["format"]): string {
+  switch (format) {
+    case "epub":
+      return "epub";
+    case "pdf":
+      return "pdf";
+    case "markdown":
+      return "md";
+    case "email":
+      return "eml";
+    default: {
+      const unreachable: never = format;
+      return unreachable;
+    }
+  }
+}
+
+function downloadBinaryBlob(filename: string, _mime: string, bytes: Uint8Array): void {
+  try {
+    if (typeof URL.createObjectURL !== "function") return;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+    const href = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = href;
+    anchor.download = filename;
+    anchor.rel = "noopener";
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(href);
+  } catch {
+    // Non-fatal in headless or jsdom environments.
+  }
 }
 
 function downloadOpml(filename: string, xml: string): void {

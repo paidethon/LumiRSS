@@ -40,11 +40,15 @@
                          │  • Chapter/Block/Sentence Offsets   │
                          │  • FTS5 trigram + LIKE Fallback     │
                          │  • SsrfGuard + 0600 SecretVault     │
+                         │  • CasBlobStore · LibraryParsers    │
+                         │  • NewsletterMailbox · Translation  │
+                         │  • Dictionary · FSRS-5 Vocab · E2EE │
                          └─────────────────────────────────────┘
                                            ▲
                          ┌─────────────────┴───────────────────┐
                          │      crates/lumi-cli (headless)      │
                          │  discover · preview-capture · rules  │
+                         │  library · dictionary · vocab · e2ee │
                          └─────────────────────────────────────┘
 ```
 
@@ -58,6 +62,10 @@
 | Site capture | `POST …/sources/discover`, `…/preview-capture`, `…/subscribe-capture`, `GET …/sources/catalog` | matching invokes | `discover`, `preview-capture` |
 | Stream | `POST`/`GET `/api/v1/documents/stream`, `GET …/documents/detail` | matching invokes | — |
 | Rules | `GET …/rules`, `POST …/rules/apply` | matching invokes | `rules list`, `rules apply` |
+| Bookshelf & CAS | `POST …/blobs/uploads`, `PUT …/blobs/uploads/{upload_id}`, `POST …/blobs/uploads/{upload_id}/complete`, `GET …/blobs/{sha256}` (`Range`), `POST …/library/import`, `GET …/documents/{id}/chapters/{idx}`, `GET/PUT …/mailbox/imap`, `POST …/mailbox/imap/pull` | matching invokes | `library import`, `library chapters` |
+| Translation | `GET/POST …/translation/providers`, `DELETE …/translation/providers/{id}`, `POST …/translation/blocks` | matching invokes | `translate` |
+| Dictionary & Vocab | `GET …/dictionary/lookup`, `POST …/dictionary/import`, `GET …/vocab/cards`, `GET …/vocab/stats`, `POST …/vocab/review` | matching invokes | `dictionary lookup`, `dictionary import`, `vocab stats`, `vocab list`, `vocab add`, `vocab review` |
+| E2EE sync | `GET …/e2ee/status`, `POST …/e2ee/configure`, `…/e2ee/unlock`, `…/e2ee/rotate-passphrase`, `…/e2ee/sync` | matching invokes | `e2ee status`, `e2ee init`, `e2ee unlock`, `e2ee rotate-passphrase`, `e2ee sync` |
 
 ## 2. Data & Isolation Model
 
@@ -65,13 +73,14 @@
 | :--- | :--- | :--- |
 | `<data_dir>/control.sqlite` (`lumid` only) | `"control"` | `users` (Argon2id), `sessions` (SHA-256), `invites` (one-time SHA-256), `instance_settings`, `audit_log` |
 | `<data_dir>/users/<uid>/lumi.sqlite` (`lumid`) or `<app_data>/lumi.sqlite` (Desktop) | `"user"` | See projection vs operational tables below |
+| `<data_dir>/users/<uid>/blobs/<sha256[0..2]>/<sha256>` (`lumid`) or `<app_data>/blobs/…` (Desktop) | Per-tenant CAS (`CasBlobStore`) | Content-addressed EPUB/PDF/Markdown/`.eml` originals; `0600` on Unix, staged in `<blobs_root>/.incoming/<upload_id>.part` before atomic rename |
 | `secrets.json` (`0600`) | File vault (`SecretVault`) | Desktop Bearer `session_token` for remote `lumid`; upstream/AI secrets — **strictly excluded** from SQLite & `domain_events` |
 
 ### `"user"` (`lumi.sqlite`) tables
 
 **Deterministic domain projections** (100% rebuildable via `rebuild_projections()` from `domain_events` only):
 
-`sources`, `subscriptions`, `documents`, `document_states`, `document_coordinates`, `document_view_overrides`, `annotations`, `source_capture_rules`, `filter_rules`, `deleted_tombstones`, `documents_fts`
+`sources`, `subscriptions`, `documents`, `document_states`, `document_coordinates`, `document_view_overrides`, `annotations`, `source_capture_rules`, `filter_rules`, `deleted_tombstones`, `documents_fts`, `library_document_meta`, `document_chapters`, `document_chapter_parts`, `vocab_cards`, `vocab_reviews`
 
 `source_capture_rules` and `document_view_overrides` intentionally carry **no foreign keys** to `sources` / `documents` so out-of-order multi-peer sync and tombstone replay tolerate missing parent rows without aborting `apply_event`.
 
@@ -81,6 +90,11 @@
 | :--- | :--- |
 | `source_fetch_states` | Per-source `etag`, `last_modified`, `effective_url`, `backoff_until`, `consecutive_failures`, `next_poll_at` |
 | `sync_peers` | Remote `store_epoch`, push/pull cursors for multi-peer delta sync |
+| `blob_objects`, `blob_upload_sessions` | CAS truth (`state ∈ {incoming, ready}`, `received_bytes`, `mime`) and resumable chunked upload sessions (≤32 active per tenant) |
+| `translation_blocks`, `translation_jobs` | Translation cache keyed by `(content_sha256, chapter_index, block_index, block_sha256, target_lang, provider_id)` plus the `queued → running → done/failed` job queue |
+| `translation_providers`, `translation_provider_runtime` | BYOK provider config (never the API key) and per-provider failure/backoff/latency runtime state |
+| `dictionary_entries` | Imported dictionary corpus (`TSV` / ECDICT `CSV` / `JSON`); the built-in core dictionary is compiled in |
+| `e2ee_config`, `e2ee_peers`, `e2ee_processed_packs`, `e2ee_outbox`, `e2ee_synced_blobs` | Vault config/`store_epoch`/cursors, known peers, echo-suppression ledger, write-ahead sealed pack outbox, synced-blob ledger |
 
 `sources` (feed/site metadata) and `subscriptions` (folder, `view_mode`, mute/pause) remain strictly decoupled.
 
@@ -124,3 +138,114 @@
 - **ReDoS-safe rules** (`RulesEngine`): `regex::RegexBuilder` with `size_limit = 64 KiB`, `dfa_size_limit = 1 MiB`, `nest_limit = 32`; patterns ≤512 bytes; condition evaluation slices UTF-8 haystacks ≤64 KiB; linear-time Rust `regex` engine only.
 - **Referrer privacy**: global `Referrer-Policy: no-referrer` on `lumid` responses; Web/Tauri shell `<meta name="referrer" content="no-referrer">`; media elements set `referrerPolicy="no-referrer"`.
 - **HTML & media sanitization**: `sanitizeArticleHtml` runs DOMPurify as the final boundary before React rendering, stripping scripts/iframes/handlers, forbidding `svg`, non-raster `data:` URLs, private/loopback media hosts, and `autoplay` (allowing inline raster `data:image/*` bitmaps), and enforcing `rel="noopener noreferrer"` on links. `MediaAttachment` URLs are `http`/`https` only (no userinfo) in Rust and UI (`isSafeMediaHttpUrl`).
+
+## 5. M3 Pillar 1 — Multi-Chapter Bookshelf, Per-Tenant CAS & Newsletter Mailbox
+
+### 5.1 Physical per-tenant CAS
+
+`CasBlobStore` owns exactly one `blobs_root` per tenant (`<data_dir>/users/<uid>/blobs`), so no blob path can ever cross a tenant boundary:
+
+```text
+users/<uid>/blobs/<sha256[0..2]>/<sha256>   # finalized, 0600 on Unix
+users/<uid>/blobs/.incoming/<upload_id>.part # staged chunks, 0600 on Unix
+```
+
+- `sha256` is strictly validated as 64 lowercase hex chars before it is joined into a path, and the `[0..2]` shard keeps directories small. `MAX_BLOB_BYTES = 200 MiB`.
+- **Resumable chunked upload** is an operational protocol, not an event: `POST …/blobs/uploads` opens a session (idempotent fast-path returns an immediately `ready` session when the verified blob already exists), `PUT …/blobs/uploads/{upload_id}` appends chunks while tracking `received_bytes`, and `POST …/blobs/uploads/{upload_id}/complete` verifies total length and SHA-256 before the atomic `rename` into the CAS path. Sessions live in `blob_upload_sessions` with `MAX_ACTIVE_UPLOADS_PER_STORE = 32`; `blob_objects` is the authoritative `incoming → ready` state machine and `gc_orphan_staging` reclaims abandoned staging files.
+- **Tenant projection reference authorization** (`authorize_and_read_range`): a locally present, hash-verified blob is still refused with `ErrorCode::Forbidden` (HTTP 403) unless a `library_document_meta` row in *this* store references that SHA-256. A referenced-but-unsynced blob returns the retryable `ErrorCode::BlobMissing` (HTTP 404) so multi-peer catch-up can retry instead of failing hard. Byte ranges (`Range: bytes=…`) are clamped and answered with `206 Partial Content` + `Content-Range`.
+- **Blob responses are inert by construction**: `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`, and `Content-Security-Policy: sandbox; default-src 'none'` — a hostile EPUB/PDF can never be interpreted as same-origin active content.
+
+### 5.2 Hardened pure-Rust parsers
+
+All parsing is pure Rust (no shelling out, no `libxml2`, no `pdfium`), `MAX_ARCHIVE_BYTES = 200 MiB`, `MAX_CHAPTERS_PER_BOOK = 5_000`, `LIBRARY_PARSER_VERSION = 1`:
+
+| Format | Guard rails |
+| :--- | :--- |
+| EPUB 2 / 3 | Full-archive pre-scan **before** extraction: ≤4096 entries, path-traversal & absolute-path rejection, symlink rejection, duplicate and ASCII case-collision entry rejection (raw central-directory scan, so an `IndexMap` can never silently collapse duplicates), per-entry and cumulative decompression ratio ≤100:1 (ZIP bomb). XML is rejected if it contains `<!ENTITY` or an internal DTD subset (`[` inside `<!DOCTYPE …>`), while standard EPUB 2 `<!DOCTYPE html PUBLIC …>` external DTD declarations stay legal — external DTDs are never resolved. Linear spine items are numbered first, then `linear="no"` items (footnotes/endnotes) are appended as nonlinear chapters |
+| PDF | Pathological bracket/dict/paren nesting is rejected *before* entering `lopdf`; the object walk is depth-guarded; `/JS`, `/JavaScript`, `/OpenAction` and `/AA` actions are stripped so a document cannot carry executable launch/auto actions |
+| Markdown | `# H1` headings split chapters **only outside** ```` ``` ```` / `~~~` fenced code blocks (fence char + run length tracked); renders through `pulldown-cmark` and then the same chapter sanitizer |
+| RFC 822 `.eml` | `MAX_EML_BYTES = 8 MiB`, MIME depth ≤16, ≤64 parts, per-part ≤8 MiB, inline images ≤256 KiB each / ≤2 MiB total, `MAX_HTML_RENDER_DEPTH = 128` & ≤50 000 nodes on the render walk |
+
+`parse_library_bytes` + `detect_library_format` pick the parser; `sanitize_book_chapter_html` is the shared final HTML boundary for every format (same DOMPurify-equivalent Rust allow-list semantics as article bodies, plus a per-chapter inline-image byte budget).
+
+**Newsletter mailbox** (`mailbox.rs`): `parse_rfc822_eml` yields a sanitized single-chapter document plus a 280-char summary; `import_eml_bytes` / `build_newsletter_import_batch` reuse the *same* library event pipeline with a revision-stable `newsletter_document_id` / `newsletter_revision_id`. The optional **implicit-TLS IMAP puller** (`pull_imap_newsletters`, port 993 only, `rustls` + `webpki-roots`) resolves through the SSRF-pinned DNS resolver, caps `MAX_IMAP_MESSAGES = 32` per pull and `MAX_IMAP_RESPONSE_BYTES = 64 MiB`, and keeps credentials out of SQLite: the config lives in the `imap.config` `SecretVault` entry and the password under a per-`(host, port, username)` vault key, never logged and never in `domain_events`.
+
+### 5.3 Multi-part chapter event slicing & the `foliate-js` bridge
+
+A book is imported as **two event families**, both ≤`MAX_SINGLE_EVENT_JSON_BYTES = 192 KiB` per event:
+
+- `ImportLibraryDocument` — document shell: format, `blob_sha256`/`blob_mime`/`blob_bytes`, `total_chapters`, `linear_chapters`, TOC, `language`/`isbn`/`publisher`, `revision_id`.
+- `AttachLibraryChapter` — one *part* of one chapter: `chapter_index`, `part_index`/`total_parts`, `content_html_part`, `plain_text_part`, `is_nonlinear`, `source_href`, `chapter_key`, and the optional `expected_chapter_sha256` / `expected_char_count` seal.
+
+Slicing happens on **exact UTF-8 `char` boundaries** — a part is never cut mid-scalar, so `plain_text_part` concatenation is byte-identical to the original chapter text. `apply_event` writes parts into `document_chapter_parts` under `(document_id, revision_id, chapter_index, part_index)` with HLC LWW per part, and `try_materialize_library_chapter` reassembles them **order-independently**: it only emits the `document_chapters` row once `documents` **and** `library_document_meta` exist, `meta.revision_id` matches, `chapter_index < meta.total_chapters`, and every part `0..total_parts` is present. Reassembly verifies `expected_chapter_sha256` and `expected_char_count` when supplied, so a truncated or interleaved peer stream can never materialize a corrupt chapter. FTS5 book indexing is refreshed **$O(N)$ once** per chapter materialization (not per part).
+
+`apps/web/src/lib/foliate-bridge.ts` (+ vendored `foliate-js` CFI module) bridges EPUB CFI ↔ Lumi coordinates: `lumiCoordinateToCfi` / `cfiToLumiCoordinate` map `(chapter_index, block_index, sentence_index)` to and from `cfiFromSpineAndOffset` / `tryParseCfi` / `collapseCfi`, so annotations, reading cursor and vocabulary cards keep working whether the reader is `foliate-js` or the native coordinate renderer.
+
+## 6. M3 Pillar 2 — Non-Destructive Bilingual Translation, Offline Dictionary & FSRS-5 Vocabulary
+
+### 6.1 `SecretVault` v2
+
+The file vault is now an authenticated envelope, not a JSON map: `XChaCha20-Poly1305` with `AAD = b"lumi:secret-vault:v2:"` and `HKDF` `info = b"lumi:secret-vault:v2:aead"`, key material derived from a machine-bound master key. Legacy plaintext vaults migrate once (`migrate_to_v2`); a `version` field that is present but not a valid v2 envelope is a hard error and **never** falls back to legacy parsing.
+
+### 6.2 `TranslationService`
+
+- **Engines**: the offline `local_neural` provider (`LOCAL_PROVIDER_ID`, deterministic gloss engine, no network at all) plus BYOK `openai_compatible` / `deepl` / `anthropic` / `ollama`.
+- **Zero-redirect transport**: every remote call uses `reqwest` with `redirect::Policy::none()` under the `SsrfGuard`; Ollama is the only kind allowed to target a private endpoint, and only when the caller explicitly opted in (`can_allow_private_endpoint(habitat, role)`).
+- **Origin-bound API keys**: the key is stored under `translation.provider.<provider_id>.origin.<sha256(origin)>`, so re-pointing a provider's `endpoint_url` at a different origin cannot leak the previous origin's credential. Errors are key-redacted.
+- **Operational cache only**: results land in `translation_blocks` keyed by `(content_sha256, chapter_index, block_index, target_lang, provider_id)` with `block_sha256` re-verified, so a stale translation can never be served for edited text. Translation **never** mutates `plain_text`, coordinates, `is_read` or any projection — the bilingual view is a pure overlay.
+
+### 6.3 Offline dictionary
+
+`dictionary_entries` holds imported corpora (`import_dictionary_corpus`: TSV / StarDict TSV / ECDICT CSV / JSON, ≤32 MiB, ≤200 000 rows) behind `BUILTIN_CORE_DICTIONARY`, a compiled-in core lexicon that works with zero imports. `normalize_query` + `candidate_lemmas` provide a deterministic morphological lemma fallback (`-s`, `-es`, `-ed`, `-ing`, `-ly`, irregular forms) so `lookup_word` still answers for inflected surface forms; definitions are `strip_html_to_plain_definition`-sanitized and capped (`MAX_DEFINITION_CHARS = 2048`), suggestions capped at `MAX_SUGGESTIONS = 20`.
+
+### 6.4 FSRS-5 vocabulary engine
+
+- Card identity is deterministic: `vc_<uuidv8>` derived from `(lang, normalized_lemma)` (`deterministic_vocab_card_id`), so two peers that star the same word converge on the same row instead of duplicating it. `MAX_VOCAB_CARDS = 10 000`.
+- `schedule_fsrs5_review` is a **pure** function over `FsrsMemoryState` using `FSRS5_DEFAULT_WEIGHTS` (19 weights), `FSRS5_DESIRED_RETENTION = 0.90`, `FSRS5_DECAY = -0.5`, `FSRS5_FACTOR = 19/81`; `retrievability` / `interval_days` are pure helpers. Ratings are `again | hard | good | easy`.
+- **Two independent LWW registers per card**: metadata fields (`word`, `normalized_lemma`, `phonetic`, `definition`, `translation`, document coordinates, `context_sentence`, `source_title`) converge on `(meta_hlc, meta_event_id)`, while FSRS scheduling state converges on `(fsrs_hlc, fsrs_event_id)`. A late-arriving `UpsertVocabCard` therefore cannot rewind a newer `RecordVocabReview`, and a late review cannot resurrect stale metadata — `vocab_reviews` is an append-only review log (`event_hlc`, `event_id`) replayed with the same tie-break.
+
+## 7. M3 Pillar 3 — Lumi E2EE v3 Lock-Free WebDAV / S3 Zero-Knowledge Sync
+
+### 7.1 `VaultManifestV3`
+
+`vault.json` is `VaultManifestV3` with `deny_unknown_fields` and `VAULT_MANIFEST_VERSION = 3`:
+
+- **KDF**: `argon2id` (`VAULT_KDF_ALG_ID_ARGON2ID = 1`) with `m = 65 536 KiB`, `t = 3`, `p = 4`, `out = 32`, 32-byte salt. The KDF parameter block is validated against a **strict pre-KDF whitelist** before any key derivation runs — an attacker-supplied manifest cannot ask for `m = 1` or `t = 1` to make an offline guess cheap.
+- **AAD**: master-key wrapping uses the fixed 87-byte canonical binary AAD (`canonical_vault_aad`, `VAULT_AAD_LEN = 87`) covering version, KDF params, salt, `vault_id` and wrap generation.
+- **Passphrase rotation without re-encryption**: rotation writes an immutable `vault.<wrap_generation>.json` via `put_object_if_absent` *before* updating `vault.json`, then read-verifies and monotonically bumps `min_wrap_generation`. Historical packs/blobs stay decryptable because `K_master` — not the passphrase — is what wraps them.
+- **Login-password reuse rejection**: `validate_new_passphrase` runs a `PasswordReuseChecker` callback supplied by the multi-tenant shell, so `lumid` refuses an E2EE passphrase equal to the account login password (`MIN_PASSPHRASE_CHARS = 10`, `MAX_PASSPHRASE_BYTES = 4096`). `verify_remote_vault_pin` guards remote-PIN flows in constant time.
+
+### 7.2 Four domain-separated subkeys
+
+`E2eeVaultKeys::derive` runs `HKDF-SHA256(salt = vault_id, ikm = K_master)` and produces exactly four subkeys — no more:
+
+| Subkey | HKDF `info` | Use |
+| :--- | :--- | :--- |
+| `k_pack_aead` | `lumi:e2ee:v3:pack-aead` | `XChaCha20-Poly1305` for `LPK1` event packs |
+| `k_blob_aead` | `lumi:e2ee:v3:blob-aead` | `XChaCha20-Poly1305` for `LBLOB1` blob frames |
+| `k_path_hmac` | `lumi:e2ee:v3:path-hmac` | opaque object-path / peer / blob-path HMACs |
+| `k_head_mac` | `lumi:e2ee:v3:head-mac` | `PeerHeadManifest` MAC |
+
+`K_master` is cached exclusively inside the `SecretVault` v2 envelope and is zeroized on drop.
+
+### 7.3 Write-ahead outbox, `LPK1` packs & `LBLOB1` blobs
+
+- **Write-ahead immutable outbox**: `e2ee_outbox` stores the fully `sealed_bytes` of each pack *before* any upload attempt. Retries therefore re-upload the same ciphertext instead of re-sealing, which eliminates `(key, nonce)` reuse across retry paths — `pack_id` is freshly CSPRNG-minted per seal (`PACK_ID_LEN = 16`, `XNONCE_LEN = 24`) and never reused.
+- **`LPK1` chunked event packs**: magic `LPK1`, 72-byte header (`LPK1_HEADER_LEN = 72`), 78-byte chunk AAD (`b"LPK1-AAD"` prefix), 64 KiB plaintext chunks (`LPK1_CHUNK_PLAINTEXT_LEN = 65 536`) with `+16`-byte AEAD tags, ≤4096 chunks, ≤8 MiB uncompressed / `+64 KiB` compressed. Optional deflate is flagged in the header (`LPK1_FLAG_DEFLATE`) and the inflated size is re-checked against the declared cap.
+- **`LBLOB1` framed blobs**: magic `LBL1`, 84-byte header (`LBLOB1_HEADER_LEN = 84`), 77-byte frame AAD (`b"LBL1-AAD"` prefix), 256 KiB plaintext frames (`LBLOB1_FRAME_PLAINTEXT_LEN = 262 144`), ≤200 MiB plaintext. The remote object key is an **opaque** `blob_path_hmac = HMAC-SHA256(k_path_hmac, b"blob:" ‖ plaintext_sha256)` — the storage provider learns neither file names nor content hashes. Peer paths use the same construction (`b"peer:" ‖ peer_id`).
+- **Signed heads & directory enumeration**: `build_peer_head_manifest` / `verify_peer_head_manifest` sign a `PeerHeadManifest` with `k_head_mac` (constant-time compare) so a malicious or stale store cannot roll a peer's head backwards silently. Discovery works by enumerating `peers/<peer_hmac_hex>/packs/` entries, not by trusting a client-provided list, which also lets a forked peer's same-`pack_seq` objects be enumerated rather than overwritten.
+- **Fork detection & echo suppression**: `e2ee_config.store_epoch` identifies the store generation; a change rotates `local_peer_id` automatically (`ensure_epoch_and_local_peer`), so a wiped/recreated remote store forks cleanly instead of corrupting cursors. `e2ee_processed_packs (peer_hmac_hex, pack_seq, pack_id_hex)` suppresses echo re-application of packs this peer authored or already applied; `e2ee_synced_blobs` avoids re-pushing already-uploaded `LBLOB1` objects.
+- Backends are `web_dav`, `s3` and an in-memory test backend behind `build_object_store_backend`; private endpoints require explicit opt-in, and a per-tenant async mutex serializes `sync_now` per vault.
+
+## 8. M3 Projection vs Operational Table Split
+
+`rebuild_projections()` deletes and replays the projection set from `domain_events` only, then prunes orphaned `source_fetch_states`. Anything an offline peer, cache or the crypto layer must not re-derive from the event stream is **retained**.
+
+| Rebuilt from `domain_events` (projection) | Retained across `rebuild_projections()` (operational) |
+| :--- | :--- |
+| `sources`, `subscriptions`, `documents`, `document_states`, `document_coordinates`, `document_view_overrides`, `annotations`, `source_capture_rules`, `filter_rules`, `deleted_tombstones`, `documents_fts` | `source_fetch_states`, `sync_peers` |
+| `library_document_meta`, `document_chapters`, `document_chapter_parts` | `blob_objects`, `blob_upload_sessions` |
+| `vocab_cards`, `vocab_reviews` | `translation_blocks`, `translation_jobs`, `translation_providers`, `translation_provider_runtime`, `dictionary_entries` |
+| `document_extracted_contents`, `document_library_promotions` | `e2ee_config`, `e2ee_peers`, `e2ee_processed_packs`, `e2ee_outbox`, `e2ee_synced_blobs` |
+
+Rationale: CAS bytes, HTTP validators, upload cursors, provider credentials/backoff, the translation cache and the E2EE vault/outbox are **not** functions of the event log — replaying them would either be impossible (sealed outbox bytes, nonce discipline) or would silently discard state the network already observed. Everything the user can observe as reading state, chapter text, or vocabulary progress *is* a function of the event log and stays 100% deterministically rebuildable.

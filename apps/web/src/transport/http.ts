@@ -4,15 +4,30 @@ import type {
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
+  BlobObjectMeta,
+  BlobUploadInitRequest,
+  BlobUploadSession,
   BootstrapStatus,
   CommitBatchResponse,
+  ConfigureE2eeRequest,
+  ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DictionaryLookupResponse,
+  DocumentChapterView,
   DocumentStreamPage,
   DocumentStreamQuery,
   DocumentView,
   DomainCommand,
+  E2eeStatusSnapshot,
+  E2eeSyncReport,
   FilterRule,
+  ImapMailboxConfig,
+  ImapPullResponse,
+  ImportDictionaryRequest,
+  ImportDictionaryResponse,
+  ImportLibraryFileRequest,
+  ImportLibraryFileResponse,
   InviteCreatedResponse,
   InviteSummary,
   LoginRequest,
@@ -25,6 +40,9 @@ import type {
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
+  ReviewVocabCardRequest,
+  ReviewVocabCardResponse,
+  RotateE2eePassphraseRequest,
   SearchHit,
   SetupRequest,
   SiteCatalogEntry,
@@ -34,7 +52,14 @@ import type {
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
+  TranslateBlocksRequest,
+  TranslateBlocksResponse,
+  TranslationProviderConfig,
+  UnlockE2eeRequest,
+  UpsertTranslationProviderRequest,
   UserSummary,
+  VocabCard,
+  VocabStatsSnapshot,
   WorkspaceSnapshot,
 } from "@lumi/contracts";
 
@@ -60,6 +85,46 @@ export class TransportError extends Error {
     this.name = "TransportError";
     this.payload = payload;
   }
+}
+
+async function parseErrorResponse(response: Response): Promise<TransportError> {
+  let payload: ApiErrorPayload = {
+    code:
+      response.status === 404
+        ? "not_found"
+        : response.status === 403
+          ? "forbidden"
+          : "internal",
+    message: `HTTP ${response.status}`,
+    retryable: response.status >= 500,
+  };
+  try {
+    const parsed = (await response.json()) as Partial<ApiErrorPayload> | null;
+    if (parsed && typeof parsed.code === "string" && typeof parsed.message === "string") {
+      payload = {
+        code: parsed.code,
+        message: parsed.message,
+        retryable: Boolean(parsed.retryable),
+      };
+    }
+  } catch {
+    // preserve fallback payload
+  }
+  return new TransportError(payload);
+}
+
+function toFetchBinaryBody(chunk: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (
+    chunk.buffer instanceof ArrayBuffer &&
+    chunk.byteOffset === 0 &&
+    chunk.byteLength === chunk.buffer.byteLength
+  ) {
+    return chunk as Uint8Array<ArrayBuffer>;
+  }
+  if (chunk.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return new Uint8Array(chunk);
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -164,6 +229,26 @@ export class HttpTransport implements LumiTransport {
       throw new TransportError(payload);
     }
     return (await response.json()) as DocumentView;
+  }
+
+  async getDocumentChapter(
+    documentId: string,
+    chapterIndex: number,
+  ): Promise<DocumentChapterView | null> {
+    const response = await fetch(
+      `/api/v1/documents/${encodeURIComponent(documentId)}/chapters/${chapterIndex}`,
+      {
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    return (await response.json()) as DocumentChapterView;
   }
 
   discoverSite(req: SiteDiscoverRequest): Promise<SiteDiscoverResponse> {
@@ -292,5 +377,190 @@ export class HttpTransport implements LumiTransport {
       },
     );
     return res.allow_public_registration;
+  }
+
+  // M3 Pillar 1: CAS Blobs, Multi-Chapter Bookshelf & Newsletter Mailbox
+
+  initBlobUpload(req: BlobUploadInitRequest): Promise<BlobUploadSession> {
+    return requestJson<BlobUploadSession>("/blobs/uploads", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async uploadBlobChunk(
+    uploadId: string,
+    chunk: Uint8Array,
+    offset?: number,
+  ): Promise<BlobUploadSession> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+    };
+    if (offset !== undefined) {
+      headers["X-Lumi-Chunk-Offset"] = String(offset);
+    }
+    const response = await fetch(`/api/v1/blobs/uploads/${encodeURIComponent(uploadId)}`, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers,
+      body: toFetchBinaryBody(chunk),
+    });
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    return (await response.json()) as BlobUploadSession;
+  }
+
+  completeBlobUpload(uploadId: string): Promise<BlobObjectMeta> {
+    return requestJson<BlobObjectMeta>(
+      `/blobs/uploads/${encodeURIComponent(uploadId)}/complete`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  async fetchBlobBytes(
+    sha256: string,
+    range?: { start: number; end?: number },
+  ): Promise<Uint8Array> {
+    const headers: Record<string, string> = {};
+    if (range !== undefined) {
+      headers.Range = `bytes=${range.start}-${range.end ?? ""}`;
+    }
+    const response = await fetch(`/api/v1/blobs/${encodeURIComponent(sha256)}`, {
+      credentials: "same-origin",
+      headers,
+    });
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  importLibraryFile(req: ImportLibraryFileRequest): Promise<ImportLibraryFileResponse> {
+    return requestJson<ImportLibraryFileResponse>("/library/import", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async getImapConfig(): Promise<ImapMailboxConfig | null> {
+    const response = await fetch("/api/v1/mailbox/imap", {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+    });
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    return (await response.json()) as ImapMailboxConfig | null;
+  }
+
+  configureImap(req: ConfigureImapRequest): Promise<ImapMailboxConfig> {
+    return requestJson<ImapMailboxConfig>("/mailbox/imap", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    });
+  }
+
+  pullImapNewsletters(): Promise<ImapPullResponse> {
+    return requestJson<ImapPullResponse>("/mailbox/imap/pull", {
+      method: "POST",
+    });
+  }
+
+  // M3 Pillar 2: Non-Destructive Bilingual Translation, Offline Dictionary & FSRS-5 Vocab
+
+  listTranslationProviders(): Promise<TranslationProviderConfig[]> {
+    return requestJson<TranslationProviderConfig[]>("/translation/providers");
+  }
+
+  upsertTranslationProvider(
+    req: UpsertTranslationProviderRequest,
+  ): Promise<TranslationProviderConfig> {
+    return requestJson<TranslationProviderConfig>("/translation/providers", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteTranslationProvider(providerId: string): Promise<boolean> {
+    const res = await requestJson<{ deleted: boolean }>(
+      `/translation/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    return res.deleted;
+  }
+
+  translateBlocks(req: TranslateBlocksRequest): Promise<TranslateBlocksResponse> {
+    return requestJson<TranslateBlocksResponse>("/translation/blocks", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  lookupDictionary(query: string, limit = 10): Promise<DictionaryLookupResponse> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    return requestJson<DictionaryLookupResponse>(`/dictionary/lookup?${params.toString()}`);
+  }
+
+  importDictionary(req: ImportDictionaryRequest): Promise<ImportDictionaryResponse> {
+    return requestJson<ImportDictionaryResponse>("/dictionary/import", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listVocabCards(dueOnly = false): Promise<VocabCard[]> {
+    return requestJson<VocabCard[]>(`/vocab/cards?due_only=${dueOnly}`);
+  }
+
+  getVocabStats(): Promise<VocabStatsSnapshot> {
+    return requestJson<VocabStatsSnapshot>("/vocab/stats");
+  }
+
+  reviewVocabCard(req: ReviewVocabCardRequest): Promise<ReviewVocabCardResponse> {
+    return requestJson<ReviewVocabCardResponse>("/vocab/review", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  // M3 Pillar 3: Zero-Knowledge Lock-Free WebDAV / S3 E2EE Sync
+
+  getE2eeStatus(): Promise<E2eeStatusSnapshot> {
+    return requestJson<E2eeStatusSnapshot>("/e2ee/status");
+  }
+
+  configureE2ee(req: ConfigureE2eeRequest): Promise<E2eeStatusSnapshot> {
+    return requestJson<E2eeStatusSnapshot>("/e2ee/configure", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  unlockE2ee(req: UnlockE2eeRequest): Promise<E2eeStatusSnapshot> {
+    return requestJson<E2eeStatusSnapshot>("/e2ee/unlock", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  rotateE2eePassphrase(req: RotateE2eePassphraseRequest): Promise<E2eeStatusSnapshot> {
+    return requestJson<E2eeStatusSnapshot>("/e2ee/rotate-passphrase", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  triggerE2eeSync(): Promise<E2eeSyncReport> {
+    return requestJson<E2eeSyncReport>("/e2ee/sync", {
+      method: "POST",
+    });
   }
 }

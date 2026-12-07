@@ -1,6 +1,48 @@
+use sha2::{Digest, Sha256};
+
 use crate::models::DocumentCoordinates;
 
 pub const COORD_ALGO_VERSION: u32 = 1;
+
+/// Computes the deterministic lowercase SHA-256 hex digest of a chapter's normalized `plain_text`.
+pub fn chapter_content_sha256(plain_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(plain_text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Extracts the normalized plain-text slice of `block_index` using `DocumentCoordinates::block_offsets`
+/// over Unicode Scalar Values (`plain_text.chars()`), trimming trailing whitespace/newlines.
+pub fn block_text(
+    plain_text: &str,
+    coords: &DocumentCoordinates,
+    block_index: u32,
+) -> Option<String> {
+    let idx = block_index as usize;
+    let &start = coords.block_offsets.get(idx)?;
+    let chars: Vec<char> = plain_text.chars().collect();
+    if chars.is_empty() {
+        return if idx == 0 { Some(String::new()) } else { None };
+    }
+    let start_usize = (start as usize).min(chars.len());
+    let end_usize = coords
+        .block_offsets
+        .get(idx + 1)
+        .map(|&next| (next as usize).min(chars.len()))
+        .unwrap_or(chars.len());
+    if start_usize > end_usize {
+        return None;
+    }
+    let raw_slice: String = chars[start_usize..end_usize].iter().collect();
+    Some(raw_slice.trim_end().to_string())
+}
+
+/// Computes the deterministic lowercase SHA-256 hex digest of a single right-trimmed block slice.
+pub fn block_sha256(block_plain: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(block_plain.trim_end().as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// Deterministically normalizes plain text BEFORE persisting into `DomainCommand` payloads so that
 /// Rust (`plain_text.chars()`) and JavaScript (`Array.from(plainText)`) always share identical
@@ -200,5 +242,12 @@ mod tests {
         let anchored =
             reanchor_quote_coordinates(&expanded, &expanded_coords, "第二段 不换行空格！").unwrap();
         assert_eq!(anchored, (2, 3, 2, 3));
+
+        let b0 = block_text(&expanded, &expanded_coords, 0).unwrap();
+        assert_eq!(b0, "导语第一句。导语第二句。");
+        let b2 = block_text(&expanded, &expanded_coords, 2).unwrap();
+        assert_eq!(b2, "第二段 不换行空格！");
+        assert_eq!(chapter_content_sha256(&expanded).len(), 64);
+        assert_ne!(block_sha256(&b0), block_sha256(&b2));
     }
 }
