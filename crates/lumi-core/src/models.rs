@@ -704,6 +704,9 @@ pub struct ReadingCursor {
     #[serde(default)]
     #[ts(optional = nullable, type = "number | null")]
     pub media_position_ms: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub revision_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -790,6 +793,9 @@ pub enum EventActor {
     Scheduler,
     Agent,
     Plugin,
+    #[serde(other)]
+    #[ts(skip)]
+    Unknown,
 }
 
 impl EventActor {
@@ -800,17 +806,23 @@ impl EventActor {
             Self::Scheduler => "scheduler",
             Self::Agent => "agent",
             Self::Plugin => "plugin",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn try_parse_known(raw: &str) -> Option<Self> {
+        match raw {
+            "user" => Some(Self::User),
+            "sync" => Some(Self::Sync),
+            "scheduler" => Some(Self::Scheduler),
+            "agent" => Some(Self::Agent),
+            "plugin" => Some(Self::Plugin),
+            _ => None,
         }
     }
 
     pub fn parse(raw: &str) -> Self {
-        match raw {
-            "sync" => Self::Sync,
-            "scheduler" => Self::Scheduler,
-            "agent" => Self::Agent,
-            "plugin" => Self::Plugin,
-            _ => Self::User,
-        }
+        Self::try_parse_known(raw).unwrap_or(Self::Unknown)
     }
 }
 
@@ -1009,6 +1021,49 @@ pub enum DomainCommand {
         reviewed_at: i64,
         next_fsrs: FsrsMemoryState,
     },
+    UpsertKnowledgeEntity {
+        id: String,
+        entity_kind: KnowledgeEntityKind,
+        canonical_name: String,
+        name_norm: String,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
+        description: String,
+    },
+    DeleteKnowledgeEntity {
+        id: String,
+    },
+    UpsertKnowledgeEdge {
+        id: String,
+        relation: KnowledgeRelation,
+        from_entity_id: String,
+        to_entity_id: String,
+        strength_milli: u32,
+        #[serde(default)]
+        evidence: Vec<CitationAnchor>,
+    },
+    DeleteKnowledgeEdge {
+        id: String,
+        relation: KnowledgeRelation,
+        from_entity_id: String,
+        to_entity_id: String,
+    },
+    SaveSynthesisNote {
+        id: String,
+        title: String,
+        note_kind: SynthesisNoteKind,
+        markdown: String,
+        #[serde(default)]
+        entity_ids: Vec<String>,
+        #[serde(default)]
+        anchors: Vec<CitationAnchor>,
+        #[serde(default)]
+        provenance: Option<AgentProvenance>,
+    },
+    DeleteSynthesisNote {
+        id: String,
+    },
     #[serde(other)]
     #[ts(skip)]
     Unknown,
@@ -1112,6 +1167,15 @@ pub struct WorkspaceSnapshot {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub library_metas: Option<Vec<LibraryDocumentMeta>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub knowledge_entities: Option<Vec<KnowledgeEntity>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub knowledge_edges: Option<Vec<KnowledgeEdge>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub synthesis_notes: Option<Vec<SynthesisNote>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1873,4 +1937,1148 @@ pub struct E2eeSyncReport {
     pub wrap_generation: u32,
     #[ts(type = "number")]
     pub head_seq: i64,
+}
+
+// ==================== M4 Pillar 1: Hard Spoiler-Fence Reading Agent ====================
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FenceStrictness {
+    #[default]
+    Sentence,
+    Block,
+    Chapter,
+}
+
+impl FenceStrictness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sentence => "sentence",
+            Self::Block => "block",
+            Self::Chapter => "chapter",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "block" => Self::Block,
+            "chapter" => Self::Chapter,
+            _ => Self::Sentence,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FenceAnchorPolicy {
+    #[default]
+    FollowCursor,
+    SessionHighWaterMark,
+    PinnedCursor,
+}
+
+impl FenceAnchorPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowCursor => "follow_cursor",
+            Self::SessionHighWaterMark => "session_high_water_mark",
+            Self::PinnedCursor => "pinned_cursor",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "session_high_water_mark" => Self::SessionHighWaterMark,
+            "pinned_cursor" => Self::PinnedCursor,
+            _ => Self::FollowCursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorState {
+    Ready,
+    NoCursor,
+    InvalidCursor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FenceSettings {
+    pub strictness: FenceStrictness,
+    pub anchor_policy: FenceAnchorPolicy,
+    #[serde(default)]
+    pub pinned_chapter: Option<u32>,
+    #[serde(default)]
+    pub pinned_block: Option<u32>,
+    #[serde(default)]
+    pub pinned_sentence: Option<u32>,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct UpdateFenceSettingsRequest {
+    pub strictness: FenceStrictness,
+    pub anchor_policy: FenceAnchorPolicy,
+    #[serde(default)]
+    pub pinned_chapter: Option<u32>,
+    #[serde(default)]
+    pub pinned_block: Option<u32>,
+    #[serde(default)]
+    pub pinned_sentence: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPurpose {
+    InstantSummary,
+    SpoilerSafeChat,
+    CharacterCards,
+    DailyDigest,
+    EntityExtraction,
+    PluginContribution,
+}
+
+impl ContextPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InstantSummary => "instant_summary",
+            Self::SpoilerSafeChat => "spoiler_safe_chat",
+            Self::CharacterCards => "character_cards",
+            Self::DailyDigest => "daily_digest",
+            Self::EntityExtraction => "entity_extraction",
+            Self::PluginContribution => "plugin_contribution",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "instant_summary" => Self::InstantSummary,
+            "character_cards" => Self::CharacterCards,
+            "daily_digest" => Self::DailyDigest,
+            "entity_extraction" => Self::EntityExtraction,
+            "plugin_contribution" => Self::PluginContribution,
+            _ => Self::SpoilerSafeChat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ReadingContextRequest {
+    pub document_id: String,
+    pub purpose: ContextPurpose,
+    #[serde(default)]
+    pub query: Option<String>,
+    pub max_spans: u16,
+    pub max_chars: u32,
+    #[serde(default)]
+    pub include_footnotes: bool,
+    #[serde(default)]
+    pub max_cursor: Option<ReadingCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct FencedSpan {
+    pub span_id: String,
+    pub document_id: String,
+    pub revision_id: String,
+    pub chapter_index: u32,
+    pub block_index: u32,
+    pub sentence_index: u32,
+    pub char_start: u32,
+    pub char_end: u32,
+    pub text: String,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
+    pub injection_flagged: bool,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FenceManifest {
+    pub schema_version: u32,
+    pub document_id: String,
+    pub revision_id: String,
+    pub anchor_state: AnchorState,
+    pub strictness: FenceStrictness,
+    pub cursor_chapter: u32,
+    pub cursor_block: u32,
+    pub cursor_sentence: u32,
+    pub cursor_char_limit: u32,
+    pub visible_chapters: u32,
+    pub total_chapters: u32,
+    pub visible_chars: u32,
+    pub total_chars: u32,
+    pub dropped_cross_fence_spans: u32,
+    pub footnote_chapters_included: Vec<u32>,
+    pub cursor_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+pub struct CitationAnchor {
+    pub document_id: String,
+    pub revision_id: String,
+    pub chapter_index: u32,
+    pub block_index: u32,
+    pub sentence_index: u32,
+    pub char_start: u32,
+    pub char_end: u32,
+    pub quote_sha256: String,
+    pub quote_prefix: String,
+}
+
+impl CitationAnchor {
+    pub fn bracket_tag(&self) -> String {
+        format!(
+            "[{}#{}:{}:{}]",
+            self.document_id, self.chapter_index, self.block_index, self.sentence_index
+        )
+    }
+
+    pub fn to_lumi_uri(&self) -> String {
+        format!(
+            "lumi://doc/{}?c={}&b={}&s={}",
+            self.document_id, self.chapter_index, self.block_index, self.sentence_index
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationState {
+    Verified,
+    Drifted,
+    OutOfFence,
+    Unresolvable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CitedStatement {
+    pub text: String,
+    pub anchors: Vec<CitationAnchor>,
+    pub state: CitationState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanScope {
+    Full,
+    Partial,
+}
+
+impl ScanScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "partial" => Self::Partial,
+            _ => Self::Full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FenceScanResult {
+    pub clean: bool,
+    pub scanned_chars: u32,
+    pub scope: ScanScope,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    LocalDeterministic,
+    Ollama,
+    OpenAiCompatible,
+    Anthropic,
+}
+
+impl AiProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalDeterministic => "local_deterministic",
+            Self::Ollama => "ollama",
+            Self::OpenAiCompatible => "open_ai_compatible",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "ollama" => Self::Ollama,
+            "open_ai_compatible" => Self::OpenAiCompatible,
+            "anthropic" => Self::Anthropic,
+            _ => Self::LocalDeterministic,
+        }
+    }
+
+    pub fn requires_egress_grant(self) -> bool {
+        matches!(self, Self::OpenAiCompatible | Self::Anthropic)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AiProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: AiProviderKind,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub allow_private_endpoint: bool,
+    pub enabled: bool,
+    pub has_secret: bool,
+    pub max_context_chars: u32,
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub backoff_until: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct UpsertAiProviderRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: AiProviderKind,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_context_chars: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressScopeKind {
+    Document,
+    Source,
+    Folder,
+    All,
+}
+
+impl EgressScopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Source => "source",
+            Self::Folder => "folder",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "document" => Self::Document,
+            "source" => Self::Source,
+            "folder" => Self::Folder,
+            _ => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AiEgressGrant {
+    pub grant_id: String,
+    pub provider_id: String,
+    pub scope_kind: EgressScopeKind,
+    pub scope_id: String,
+    pub allow_metadata: bool,
+    pub allow_body: bool,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct UpsertAiEgressGrantRequest {
+    pub provider_id: String,
+    pub scope_kind: EgressScopeKind,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    pub allow_metadata: bool,
+    pub allow_body: bool,
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentSummaryRequest {
+    pub document_id: String,
+    #[serde(default)]
+    pub target_sentences: Option<u16>,
+    #[serde(default)]
+    pub include_footnotes: bool,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub max_cursor: Option<ReadingCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentSummaryResponse {
+    pub document_id: String,
+    pub manifest: FenceManifest,
+    pub statements: Vec<CitedStatement>,
+    pub provider_id: String,
+    #[ts(type = "number")]
+    pub generated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentAskRequest {
+    pub document_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub include_footnotes: bool,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub max_cursor: Option<ReadingCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageRole {
+    System,
+    User,
+    Assistant,
+}
+
+impl AgentMessageRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "system" => Self::System,
+            "user" => Self::User,
+            _ => Self::Assistant,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentMessageView {
+    pub id: String,
+    pub thread_id: String,
+    pub role: AgentMessageRole,
+    pub content: String,
+    pub citations: Vec<CitationAnchor>,
+    pub statements: Vec<CitedStatement>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentThreadSummary {
+    pub id: String,
+    #[serde(default)]
+    pub document_id: Option<String>,
+    pub title: String,
+    pub purpose: ContextPurpose,
+    pub fence_fingerprint: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub message_count: u32,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentThreadDetail {
+    pub thread: AgentThreadSummary,
+    pub messages: Vec<AgentMessageView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentAskResponse {
+    pub thread: AgentThreadSummary,
+    pub answer: AgentMessageView,
+    pub manifest: FenceManifest,
+    #[ts(type = "number")]
+    pub matched_spans: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct CharacterConceptCard {
+    pub canonical_name: String,
+    pub entity_kind: KnowledgeEntityKind,
+    pub summary: String,
+    pub mentions: u32,
+    pub co_occurring_names: Vec<String>,
+    pub anchors: Vec<CitationAnchor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentCardsRequest {
+    pub document_id: String,
+    #[serde(default)]
+    pub max_cards: Option<u16>,
+    #[serde(default)]
+    pub include_footnotes: bool,
+    #[serde(default)]
+    pub max_cursor: Option<ReadingCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentCardsResponse {
+    pub document_id: String,
+    pub manifest: FenceManifest,
+    pub cards: Vec<CharacterConceptCard>,
+    #[ts(type = "number")]
+    pub proposals_created: usize,
+}
+
+// ==================== M4 Pillar 2: Knowledge Synthesis, Digests & Export ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeEntityKind {
+    Person,
+    Concept,
+    Term,
+    Place,
+    Work,
+    Org,
+}
+
+impl KnowledgeEntityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Concept => "concept",
+            Self::Term => "term",
+            Self::Place => "place",
+            Self::Work => "work",
+            Self::Org => "org",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "person" => Self::Person,
+            "term" => Self::Term,
+            "place" => Self::Place,
+            "work" => Self::Work,
+            "org" => Self::Org,
+            _ => Self::Concept,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeRelation {
+    RelatedTo,
+    CoOccursWith,
+    Cites,
+    DerivedFrom,
+    Contradicts,
+}
+
+impl KnowledgeRelation {
+    pub fn is_symmetric(self) -> bool {
+        matches!(self, Self::RelatedTo | Self::CoOccursWith)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RelatedTo => "related_to",
+            Self::CoOccursWith => "co_occurs_with",
+            Self::Cites => "cites",
+            Self::DerivedFrom => "derived_from",
+            Self::Contradicts => "contradicts",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "co_occurs_with" => Self::CoOccursWith,
+            "cites" => Self::Cites,
+            "derived_from" => Self::DerivedFrom,
+            "contradicts" => Self::Contradicts,
+            _ => Self::RelatedTo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SynthesisNoteKind {
+    Synthesis,
+    CharacterCard,
+    ThesisCard,
+    HighlightDigest,
+    DailyDigest,
+}
+
+impl SynthesisNoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Synthesis => "synthesis",
+            Self::CharacterCard => "character_card",
+            Self::ThesisCard => "thesis_card",
+            Self::HighlightDigest => "highlight_digest",
+            Self::DailyDigest => "daily_digest",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "character_card" => Self::CharacterCard,
+            "thesis_card" => Self::ThesisCard,
+            "highlight_digest" => Self::HighlightDigest,
+            "daily_digest" => Self::DailyDigest,
+            _ => Self::Synthesis,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentProvenance {
+    pub agent_id: String,
+    pub model_id: String,
+    pub fence_fingerprint: String,
+    #[ts(type = "number")]
+    pub generated_at: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub confirmed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct KnowledgeEntity {
+    pub id: String,
+    pub entity_kind: KnowledgeEntityKind,
+    pub canonical_name: String,
+    pub name_norm: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    #[ts(type = "number")]
+    pub updated_hlc: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct KnowledgeEdge {
+    pub id: String,
+    pub relation: KnowledgeRelation,
+    pub from_entity_id: String,
+    pub to_entity_id: String,
+    pub strength_milli: u32,
+    pub evidence: Vec<CitationAnchor>,
+    #[ts(type = "number")]
+    pub updated_hlc: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SynthesisNote {
+    pub id: String,
+    pub title: String,
+    pub note_kind: SynthesisNoteKind,
+    pub markdown: String,
+    pub entity_ids: Vec<String>,
+    pub anchors: Vec<CitationAnchor>,
+    #[serde(default)]
+    pub provenance: Option<AgentProvenance>,
+    #[ts(type = "number")]
+    pub updated_hlc: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProposalKind {
+    Entity,
+    Edge,
+    Note,
+}
+
+impl AgentProposalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Entity => "entity",
+            Self::Edge => "edge",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "edge" => Self::Edge,
+            "note" => Self::Note,
+            _ => Self::Entity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProposalState {
+    Draft,
+    NeedsConfirmation,
+    Confirmed,
+    Discarded,
+}
+
+impl AgentProposalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::NeedsConfirmation => "needs_confirmation",
+            Self::Confirmed => "confirmed",
+            Self::Discarded => "discarded",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "draft" => Self::Draft,
+            "confirmed" => Self::Confirmed,
+            "discarded" => Self::Discarded,
+            _ => Self::NeedsConfirmation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentProposal {
+    pub id: String,
+    pub proposal_kind: AgentProposalKind,
+    pub payload_json: String,
+    pub fence_fingerprint: String,
+    pub scan_scope: ScanScope,
+    pub state: AgentProposalState,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TopicClusterView {
+    pub cluster_id: String,
+    pub label: String,
+    pub entity_ids: Vec<String>,
+    pub cohesion: f64,
+    #[ts(type = "number")]
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct KnowledgeGraphSnapshot {
+    pub entities: Vec<KnowledgeEntity>,
+    pub edges: Vec<KnowledgeEdge>,
+    pub notes: Vec<SynthesisNote>,
+    pub clusters: Vec<TopicClusterView>,
+    pub proposals: Vec<AgentProposal>,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct ExtractKnowledgeRequest {
+    #[serde(default)]
+    pub document_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ExtractKnowledgeResponse {
+    #[ts(type = "number")]
+    pub evaluated_documents: usize,
+    #[ts(type = "number")]
+    pub fenced_spans_scanned: usize,
+    #[ts(type = "number")]
+    pub proposals_created: usize,
+    #[ts(type = "number")]
+    pub committed_entities: usize,
+    #[ts(type = "number")]
+    pub committed_edges: usize,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct MergeKnowledgeEntityRequest {
+    pub old_entity_id: String,
+    pub new_canonical_name: String,
+    #[serde(default)]
+    pub extra_aliases: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct DailyDigestRecord {
+    pub id: String,
+    pub digest_date: String,
+    pub title: String,
+    pub markdown: String,
+    pub statements: Vec<CitedStatement>,
+    #[ts(type = "number")]
+    pub unread_stream_count: usize,
+    #[ts(type = "number")]
+    pub fenced_book_count: usize,
+    #[ts(type = "number")]
+    pub due_vocab_count: usize,
+    #[ts(type = "number")]
+    pub generated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct GenerateDailyDigestRequest {
+    #[serde(default)]
+    pub digest_date: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTargetKind {
+    #[default]
+    ObsidianVault,
+    MarkdownDir,
+}
+
+impl ExportTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ObsidianVault => "obsidian_vault",
+            Self::MarkdownDir => "markdown_dir",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "markdown_dir" => Self::MarkdownDir,
+            _ => Self::ObsidianVault,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportConflictKind {
+    NotLumiOwned,
+    UserModified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ExportConflictRecord {
+    pub rel_path: String,
+    pub kind: ExportConflictKind,
+    #[serde(default)]
+    pub sidecar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ExportedMarkdownFile {
+    pub rel_path: String,
+    pub content: String,
+    pub content_sha256: String,
+    pub spoiler_risk: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct SynthesisExportRequest {
+    #[serde(default)]
+    pub format: ExportTargetKind,
+    #[serde(default)]
+    pub include_digests: bool,
+    #[serde(default)]
+    pub overwrite_conflicts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SynthesisExportBundle {
+    pub format: ExportTargetKind,
+    pub files: Vec<ExportedMarkdownFile>,
+    #[ts(type = "number")]
+    pub entity_count: usize,
+    #[ts(type = "number")]
+    pub note_count: usize,
+    #[ts(type = "number")]
+    pub digest_count: usize,
+    #[ts(type = "number")]
+    pub generated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct DirectoryExportReport {
+    pub root_path: String,
+    #[ts(type = "number")]
+    pub written_files: usize,
+    #[ts(type = "number")]
+    pub skipped_unchanged: usize,
+    #[ts(type = "number")]
+    pub preserved_user_sections: usize,
+    pub conflicts: Vec<ExportConflictRecord>,
+}
+
+// ==================== M4 Pillar 3: Zero-Privilege Capability-Gated Plugin Sandbox ====================
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRuntime {
+    #[default]
+    Declarative,
+    Wasm32,
+}
+
+impl PluginRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Declarative => "declarative",
+            Self::Wasm32 => "wasm32",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "wasm32" => Self::Wasm32,
+            _ => Self::Declarative,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginDomain {
+    Reader,
+    Synthesis,
+    Stream,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Capability {
+    ReadFencedContext {
+        max_spans: u16,
+    },
+    SaveAgentProposal,
+    ReadAnnotations,
+    ReadVocabCards,
+    EmitExport,
+    NetworkFetchAllowlisted {
+        hosts: Vec<String>,
+    },
+    SecretGet {
+        secret_key: String,
+    },
+    LlmInvoke {
+        provider_ids: Vec<String>,
+        max_tokens_per_call: u32,
+        max_calls_per_day: u32,
+    },
+    EmitDomainCommand {
+        ops: Vec<String>,
+    },
+}
+
+impl Capability {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::ReadFencedContext { .. } => "read_fenced_context",
+            Self::SaveAgentProposal => "save_agent_proposal",
+            Self::ReadAnnotations => "read_annotations",
+            Self::ReadVocabCards => "read_vocab_cards",
+            Self::EmitExport => "emit_export",
+            Self::NetworkFetchAllowlisted { .. } => "network_fetch_allowlisted",
+            Self::SecretGet { .. } => "secret_get",
+            Self::LlmInvoke { .. } => "llm_invoke",
+            Self::EmitDomainCommand { .. } => "emit_domain_command",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CapabilityRequest {
+    pub capability: Capability,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginGlossaryEntry {
+    pub canonical_name: String,
+    pub entity_kind: KnowledgeEntityKind,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginContribution {
+    ReaderPanel {
+        id: String,
+        title: String,
+        max_spans: u16,
+        template_body: String,
+    },
+    AgentPromptTool {
+        id: String,
+        name: String,
+        description: String,
+        max_spans: u16,
+        template_body: String,
+    },
+    NoteSection {
+        id: String,
+        heading: String,
+        template_body: String,
+    },
+    RulePreset {
+        id: String,
+        name: String,
+        rules: Vec<FilterRule>,
+    },
+    EntityGlossary {
+        id: String,
+        entries: Vec<PluginGlossaryEntry>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginServiceDescriptor {
+    pub id: String,
+    pub domain: PluginDomain,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginManifestV1 {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub domains: Vec<PluginDomain>,
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityRequest>,
+    #[serde(default)]
+    pub contributions: Vec<PluginContribution>,
+    #[serde(default)]
+    pub services: Vec<PluginServiceDescriptor>,
+    #[serde(default)]
+    pub entry_sha256: Option<String>,
+    pub min_core_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PluginRecord {
+    pub plugin_id: String,
+    pub manifest: PluginManifestV1,
+    pub manifest_sha256: String,
+    pub enabled: bool,
+    pub granted_capabilities: Vec<Capability>,
+    #[ts(type = "number")]
+    pub installed_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct InstallPluginRequest {
+    pub manifest: PluginManifestV1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct GrantPluginCapabilitiesRequest {
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct EvaluatePluginRequest {
+    #[serde(default)]
+    pub document_id: Option<String>,
+    #[serde(default)]
+    pub contribution_id: Option<String>,
+    #[serde(default)]
+    pub invoke_capability: Option<Capability>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct EvaluatePluginResponse {
+    pub plugin_id: String,
+    #[serde(default)]
+    pub contribution_id: Option<String>,
+    pub rendered_output: String,
+    #[serde(default)]
+    pub manifest: Option<FenceManifest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginAuditDecision {
+    Allow,
+    Deny,
+}
+
+impl PluginAuditDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "allow" => Self::Allow,
+            _ => Self::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PluginCapabilityAuditEntry {
+    pub id: String,
+    pub plugin_id: String,
+    pub capability: String,
+    pub decision: PluginAuditDecision,
+    pub reason: String,
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: i64,
 }

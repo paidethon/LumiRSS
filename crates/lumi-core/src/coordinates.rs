@@ -209,6 +209,52 @@ pub fn reanchor_quote_coordinates(
     Some((start_block, start_sentence, end_block, end_sentence))
 }
 
+/// Deterministically re-anchors `quote_text` onto normalized `plain_text` and `DocumentCoordinates`,
+/// returning `(start_block, start_sentence, end_block, end_sentence, char_start, char_end_exclusive)`
+/// where `char_end_exclusive = char_start + quote_chars` (0-based half-open `[char_start, char_end)`).
+pub fn reanchor_quote_exclusive(
+    plain_text: &str,
+    coords: &DocumentCoordinates,
+    quote_text: &str,
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let normalized_quote = normalize_plain_text(quote_text);
+    let needle = normalized_quote.trim();
+    if needle.is_empty() || plain_text.is_empty() {
+        return None;
+    }
+
+    let byte_start = plain_text.find(needle)?;
+    let start_char = plain_text[..byte_start].chars().count() as u32;
+    let quote_chars = needle.chars().count() as u32;
+    if quote_chars == 0 {
+        return None;
+    }
+    let end_char_exclusive = start_char.checked_add(quote_chars)?;
+    let end_char_inclusive = end_char_exclusive.saturating_sub(1);
+
+    let map_offset = |offsets: &[u32], target: u32| -> u32 {
+        if offsets.is_empty() {
+            return 0;
+        }
+        let pos = offsets.partition_point(|&off| off <= target);
+        pos.saturating_sub(1) as u32
+    };
+
+    let start_block = map_offset(&coords.block_offsets, start_char);
+    let start_sentence = map_offset(&coords.sentence_offsets, start_char);
+    let end_block = map_offset(&coords.block_offsets, end_char_inclusive);
+    let end_sentence = map_offset(&coords.sentence_offsets, end_char_inclusive);
+
+    Some((
+        start_block,
+        start_sentence,
+        end_block,
+        end_sentence,
+        start_char,
+        end_char_exclusive,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

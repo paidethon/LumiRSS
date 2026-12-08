@@ -5,6 +5,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use lumi_core::{
+    agent::{AiProviderService, FencedStoreView},
     blobs::{CasBlobStore, DEFAULT_ORPHAN_STAGING_TTL_MS},
     capture::list_site_catalog,
     dictionary,
@@ -16,25 +17,35 @@ use lumi_core::{
     library::import_library_file,
     mailbox,
     models::{
-        ApplyFilterRulesRequest, ApplyFilterRulesResponse, BlobObjectMeta, BlobUploadInitRequest,
-        BlobUploadSession, BootstrapStatus, CommitBatchRequest, CommitBatchResponse,
-        ConfigureE2eeRequest, ConfigureImapRequest, ConfigureSyncRequest, DictionaryLookupResponse,
+        AgentAskRequest, AgentAskResponse, AgentCardsRequest, AgentCardsResponse,
+        AgentSummaryRequest, AgentSummaryResponse, AgentThreadDetail, AgentThreadSummary,
+        AiEgressGrant, AiProviderConfig, ApplyFilterRulesRequest, ApplyFilterRulesResponse,
+        BlobObjectMeta, BlobUploadInitRequest, BlobUploadSession, BootstrapStatus,
+        CommitBatchRequest, CommitBatchResponse, ConfigureE2eeRequest, ConfigureImapRequest,
+        ConfigureSyncRequest, DailyDigestRecord, DictionaryLookupResponse, DirectoryExportReport,
         DocumentChapterView, DocumentStreamPage, DocumentStreamQuery, DocumentView,
-        E2eeStatusSnapshot, E2eeSyncReport, EventActor, ExtractDocumentRequest, FilterRule,
+        E2eeStatusSnapshot, E2eeSyncReport, EvaluatePluginRequest, EvaluatePluginResponse,
+        EventActor, ExtractDocumentRequest, ExtractKnowledgeRequest, ExtractKnowledgeResponse,
+        FenceSettings, FilterRule, GenerateDailyDigestRequest, GrantPluginCapabilitiesRequest,
         ImapMailboxConfig, ImapPullResponse, ImportDictionaryRequest, ImportDictionaryResponse,
-        ImportLibraryFileRequest, ImportLibraryFileResponse, OpmlExportResponse, OpmlImportRequest,
-        OpmlImportResponse, PreviewCaptureRequest, PreviewCaptureResponse, RebuildReport,
-        RefreshSourcesRequest, RefreshSourcesResponse, ReviewVocabCardRequest,
-        ReviewVocabCardResponse, RotateE2eePassphraseRequest, RuntimeHabitat, SearchHit,
-        SiteCatalogEntry, SiteDiscoverRequest, SiteDiscoverResponse, SubscribeCaptureRequest,
-        SubscribeSourceRequest, SubscribeSourceResponse, SyncStatusSnapshot,
-        TranslateBlocksRequest, TranslateBlocksResponse, TranslationProviderConfig,
-        UnlockE2eeRequest, UpsertTranslationProviderRequest, UserRole, UserSummary, VocabCard,
-        VocabStatsSnapshot, WorkspaceSnapshot, APP_VERSION, PROTOCOL_VERSION,
+        ImportLibraryFileRequest, ImportLibraryFileResponse, InstallPluginRequest,
+        KnowledgeGraphSnapshot, MergeKnowledgeEntityRequest, OpmlExportResponse, OpmlImportRequest,
+        OpmlImportResponse, PluginCapabilityAuditEntry, PluginRecord, PreviewCaptureRequest,
+        PreviewCaptureResponse, RebuildReport, RefreshSourcesRequest, RefreshSourcesResponse,
+        ReviewVocabCardRequest, ReviewVocabCardResponse, RotateE2eePassphraseRequest,
+        RuntimeHabitat, SearchHit, SiteCatalogEntry, SiteDiscoverRequest, SiteDiscoverResponse,
+        SubscribeCaptureRequest, SubscribeSourceRequest, SubscribeSourceResponse,
+        SyncStatusSnapshot, SynthesisExportBundle, SynthesisExportRequest, TranslateBlocksRequest,
+        TranslateBlocksResponse, TranslationProviderConfig, UnlockE2eeRequest,
+        UpdateFenceSettingsRequest, UpsertAiEgressGrantRequest, UpsertAiProviderRequest,
+        UpsertTranslationProviderRequest, UserRole, UserSummary, VocabCard, VocabStatsSnapshot,
+        WorkspaceSnapshot, APP_VERSION, PROTOCOL_VERSION,
     },
     net::{AllowlistPolicy, SsrfGuard},
+    plugin,
     secrets::SecretVault,
     sync::DesktopSyncCoordinator,
+    synthesis,
     translation::TranslationService,
     vocab, ErrorCode, LumiError, LumiResult, UserStore,
 };
@@ -57,6 +68,7 @@ pub struct DesktopStoreState {
     pub ingestor: Arc<IngestionCoordinator>,
     pub sync: Arc<DesktopSyncCoordinator>,
     pub translator: Arc<TranslationService>,
+    pub ai: Arc<AiProviderService>,
     pub e2ee: Arc<E2eeSyncCoordinator>,
     _shutdown_tx: watch::Sender<bool>,
 }
@@ -82,6 +94,7 @@ impl DesktopStoreState {
         let ingestor = IngestionCoordinator::new(ssrf_guard.clone(), FetchConfig::default())?;
         let sync = DesktopSyncCoordinator::new(Arc::clone(&store), Arc::clone(&vault), on_applied)?;
         let translator = Arc::new(TranslationService::new(ssrf_guard.clone()));
+        let ai = Arc::new(AiProviderService::new(ssrf_guard.clone()));
         let e2ee = Arc::new(E2eeSyncCoordinator::new(ssrf_guard.clone()));
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
@@ -93,6 +106,7 @@ impl DesktopStoreState {
             ingestor,
             sync,
             translator,
+            ai,
             e2ee,
             _shutdown_tx: shutdown_tx,
         })
@@ -789,6 +803,459 @@ async fn lumi_trigger_e2ee_sync(
     state.trigger_e2ee_sync().await.map_err(ipc_err)
 }
 
+// ==================== M4 Pillar 1: Hard Spoiler-Fence Reading Agent & AI ====================
+
+#[tauri::command]
+async fn lumi_get_fence_settings(
+    state: State<'_, DesktopStoreState>,
+) -> Result<FenceSettings, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).get_fence_settings())
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_update_fence_settings(
+    state: State<'_, DesktopStoreState>,
+    req: UpdateFenceSettingsRequest,
+) -> Result<FenceSettings, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).update_fence_settings(&req))
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_agent_summarize(
+    state: State<'_, DesktopStoreState>,
+    req: AgentSummaryRequest,
+) -> Result<AgentSummaryResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let ai = Arc::clone(&state.ai);
+    let vault = Arc::clone(&state.vault);
+    let view = FencedStoreView::new(&store);
+    synthesis::summarize_document(&view, &ai, &vault, true, &req)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_agent_cards(
+    state: State<'_, DesktopStoreState>,
+    req: AgentCardsRequest,
+) -> Result<AgentCardsResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::build_character_concept_cards(&view, &req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_agent_ask(
+    state: State<'_, DesktopStoreState>,
+    req: AgentAskRequest,
+) -> Result<AgentAskResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let ai = Arc::clone(&state.ai);
+    let vault = Arc::clone(&state.vault);
+    let view = FencedStoreView::new(&store);
+    synthesis::ask_reading_agent(&view, &ai, &vault, true, &req)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_list_agent_threads(
+    state: State<'_, DesktopStoreState>,
+    document_id: Option<String>,
+) -> Result<Vec<AgentThreadSummary>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let doc_id = document_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).list_agent_threads(doc_id.as_deref())
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_get_agent_thread(
+    state: State<'_, DesktopStoreState>,
+    thread_id: String,
+) -> Result<AgentThreadDetail, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store)
+            .get_agent_thread_detail(&thread_id)?
+            .ok_or_else(|| LumiError::new(ErrorCode::NotFound, "Agent thread not found"))
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_list_ai_providers(
+    state: State<'_, DesktopStoreState>,
+) -> Result<Vec<AiProviderConfig>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).list_ai_providers(&vault))
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_upsert_ai_provider(
+    state: State<'_, DesktopStoreState>,
+    req: UpsertAiProviderRequest,
+) -> Result<AiProviderConfig, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).upsert_ai_provider(&vault, true, &req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_delete_ai_provider(
+    state: State<'_, DesktopStoreState>,
+    provider_id: String,
+) -> Result<bool, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).delete_ai_provider(&vault, &provider_id)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_list_ai_egress_grants(
+    state: State<'_, DesktopStoreState>,
+) -> Result<Vec<AiEgressGrant>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).list_ai_egress_grants())
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_upsert_ai_egress_grant(
+    state: State<'_, DesktopStoreState>,
+    req: UpsertAiEgressGrantRequest,
+) -> Result<AiEgressGrant, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).upsert_ai_egress_grant(&req))
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_delete_ai_egress_grant(
+    state: State<'_, DesktopStoreState>,
+    grant_id: String,
+) -> Result<bool, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).delete_ai_egress_grant(&grant_id)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+// ==================== M4 Pillar 2: Knowledge Synthesis, Digests & Export ====================
+
+#[tauri::command]
+async fn lumi_get_knowledge_graph(
+    state: State<'_, DesktopStoreState>,
+) -> Result<KnowledgeGraphSnapshot, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::get_knowledge_graph(&view)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_extract_knowledge(
+    state: State<'_, DesktopStoreState>,
+    req: Option<ExtractKnowledgeRequest>,
+) -> Result<ExtractKnowledgeResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let sync = Arc::clone(&state.sync);
+    let request = req.unwrap_or_default();
+    let resp = tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::extract_knowledge(&view, &request)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)?;
+    if resp.committed_entities > 0 || resp.committed_edges > 0 {
+        sync.notify_local_mutation();
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn lumi_confirm_agent_proposal(
+    state: State<'_, DesktopStoreState>,
+    proposal_id: String,
+) -> Result<CommitBatchResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let sync = Arc::clone(&state.sync);
+    let resp = tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::confirm_agent_proposal(&view, &proposal_id)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)?;
+    if !resp.applied_events.is_empty() {
+        sync.notify_local_mutation();
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn lumi_discard_agent_proposal(
+    state: State<'_, DesktopStoreState>,
+    proposal_id: String,
+) -> Result<bool, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::discard_agent_proposal(&view, &proposal_id)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_merge_knowledge_entity(
+    state: State<'_, DesktopStoreState>,
+    req: MergeKnowledgeEntityRequest,
+) -> Result<CommitBatchResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let sync = Arc::clone(&state.sync);
+    let resp = tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::merge_knowledge_entity(&view, &req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)?;
+    sync.notify_local_mutation();
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn lumi_list_daily_digests(
+    state: State<'_, DesktopStoreState>,
+    limit: Option<usize>,
+) -> Result<Vec<DailyDigestRecord>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let lim = limit.unwrap_or(30).clamp(1, 365);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).list_daily_digests(lim))
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_generate_daily_digest(
+    state: State<'_, DesktopStoreState>,
+    req: Option<GenerateDailyDigestRequest>,
+) -> Result<DailyDigestRecord, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let ai = Arc::clone(&state.ai);
+    let vault = Arc::clone(&state.vault);
+    let request = req.unwrap_or_default();
+    let view = FencedStoreView::new(&store);
+    synthesis::generate_daily_digest(&view, &ai, &vault, true, &request)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_export_synthesis_bundle(
+    state: State<'_, DesktopStoreState>,
+    req: Option<SynthesisExportRequest>,
+) -> Result<SynthesisExportBundle, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let request = req.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::render_export_bundle(&view, &request)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_export_synthesis_zip(
+    state: State<'_, DesktopStoreState>,
+    req: Option<SynthesisExportRequest>,
+) -> Result<BlobReadPayload, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let request = req.unwrap_or_default();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::render_export_zip(&view, &request)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)?;
+    Ok(BlobReadPayload {
+        bytes_base64: BASE64_STANDARD.encode(&bytes),
+    })
+}
+
+#[tauri::command]
+async fn lumi_export_synthesis_directory(
+    state: State<'_, DesktopStoreState>,
+    root_path: String,
+    req: Option<SynthesisExportRequest>,
+) -> Result<DirectoryExportReport, ApiErrorPayload> {
+    let trimmed = root_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(ipc_err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Export root path must not be empty",
+        )));
+    }
+    let store = Arc::clone(&state.store);
+    let request = req.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        synthesis::export_to_directory(&view, Path::new(&trimmed), &request)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+// ==================== M4 Pillar 3: Zero-Privilege Plugin Sandbox ====================
+
+#[tauri::command]
+async fn lumi_list_plugins(
+    state: State<'_, DesktopStoreState>,
+) -> Result<Vec<PluginRecord>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || FencedStoreView::new(&store).list_plugin_records())
+        .await
+        .map_err(join_err)?
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_install_plugin(
+    state: State<'_, DesktopStoreState>,
+    req: InstallPluginRequest,
+) -> Result<PluginRecord, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let guard = state.ssrf_guard.clone();
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        plugin::install_plugin(&view, &guard, &req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_grant_plugin_capabilities(
+    state: State<'_, DesktopStoreState>,
+    plugin_id: String,
+    req: GrantPluginCapabilitiesRequest,
+) -> Result<PluginRecord, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        plugin::grant_plugin_capabilities(&view, &plugin_id, &req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_uninstall_plugin(
+    state: State<'_, DesktopStoreState>,
+    plugin_id: String,
+) -> Result<bool, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        plugin::uninstall_plugin(&view, &plugin_id)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_evaluate_plugin(
+    state: State<'_, DesktopStoreState>,
+    plugin_id: String,
+    req: Option<EvaluatePluginRequest>,
+) -> Result<EvaluatePluginResponse, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    let guard = state.ssrf_guard.clone();
+    let ai = Arc::clone(&state.ai);
+    let request = req.unwrap_or_default();
+    let view = FencedStoreView::new(&store);
+    plugin::evaluate_plugin(&view, &vault, &guard, &ai, true, &plugin_id, &request)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_list_plugin_audit(
+    state: State<'_, DesktopStoreState>,
+    plugin_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<PluginCapabilityAuditEntry>, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let pid = plugin_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let lim = limit.unwrap_or(100).clamp(1, 5000);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).list_plugin_audit(pid.as_deref(), lim)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -897,6 +1364,35 @@ pub fn run() {
             lumi_unlock_e2ee,
             lumi_rotate_e2ee_passphrase,
             lumi_trigger_e2ee_sync,
+            lumi_get_fence_settings,
+            lumi_update_fence_settings,
+            lumi_agent_summarize,
+            lumi_agent_cards,
+            lumi_agent_ask,
+            lumi_list_agent_threads,
+            lumi_get_agent_thread,
+            lumi_list_ai_providers,
+            lumi_upsert_ai_provider,
+            lumi_delete_ai_provider,
+            lumi_list_ai_egress_grants,
+            lumi_upsert_ai_egress_grant,
+            lumi_delete_ai_egress_grant,
+            lumi_get_knowledge_graph,
+            lumi_extract_knowledge,
+            lumi_confirm_agent_proposal,
+            lumi_discard_agent_proposal,
+            lumi_merge_knowledge_entity,
+            lumi_list_daily_digests,
+            lumi_generate_daily_digest,
+            lumi_export_synthesis_bundle,
+            lumi_export_synthesis_zip,
+            lumi_export_synthesis_directory,
+            lumi_list_plugins,
+            lumi_install_plugin,
+            lumi_grant_plugin_capabilities,
+            lumi_uninstall_plugin,
+            lumi_evaluate_plugin,
+            lumi_list_plugin_audit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LumiRSS Tauri application");

@@ -2240,7 +2240,11 @@ fn load_pending_outbox_rows(store: &UserStore) -> LumiResult<Vec<PendingOutboxRo
     })
 }
 
-fn next_outbox_pack_seq(store: &UserStore, my_peer_hmac_hex: &str) -> LumiResult<u64> {
+fn next_outbox_pack_seq(
+    store: &UserStore,
+    my_peer_hmac_hex: &str,
+    max_remote_own_seq: u64,
+) -> LumiResult<u64> {
     store.with_connection(|conn| {
         let max_outbox: Option<i64> =
             conn.query_row("SELECT MAX(pack_seq) FROM e2ee_outbox", [], |r| r.get(0))?;
@@ -2249,12 +2253,55 @@ fn next_outbox_pack_seq(store: &UserStore, my_peer_hmac_hex: &str) -> LumiResult
             params![my_peer_hmac_hex],
             |r| r.get(0),
         )?;
-        let max_seq = max_outbox.unwrap_or(0).max(max_recovered.unwrap_or(0));
+        let outbox_seq = u64::try_from(max_outbox.unwrap_or(0))
+            .map_err(|_| LumiError::new(ErrorCode::CryptoFailed, "Invalid E2EE outbox pack_seq"))?;
+        let recovered_seq = u64::try_from(max_recovered.unwrap_or(0)).map_err(|_| {
+            LumiError::new(ErrorCode::CryptoFailed, "Invalid E2EE processed pack_seq")
+        })?;
+        let max_seq = outbox_seq.max(recovered_seq).max(max_remote_own_seq);
         let next = max_seq.checked_add(1).ok_or_else(|| {
             LumiError::new(ErrorCode::CryptoFailed, "E2EE pack_seq integer overflow")
         })?;
-        u64::try_from(next)
-            .map_err(|_| LumiError::new(ErrorCode::CryptoFailed, "Invalid E2EE pack_seq"))
+        i64::try_from(next).map_err(|_| {
+            LumiError::new(
+                ErrorCode::CryptoFailed,
+                "E2EE pack_seq exceeds SQLite range",
+            )
+        })?;
+        Ok(next)
+    })
+}
+
+fn prune_covered_outbox_rows(
+    store: &UserStore,
+    my_peer_hmac_hex: &str,
+    covered_verified_head_seq: u64,
+) -> LumiResult<usize> {
+    if covered_verified_head_seq <= 1 {
+        return Ok(0);
+    }
+    let covered_i64 = i64::try_from(covered_verified_head_seq).map_err(|_| {
+        LumiError::new(
+            ErrorCode::CryptoFailed,
+            "E2EE pack_seq exceeds SQLite range",
+        )
+    })?;
+    let ts = now_ms();
+    store.with_immediate_tx(|tx| {
+        tx.execute(
+            "INSERT OR IGNORE INTO e2ee_processed_packs (
+                peer_hmac_hex, pack_seq, pack_id_hex, processed_at
+             )
+             SELECT ?1, pack_seq, pack_id_hex, ?2
+             FROM e2ee_outbox
+             WHERE uploaded = 1 AND pack_seq < ?3",
+            params![my_peer_hmac_hex, ts, covered_i64],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM e2ee_outbox WHERE uploaded = 1 AND pack_seq < ?1",
+            params![covered_i64],
+        )?;
+        Ok(deleted)
     })
 }
 
@@ -3460,8 +3507,10 @@ impl E2eeSyncCoordinator {
 
         // 3b. Recover own post-backup remote packs missing from local e2ee_outbox after a
         //     file-level SQLite backup restore (Gate 2 M-A). Runs before Step 4 so new post-restore
-        //     local events seal at max(outbox, recovered) + 1 without pack_seq collision.
+        //     local events seal at max(outbox, recovered, max_remote_own_seq) + 1 without pack_seq
+        //     collision even when remote history exceeds MAX_PACKS_PER_PEER_PER_SYNC (1,024).
         let mut max_remote_own_seq: u64 = 0;
+        let mut covered_verified_head_seq: u64 = 0;
         {
             let own_verified_head = match backend
                 .get_object(&format_peer_head_key(&my_peer_hmac))
@@ -3481,7 +3530,13 @@ impl E2eeSyncCoordinator {
                 extract_pack_entries_for_peer(&my_peer_hmac, &own_listed_packs)?;
             if let Some(head) = own_verified_head.as_ref().filter(|h| h.latest_pack_seq > 0) {
                 max_remote_own_seq = max_remote_own_seq.max(head.latest_pack_seq);
+                covered_verified_head_seq = covered_verified_head_seq.max(head.latest_pack_seq);
                 own_candidates.insert((head.latest_pack_seq, head.latest_pack_id_hex.clone()));
+            }
+            // Pre-scan highest remote own pack_seq across the entire BTreeSet BEFORE the
+            // per-sync MAX_PACKS_PER_PEER_PER_SYNC (1,024) recovery loop cap.
+            if let Some((highest_seq, _)) = own_candidates.last() {
+                max_remote_own_seq = max_remote_own_seq.max(*highest_seq);
             }
             if !own_candidates.is_empty() {
                 let own_outbox_ids = load_own_outbox_pack_ids(store)?;
@@ -3570,7 +3625,7 @@ impl E2eeSyncCoordinator {
 
             for (batch_payload, min_local_seq, max_local_seq) in batches {
                 let event_count = batch_payload.events.len();
-                let pack_seq = next_outbox_pack_seq(store, &my_peer_hmac)?;
+                let pack_seq = next_outbox_pack_seq(store, &my_peer_hmac, max_remote_own_seq)?;
                 let sealed = seal_lpk1_pack(
                     &keys,
                     &local_peer_id,
@@ -3607,6 +3662,11 @@ impl E2eeSyncCoordinator {
                     "application/json",
                 )
                 .await?;
+            covered_verified_head_seq = covered_verified_head_seq.max(latest_seq);
+        }
+
+        if covered_verified_head_seq > 1 {
+            let _ = prune_covered_outbox_rows(store, &my_peer_hmac, covered_verified_head_seq)?;
         }
 
         // 5. Upload local referenced ready CAS blobs (ciphertext dedup via head_object).
@@ -4734,6 +4794,305 @@ mod tests {
             .unwrap_err()
             .code(),
             ErrorCode::ValidationFailed
+        );
+    }
+
+    struct CountingPackBackend {
+        inner: Arc<crate::object_store::MemoryObjectStore>,
+        pack_get_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingPackBackend {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(crate::object_store::MemoryObjectStore::new()),
+                pack_get_count: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_pack_gets(&self) {
+            self.pack_get_count
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn pack_gets(&self) -> usize {
+            self.pack_get_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ObjectStoreBackend for CountingPackBackend {
+        fn kind(&self) -> E2eeBackendKind {
+            self.inner.kind()
+        }
+
+        fn get_object<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::object_store::BoxFuture<'a, LumiResult<Option<Vec<u8>>>> {
+            if key.contains("/packs/") {
+                self.pack_get_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_object(key)
+        }
+
+        fn put_object<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Vec<u8>,
+            content_type: &'a str,
+        ) -> crate::object_store::BoxFuture<'a, LumiResult<()>> {
+            self.inner.put_object(key, bytes, content_type)
+        }
+
+        fn put_object_if_absent<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Vec<u8>,
+            content_type: &'a str,
+        ) -> crate::object_store::BoxFuture<'a, LumiResult<bool>> {
+            self.inner.put_object_if_absent(key, bytes, content_type)
+        }
+
+        fn head_object<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::object_store::BoxFuture<'a, LumiResult<Option<RemoteObjectEntry>>> {
+            self.inner.head_object(key)
+        }
+
+        fn list_prefix<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> crate::object_store::BoxFuture<'a, LumiResult<Vec<RemoteObjectEntry>>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    async fn seed_fast_e2ee_fixture(
+        dir: &std::path::Path,
+        backend: Arc<dyn ObjectStoreBackend>,
+        peer_id: [u8; PEER_ID_LEN],
+    ) -> (
+        Arc<UserStore>,
+        Arc<CasBlobStore>,
+        Arc<SecretVault>,
+        [u8; VAULT_ID_LEN],
+        E2eeVaultKeys,
+        String,
+        E2eeSyncCoordinator,
+    ) {
+        let store = Arc::new(UserStore::open(dir.join("lumi.sqlite")).expect("open store"));
+        let cas = Arc::new(CasBlobStore::new(dir.join("blobs")).expect("open cas"));
+        let vault = Arc::new(SecretVault::new(dir.join("secrets.json")));
+        let vault_id = [0x33u8; VAULT_ID_LEN];
+        let vault_id_hex = hex::encode(vault_id);
+        let k_master = [0x66u8; MASTER_KEY_LEN];
+        let keys = E2eeVaultKeys::derive(vault_id, &k_master).expect("derive keys");
+        let manifest = VaultManifestV3 {
+            version: 3,
+            kdf: "argon2id".to_owned(),
+            m_kib: 65_536,
+            t_cost: 3,
+            p_cost: 4,
+            vault_id_hex: vault_id_hex.clone(),
+            wrap_generation: 1,
+            salt_b64: STANDARD.encode([0x11u8; VAULT_SALT_LEN]),
+            wrap_nonce_b64: STANDARD.encode([0x22u8; XNONCE_LEN]),
+            wrapped_master_key_b64: STANDARD.encode([0x44u8; MASTER_KEY_LEN + AEAD_TAG_LEN]),
+        };
+        backend
+            .put_object(
+                VAULT_MANIFEST_KEY,
+                serde_json::to_vec(&manifest).expect("serialize vault manifest"),
+                "application/json",
+            )
+            .await
+            .expect("upload vault manifest");
+        cache_master_key(&vault, &vault_id_hex, &k_master).expect("cache master key");
+
+        let epoch = store.store_epoch().expect("store epoch");
+        upsert_e2ee_config(
+            &store,
+            &E2eeConfigRow {
+                enabled: true,
+                backend: E2eeBackendKind::Memory,
+                endpoint_url: "memory://test".to_owned(),
+                bucket_or_root: "unit".to_owned(),
+                region: None,
+                allow_private_endpoint: true,
+                store_epoch: Some(epoch),
+                vault_id_hex: Some(vault_id_hex),
+                local_peer_id_hex: Some(hex::encode(peer_id)),
+                min_wrap_generation: 1,
+                last_pushed_local_seq: 0,
+                last_synced_at: None,
+                last_error: None,
+            },
+        )
+        .expect("upsert e2ee config");
+
+        let my_peer_hmac = compute_peer_hmac(&keys, &peer_id);
+        let coordinator = E2eeSyncCoordinator::with_backend_override(SsrfGuard::default(), backend);
+        (store, cas, vault, vault_id, keys, my_peer_hmac, coordinator)
+    }
+
+    #[tokio::test]
+    async fn deep_history_restore_over_1024_remote_own_packs_seals_at_1051_without_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(crate::object_store::MemoryObjectStore::new());
+        let peer_id = [0x71u8; PEER_ID_LEN];
+        let (store, cas, vault, vault_id, keys, my_peer_hmac, coordinator) =
+            seed_fast_e2ee_fixture(dir.path(), backend.clone(), peer_id).await;
+
+        // Seed 1,050 remote own packs with NO head.json to verify the full BTreeSet
+        // pre-scan runs before the MAX_PACKS_PER_PEER_PER_SYNC (1,024) recovery cap.
+        let total_remote: u64 = 1_050;
+        for seq in 1..=total_remote {
+            let ev = sample_event(seq as i64, &format!("ev-r-{seq}"), format!("b{seq}"));
+            let payload = E2eePackPayload {
+                events: vec![ev],
+                raw_commands: BTreeMap::new(),
+            };
+            let sealed = seal_lpk1_pack(&keys, &peer_id, seq, 1, &payload).expect("seal pack");
+            let key = format_pack_object_key(&my_peer_hmac, sealed.pack_seq, &sealed.pack_id);
+            backend
+                .put_object(&key, sealed.bytes, "application/octet-stream")
+                .await
+                .expect("put remote pack");
+        }
+
+        // Write a post-restore local event before syncing.
+        let local_cmd = sample_event(1, "ev-post-restore", "fresh local write".to_owned()).command;
+        store
+            .commit_events(EventActor::User, &[local_cmd])
+            .expect("commit post-restore local event");
+
+        let report = coordinator
+            .sync_now(Arc::clone(&store), Arc::clone(&cas), Arc::clone(&vault))
+            .await
+            .expect("sync after restore");
+        assert_eq!(report.pulled_packs, MAX_PACKS_PER_PEER_PER_SYNC);
+        assert_eq!(report.pushed_packs, 1);
+
+        let listed = backend
+            .list_prefix(&format!("peers/{my_peer_hmac}/packs/"))
+            .await
+            .expect("list packs");
+        let parsed = extract_pack_entries_for_peer(&my_peer_hmac, &listed).expect("parse packs");
+        assert_eq!(parsed.len(), (total_remote + 1) as usize);
+        let unique_seqs: BTreeSet<u64> = parsed.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            unique_seqs.len(),
+            (total_remote + 1) as usize,
+            "pack_seq collision detected across 1..=1051"
+        );
+        assert_eq!(unique_seqs.last().copied(), Some(1_051));
+
+        let head_raw = backend
+            .get_object(&format_peer_head_key(&my_peer_hmac))
+            .await
+            .expect("get head")
+            .expect("head uploaded");
+        let head =
+            verify_peer_head_manifest(&keys, &vault_id, &my_peer_hmac, &head_raw).expect("head");
+        assert_eq!(head.latest_pack_seq, 1_051);
+
+        let outbox_seqs: Vec<i64> = store
+            .with_connection(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT pack_seq FROM e2ee_outbox ORDER BY pack_seq ASC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .expect("read outbox");
+        assert_eq!(outbox_seqs, vec![1_051]);
+    }
+
+    #[tokio::test]
+    async fn head_covered_outbox_pruning_avoids_redundant_step3b_redownloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(CountingPackBackend::new());
+        let peer_id = [0x82u8; PEER_ID_LEN];
+        let (store, cas, vault, _vault_id, _keys, my_peer_hmac, coordinator) =
+            seed_fast_e2ee_fixture(dir.path(), backend.clone(), peer_id).await;
+
+        for i in 1..=4 {
+            let cmd = sample_event(i, &format!("ev-prune-{i}"), format!("body-{i}")).command;
+            store
+                .commit_events(EventActor::User, &[cmd])
+                .expect("commit local event");
+            let report = coordinator
+                .sync_now(Arc::clone(&store), Arc::clone(&cas), Arc::clone(&vault))
+                .await
+                .expect("sync pack");
+            assert_eq!(report.pushed_packs, 1);
+        }
+
+        // Packs 1..=3 are strictly below covered head.json seq=4 and must have been moved to
+        // e2ee_processed_packs and pruned from e2ee_outbox; pack 4 stays in e2ee_outbox.
+        let outbox_seqs: Vec<i64> = store
+            .with_connection(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT pack_seq FROM e2ee_outbox ORDER BY pack_seq ASC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .expect("query outbox");
+        assert_eq!(outbox_seqs, vec![4]);
+
+        let processed_seqs: Vec<i64> = store
+            .with_connection(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT pack_seq FROM e2ee_processed_packs
+                     WHERE peer_hmac_hex = ?1
+                     ORDER BY pack_seq ASC",
+                )?;
+                let rows = stmt.query_map(params![&my_peer_hmac], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .expect("query processed");
+        assert_eq!(processed_seqs, vec![1, 2, 3]);
+
+        // Un-uploaded rows (uploaded = 0) below covered_seq must NEVER be pruned.
+        store
+            .with_immediate_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO e2ee_outbox (
+                        pack_seq, pack_id_hex, min_local_seq, max_local_seq, sealed_bytes, uploaded, created_at
+                     ) VALUES (2, ?1, 2, 2, X'01', 0, 1)",
+                    params!["a".repeat(32)],
+                )?;
+                Ok(())
+            })
+            .expect("insert pending row");
+        assert_eq!(
+            prune_covered_outbox_rows(&store, &my_peer_hmac, 4).expect("prune with pending"),
+            0
+        );
+        store
+            .with_immediate_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM e2ee_outbox WHERE pack_seq = 2 AND uploaded = 0",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("cleanup pending row");
+
+        // Next sync_now must perform ZERO Step 3b pack GETs for pruned own packs 1..=3.
+        backend.reset_pack_gets();
+        let next_report = coordinator
+            .sync_now(Arc::clone(&store), Arc::clone(&cas), Arc::clone(&vault))
+            .await
+            .expect("idle sync after pruning");
+        assert_eq!(next_report.pulled_packs, 0);
+        assert_eq!(next_report.pushed_packs, 0);
+        assert_eq!(
+            backend.pack_gets(),
+            0,
+            "pruned own packs must not trigger redundant Step 3b re-downloads"
         );
     }
 }

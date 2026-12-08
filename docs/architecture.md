@@ -43,12 +43,20 @@
                          │  • CasBlobStore · LibraryParsers    │
                          │  • NewsletterMailbox · Translation  │
                          │  • Dictionary · FSRS-5 Vocab · E2EE │
+                         │  • ReadingAgent (FencedStoreView +  │
+                         │    Φ(C) fence · OutputFenceGuard)   │
+                         │  • Synthesis (entities · edges ·    │
+                         │    notes · digests · ObsidianExport)│
+                         │  • PluginSandbox (ManifestV1 ·      │
+                         │    CapabilityBroker · declarative)  │
                          └─────────────────────────────────────┘
                                            ▲
                          ┌─────────────────┴───────────────────┐
                          │      crates/lumi-cli (headless)      │
                          │  discover · preview-capture · rules  │
                          │  library · dictionary · vocab · e2ee │
+                         │  agent ask · synthesis export        │
+                         │  plugins list · plugin invoke        │
                          └─────────────────────────────────────┘
 ```
 
@@ -66,6 +74,9 @@
 | Translation | `GET/POST …/translation/providers`, `DELETE …/translation/providers/{id}`, `POST …/translation/blocks` | matching invokes | `translate` |
 | Dictionary & Vocab | `GET …/dictionary/lookup`, `POST …/dictionary/import`, `GET …/vocab/cards`, `GET …/vocab/stats`, `POST …/vocab/review` | matching invokes | `dictionary lookup`, `dictionary import`, `vocab stats`, `vocab list`, `vocab add`, `vocab review` |
 | E2EE sync | `GET …/e2ee/status`, `POST …/e2ee/configure`, `…/e2ee/unlock`, `…/e2ee/rotate-passphrase`, `…/e2ee/sync` | matching invokes | `e2ee status`, `e2ee init`, `e2ee unlock`, `e2ee rotate-passphrase`, `e2ee sync` |
+| Reading Agent | `GET …/agent/context`, `POST …/agent/threads`, `GET …/agent/threads/{thread_id}`, `POST …/agent/threads/{thread_id}/messages`, `POST …/agent/proposals/{proposal_id}/confirm`, `GET/POST …/ai/providers`, `DELETE …/ai/providers/{provider_id}`, `GET/POST …/ai/egress-grants` | matching invokes | `agent ask` |
+| Synthesis & digests | `GET …/synthesis/entities`, `…/synthesis/graph`, `…/synthesis/notes`, `POST …/synthesis/notes/merge-entity`, `GET …/synthesis/digests`, `POST …/synthesis/digests/run`, `POST …/synthesis/export`, `POST …/synthesis/export-zip` | matching invokes | `synthesis export` |
+| Plugin sandbox | `GET …/plugins`, `POST …/plugins/install`, `POST …/plugins/{plugin_id}/grants`, `POST …/plugins/{plugin_id}/invoke`, `GET …/plugins/{plugin_id}/audit` | matching invokes | `plugins list`, `plugin invoke` |
 
 ## 2. Data & Isolation Model
 
@@ -80,7 +91,7 @@
 
 **Deterministic domain projections** (100% rebuildable via `rebuild_projections()` from `domain_events` only):
 
-`sources`, `subscriptions`, `documents`, `document_states`, `document_coordinates`, `document_view_overrides`, `annotations`, `source_capture_rules`, `filter_rules`, `deleted_tombstones`, `documents_fts`, `library_document_meta`, `document_chapters`, `document_chapter_parts`, `vocab_cards`, `vocab_reviews`
+`sources`, `subscriptions`, `documents`, `document_states`, `document_coordinates`, `document_view_overrides`, `annotations`, `source_capture_rules`, `filter_rules`, `deleted_tombstones`, `documents_fts`, `library_document_meta`, `document_chapters`, `document_chapter_parts`, `vocab_cards`, `vocab_reviews`, `knowledge_entities`, `knowledge_edges`, `synthesis_notes`, `synthesis_note_anchors`
 
 `source_capture_rules` and `document_view_overrides` intentionally carry **no foreign keys** to `sources` / `documents` so out-of-order multi-peer sync and tombstone replay tolerate missing parent rows without aborting `apply_event`.
 
@@ -95,6 +106,13 @@
 | `translation_providers`, `translation_provider_runtime` | BYOK provider config (never the API key) and per-provider failure/backoff/latency runtime state |
 | `dictionary_entries` | Imported dictionary corpus (`TSV` / ECDICT `CSV` / `JSON`); the built-in core dictionary is compiled in |
 | `e2ee_config`, `e2ee_peers`, `e2ee_processed_packs`, `e2ee_outbox`, `e2ee_synced_blobs` | Vault config/`store_epoch`/cursors, known peers, echo-suppression ledger, write-ahead sealed pack outbox, synced-blob ledger |
+| `retrieval_spans`, `spans_fts`, `chapter_anchor_refs`, `chapter_fragment_offsets`, `retrieval_index_state` | Revision-bound sentence-span index (`char_start`/`char_end` strictly exclusive) backing the spoiler fence; materialized per `revision_id` + `content_sha256` by `ensure_document_index_fresh`, never re-derived from `domain_events` |
+| `fence_settings`, `fence_watermarks` | Per-store `FenceStrictness`, footnote/media inclusion policy and the local monotonic watermark that keeps fence policy **out of** the synced event stream |
+| `agent_threads`, `agent_messages`, `agent_proposals` | Agent conversation log and pending proposal drafts; a confirmed proposal commits as `EventActor::User` domain events |
+| `ai_providers`, `ai_provider_runtime`, `ai_egress_grants`, `ai_egress_log` | BYOK provider config (never the key), per-provider failure/backoff/latency, explicit per-purpose egress grants, and the append-only egress ledger |
+| `daily_digests`, `cluster_runs`, `topic_clusters`, `entity_mentions` | Scheduled digest snapshots, clustering run cursors, cluster membership and mention offsets — regenerable, never authoritative over `knowledge_*` projections |
+| `export_targets`, `export_state` | Obsidian/Markdown export destinations plus the managed-block `sha256` ledger that makes re-export idempotent |
+| `plugin_manifests`, `plugin_grants`, `plugin_capability_audit` | Installed `PluginManifestV1` rows, granted capability sets, and the FIFO-capped (`≤5,000`/plugin) `allow`/`deny` audit ledger |
 
 `sources` (feed/site metadata) and `subscriptions` (folder, `view_mode`, mute/pause) remain strictly decoupled.
 
@@ -237,9 +255,9 @@ The file vault is now an authenticated envelope, not a JSON map: `XChaCha20-Poly
 - **Fork detection & echo suppression**: `e2ee_config.store_epoch` identifies the store generation; a change rotates `local_peer_id` automatically (`ensure_epoch_and_local_peer`), so a wiped/recreated remote store forks cleanly instead of corrupting cursors. `e2ee_processed_packs (peer_hmac_hex, pack_seq, pack_id_hex)` suppresses echo re-application of packs this peer authored or already applied; `e2ee_synced_blobs` avoids re-pushing already-uploaded `LBLOB1` objects.
 - Backends are `web_dav`, `s3` and an in-memory test backend behind `build_object_store_backend`; private endpoints require explicit opt-in, and a per-tenant async mutex serializes `sync_now` per vault.
 
-## 8. M3 Projection vs Operational Table Split
+## 8. M3 & M4 Projection vs Operational Table Split
 
-`rebuild_projections()` deletes and replays the projection set from `domain_events` only, then prunes orphaned `source_fetch_states`. Anything an offline peer, cache or the crypto layer must not re-derive from the event stream is **retained**.
+`rebuild_projections()` deletes and replays the projection set from `domain_events` only, then prunes orphaned `source_fetch_states` and orphaned `retrieval_spans` of deleted documents. Anything an offline peer, cache, index or the crypto layer must not re-derive from the event stream is **retained**.
 
 | Rebuilt from `domain_events` (projection) | Retained across `rebuild_projections()` (operational) |
 | :--- | :--- |
@@ -247,5 +265,78 @@ The file vault is now an authenticated envelope, not a JSON map: `XChaCha20-Poly
 | `library_document_meta`, `document_chapters`, `document_chapter_parts` | `blob_objects`, `blob_upload_sessions` |
 | `vocab_cards`, `vocab_reviews` | `translation_blocks`, `translation_jobs`, `translation_providers`, `translation_provider_runtime`, `dictionary_entries` |
 | `document_extracted_contents`, `document_library_promotions` | `e2ee_config`, `e2ee_peers`, `e2ee_processed_packs`, `e2ee_outbox`, `e2ee_synced_blobs` |
+| `knowledge_entities`, `knowledge_edges` | `retrieval_spans`, `spans_fts`, `chapter_anchor_refs`, `chapter_fragment_offsets`, `retrieval_index_state`, `fence_settings`, `fence_watermarks` |
+| `synthesis_notes`, `synthesis_note_anchors` | `agent_threads`, `agent_messages`, `agent_proposals`, `ai_providers`, `ai_provider_runtime`, `ai_egress_grants`, `ai_egress_log` |
+| (no projection counterpart) | `daily_digests`, `cluster_runs`, `topic_clusters`, `entity_mentions`, `export_targets`, `export_state`, `plugin_manifests`, `plugin_grants`, `plugin_capability_audit` |
 
-Rationale: CAS bytes, HTTP validators, upload cursors, provider credentials/backoff, the translation cache and the E2EE vault/outbox are **not** functions of the event log — replaying them would either be impossible (sealed outbox bytes, nonce discipline) or would silently discard state the network already observed. Everything the user can observe as reading state, chapter text, or vocabulary progress *is* a function of the event log and stays 100% deterministically rebuildable.
+Rationale: CAS bytes, HTTP validators, upload cursors, provider credentials/backoff, the translation cache, the E2EE vault/outbox, the retrieval/fence index, agent conversations, egress grants, digests, export ledgers and plugin capability audit are **not** functions of the event log — replaying them would either be impossible (sealed outbox bytes, nonce discipline, materialized spans) or would silently discard state the network already observed. Everything the user can observe as reading state, chapter text, vocabulary progress, knowledge-graph curation or a synthesis note *is* a function of the event log and stays 100% deterministically rebuildable (`projection_schema_version = 4` auto-rebuilds M3 stores that contain M4 events).
+
+## 9. M4 Pillar 1 — Hard Spoiler-Fence Reading Agent
+
+Everything the agent may *read* comes from one revision-bound window; everything it may *say* is re-checked against that same window before a single byte leaves the process.
+
+### 9.1 `FencedStoreView` and the Φ(C) window
+
+`crates/lumi-core/src/agent/raw_access.rs` is the **only** module allowed to hold `&UserStore` / `rusqlite::Connection`; it exposes `FencedStoreView<'a>` (private field) and `assemble_reading_context`, so every prompt, summary, digest and plugin call is assembled from an already-fenced context instead of ad-hoc SQL.
+
+- **Revision-bound `ReadingCursor`**: `ReadingCursor.revision_id` is client-originated and **never** server-populated. For a multi-chapter `library_item` (`library_document_meta` present), local `commit_events` rejects a missing `revision_id` with `ErrorCode::ValidationFailed` (400) and a stale one with `ErrorCode::Conflict` (409, client reloads) — a browser tab opened before a 70 → 35 chapter re-import can never stamp the new revision onto old chapter numbering. Legacy M3 `None` cursors (persisted rows and remote sync/E2EE events) are accepted only while `(cursor_hlc, cursor_event_id) >= (meta.updated_hlc, meta.updated_event_id)`.
+- **`FenceAnchor::resolve` fails closed per whole document**: `ensure_document_index_fresh` synchronously materializes `retrieval_spans`, `spans_fts`, `chapter_anchor_refs` and `chapter_fragment_offsets` for the active `revision_id`, then any invalid cursor / revision / chapter (nonlinear, unmaterialized, out of range) / `(block_index, sentence_index)` collapses the window to `zero_visible` — `anchor_enabled = false`, `cursor_chapter = 0`, `cursor_char_limit = 0`, `ref_footnote_chapters = []`, i.e. **0 chapters visible** rather than "best effort".
+- **Φ(C) block-clamped sentence slicing**: the visible prefix ends at the cursor sentence, clamped inside its block, so no unread intra-chapter suffix is ever addressable. All span and citation `char_end` offsets are strictly exclusive (`reanchor_quote_exclusive`).
+- **1-hop `Ref(C)` footnotes**: only nonlinear chapters reachable from `chapter_anchor_refs` by an anchor strictly before `c*` (or inside `c*` at `anchor_char_offset < Φ(C)`) enter the window — monotonic, with no footnote-to-footnote chains.
+- **Intra-chapter TOC gating**: `TocEntry`s in `c*` are hidden when their `block_index` offset or resolved `#fragment` offset is `>= Φ(C)`; an unresolvable `#fragment` is hidden, never guessed.
+- **Out-of-fence user data is omitted entirely**: annotations and book-linked `VocabCard`s (including `word`, `normalized_lemma`, `context_sentence`) beyond the fence never appear in any context, summary, digest or export.
+- **Cross-document caps**: `DailyDigest` (≤20 unread stream items, ≤10 books, ≤30 in-fence due cards, ≤240 spans / 64 KiB) and extraction/clustering (≤50 docs, ≤1,000 spans / 256 KiB, ≤2,000 entities).
+
+### 9.2 Prompt wrapping, buffered delivery & `OutputFenceGuard`
+
+- **`<source trusted="false">` isolation**: external spans, titles and entities are stripped of control/zero-width/bidi scalars, screened for NFKC-folded forged tags (`＜／source＞`, `<system>`, `<reading_cursor>`) and injection phrases (`injection_flagged="true"`), XML-escaped (`& < > " '`), then wrapped in `<source trusted="false" doc_id="…" coord="c:b:s">…</source>`, so the model never sees an unescaped delimiter it could be tricked into closing.
+- **Buffer-then-deliver**: the full response is buffered and must pass `OutputFenceGuard` **and** `verify_citations` before persistence and before any byte reaches HTTP, IPC or CLI; a hit returns `ErrorCode::SpoilerFenceViolation` (422) with zero leaked bytes.
+- **Two-tier, high-specificity guard**: with `V = VisibleText(C) ∪ UserQuery(q)` subtracted from *both* tiers, Tier 1 flags whole-token distinctive unread entities (Latin TitleCase/ALLCAPS/mixed alphanumeric-hyphen; CJK `HiddenTitles`, `《…》`/`「…」`/`『…』`, attribution prefixes such as `凶手是`/`真凶是`) and Tier 2 flags verbatim unread phrase shingles (6-token, or 4-token-with-one-non-common Latin windows; 8-CJK-character windows). `COMMON_ENGLISH_LEXICON` (~2,000) and `COMMON_CJK_LEXICON` (~1,500) suppress ordinary vocabulary, and canary detection requires an ASCII letter **and** a digit **and** a hyphen, so `mother-in-law`, `self-confidence` and `2024-01-01` never trip while `LUMI-CANARY-7Q4XK2M9ZP4T` does.
+- **Citations**: answers carry `[doc_id#c:b:s]` citations that `verify_citations` resolves back through the same fence, so an unsupported claim fails the gate instead of shipping.
+
+### 9.3 Engines
+
+- **`LocalDeterministic` (default, zero network)**: on-device `TF-IDF + TextRank` extractive summarization over in-fence spans only, with zero pre-training priors.
+- **BYOK / local Ollama (opt-in)**: `ai_egress_grants` must explicitly grant the purpose; every call is `redirect::Policy::none()` under `SsrfGuard` (private endpoints only for an explicitly opted-in Ollama), keys live in `SecretVault`, and errors are key-redacted. Cloud models' pre-training knowledge of famous public-domain books is mitigated by system refusal directives plus the same buffered `OutputFenceGuard`.
+- **Static enforcement**: `pnpm lint:agent-fence` (`scripts/check_agent_fence.mjs`) fails the build if `agent/**`, `synthesis/**` or `plugin/**` outside `agent/raw_access.rs` touches `UserStore`, `rusqlite`, `Connection`, `Transaction`, `.conn`, `with_connection`, `with_immediate_tx`, `documents_fts`, `document_chapters`, `document_chapter_parts`, `document_extracted_contents`, `library_document_meta`, `toc_json`, `translation_blocks`, `retrieval_spans`, `spans_fts`, `chapter_anchor_refs`, `chapter_fragment_offsets`, `annotations`, `vocab_cards`, `FROM documents`, `plain_text`, `content_html`, `quote_text`, `note_text` or `context_sentence`.
+
+## 10. M4 Pillar 2 — Event-Sourced Knowledge Synthesis, Daily Digests & Obsidian Export
+
+### 10.1 Content-addressed knowledge graph
+
+- `KnowledgeEntity` ids are content-addressed (`ke_<uuidv8>` from `deterministic_knowledge_entity_id(kind, name_norm)`) and `KnowledgeEdge` ids from `deterministic_knowledge_edge_id(relation, canonical_from, canonical_to)`, so two peers that observe the same entity converge on one row instead of duplicating it; local origination also requires `name_norm == normalize_entity_name(canonical_name)`.
+- **Stateless validation on every write** (`validate_command_stateless_and_actor`): non-empty ids, `strength_milli <= 1000`, `from != to`, finite FSRS floats, deterministic ids re-derived from the stored bytes, ≤256 KiB per command.
+- **Per-actor matrix**: `User` / `Sync` may issue any valid command; `Scheduler` is limited to ingest/library/view-mode plus cursor-free `SetDocumentState`; `Agent` may **only** `UpsertKnowledgeEntity` / `UpsertKnowledgeEdge`, and on `apply_event` it only fills an empty `description` and merges aliases so user-curated text is never clobbered — every UI/API confirmation commits as `EventActor::User`; `Plugin` is `Forbidden` for all commands.
+- **Forward tolerance on sync**: a remote event carrying an unknown future actor (or `DomainCommand::Unknown`) is stored inertly in `domain_events` without escalating to `User` and without projection mutation, so an older peer never permanently forks the log.
+- **Tombstone gating & atomic merge**: `UpsertKnowledgeEntity` / `UpsertKnowledgeEdge` / `SaveSynthesisNote` are gated on `deleted_tombstones` by `(hlc_ts, event_id)` and clear superseded tombstones, so a stale concurrent upsert cannot resurrect a merged `old_id`; read-time graph and export queries additionally join against `knowledge_entities` so a peer's dangling edges are filtered out. `merge_knowledge_entity` emits one atomic `EventActor::User` batch (upsert survivor → re-point edges/notes → delete `old_id`).
+
+### 10.2 Scheduled citation-linked daily digests
+
+`daily_digests` snapshots are produced by the same 24/7 scheduler that polls feeds, over a per-tenant `FencedStoreView` window: ≤20 unread stream items, ≤10 books and ≤30 in-fence due vocabulary cards (≤240 spans / 64 KiB), each item carrying its `[doc_id#c:b:s]` citation. Digest generation is read-only with respect to domain state — it never marks anything read, never advances a `ReadingCursor` and never writes `domain_events`.
+
+### 10.3 Idempotent managed-block Obsidian / Markdown export
+
+`POST /api/v1/synthesis/export` (single note) and `POST /api/v1/synthesis/export-zip` (whole vault) render Markdown with YAML frontmatter merged from user properties, and write only inside `<!-- LUMI:MANAGED:BEGIN sha256=… -->` … `<!-- LUMI:MANAGED:END -->` managed blocks, so a re-export replaces exactly the Lumi-owned region and preserves hand-written user sections. `export_state` records the managed-block `sha256` per `(target, note)`, filenames are Windows-sanitized, and every exported span is re-checked against the fence (per-document cloud egress filtering) before it is written.
+
+## 11. M4 Pillar 3 & 4 — Zero-Privilege Plugin Sandbox & Carry-Over Hardening
+
+### 11.1 `PluginManifestV1` — `Domains / Contributions / Services`
+
+`plugin_id` matches `^[a-z0-9]([a-z0-9_-]{0,62})$` and is **dot-free** (no path or namespace traversal), and a manifest declares exactly three surfaces — `Domains` (which document/reading domains it may observe), `Contributions` (declarative UI/agent surfaces it adds) and `Services` (declarative operations it offers) — with `capabilities: []` as the **zero-privilege default**. Installed manifests live in the operational `plugin_manifests` table; M4 ships no bytecode, no ambient filesystem and no ambient network.
+
+### 11.2 `CapabilityBroker`
+
+- Every capability call is brokered over `&FencedStoreView<'_>`, so a plugin observes the same spoiler-fenced window as the agent — never `documents_fts`, never unread text.
+- Secrets are namespaced `plugin/<plugin_id>/secret/<secret_key>` in `SecretVault` and are unreadable across plugins.
+- `NetworkFetchAllowlisted` runs per-request `PublicOnly` zero-redirect fetches; `LlmInvoke` requires an `ai_egress_grants` row and its output passes the buffered `OutputFenceGuard`.
+- Ungranted capabilities return `ErrorCode::Forbidden` (403) by default, and every `allow` / `deny` decision is appended to `plugin_capability_audit` with a FIFO cap of `≤5,000` per plugin, so audit writes can neither deadlock nor grow unbounded.
+
+### 11.3 M3 carry-over hardening
+
+| Area | Fix |
+| :--- | :--- |
+| E2EE deep history | `own_candidates` max `pack_seq` is pre-scanned before the `MAX_PACKS_PER_PEER_PER_SYNC (1,024)` break and fed into `next_outbox_pack_seq`; `e2ee_processed_packs` is transferred atomically *before* `head.json`-covered `e2ee_outbox` rows are pruned |
+| Tenant resource pressure | `lumid` per-tenant semaphores (`heavy_parse_semaphore = 2`, `blob_stream_semaphore = 4`) ahead of the global (`4` / `16`), `5s` acquire timeout → `429 RateLimited`, `15s` chunk read timeout and a `120s` total blob stream lease |
+| Auth rate limiting | `into_make_service_with_connect_info::<SocketAddr>()` plus `LUMID_TRUSTED_PROXIES`-gated `X-Forwarded-For`, IPv4 `/32` & IPv6 `/64` `client_bucket_key`, a fixed `[Mutex<TokenBucket>; 4096]` striped array hashed with a per-boot secret applied before `argon2_semaphore` on **all four** unauthenticated routes (`setup`, `login`, `activate`, `register`), and an authenticated `[Mutex<TokenBucket>; 1024]` per-user bucket on the three passphrase routes |
+| Invite / registration TOCTOU | `activate_invite` and `register_public` keep the pre-Argon2 read check purely as a DoS fast-reject and re-verify inside the post-hash `BEGIN IMMEDIATE` write transaction (`UPDATE … WHERE used_by IS NULL AND expires_at > ?2` requiring `rows_affected == 1`), so a concurrent redeem during hashing cannot double-spend an invite |
+| Privilege regression | a real-`build_router` test (no `backend_override`) asserts Admin → Member demotion returns `403 Forbidden` on `/e2ee/unlock`, `/e2ee/rotate-passphrase` and `/e2ee/sync` |

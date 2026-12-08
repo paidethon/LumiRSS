@@ -20,6 +20,7 @@ pub enum ErrorCode {
     FetchFailed,
     ParseFailed,
     CryptoFailed,
+    SpoilerFenceViolation,
     QuotaExceeded,
     RateLimited,
     UpgradeRequired,

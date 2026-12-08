@@ -3,6 +3,8 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type {
   BilingualDisplayMode,
   BootstrapStatus,
+  CitationAnchor,
+  DocumentChapterView,
   DocumentCoordinates,
   DocumentView,
   LibraryDocumentMeta,
@@ -10,6 +12,7 @@ import type {
   MediaAttachment,
   OpmlExportResponse,
   OpmlImportResponse,
+  ReadingCursor,
   RefreshSourcesRequest,
   StreamCursor,
   RefreshSourcesResponse,
@@ -37,7 +40,10 @@ import { BookshelfModal } from "./views/BookshelfModal";
 import { DiscoveryCaptureModal, type AddSourceTab } from "./views/DiscoveryCaptureModal";
 import { E2eeVaultModal } from "./views/E2eeVaultModal";
 import { FilterRulesModal } from "./views/FilterRulesModal";
+import { KnowledgeSynthesisModal } from "./views/KnowledgeSynthesisModal";
 import { MultiModalStreamPane, ReaderMediaActions } from "./views/MultiModalStreamPane";
+import { PluginSandboxModal } from "./views/PluginSandboxModal";
+import { ReadingAgentDrawer } from "./views/ReadingAgentDrawer";
 import { VocabDeckModal, type VocabJumpTarget } from "./views/VocabDeckModal";
 import {
   STREAM_PAGE_LIMIT,
@@ -299,6 +305,9 @@ function WorkspaceShell({
   const [bookshelfOpen, setBookshelfOpen] = useState(false);
   const [vocabOpen, setVocabOpen] = useState(false);
   const [e2eeOpen, setE2eeOpen] = useState(false);
+  const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
+  const [synthesisOpen, setSynthesisOpen] = useState(false);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
   const [activeChapterIndex, setActiveChapterIndex] = useState(0);
   const [focusedBlockIndex, setFocusedBlockIndex] = useState<number | null>(null);
   const [jumpIndicator, setJumpIndicator] = useState<VocabJumpTarget | null>(null);
@@ -749,11 +758,24 @@ function WorkspaceShell({
     displayedIsNonlinear,
   ]);
 
+  const activeRevisionRef = useRef<{ docId: string | null; revisionId: string | null }>({
+    docId: null,
+    revisionId: null,
+  });
+  activeRevisionRef.current = {
+    docId: activeDoc?.id ?? null,
+    revisionId: activeLibraryMeta?.revision_id ?? null,
+  };
+
   const commitDocumentEvents = commitMutation.mutate;
   const saveMediaProgress = useCallback(
     (positionMs: number, durationMs: number) => {
       const media = activeMediaRef.current;
       if (!media) return;
+      const revisionId =
+        activeRevisionRef.current.docId === media.documentId
+          ? activeRevisionRef.current.revisionId
+          : null;
       commitDocumentEvents([
         {
           op: "set_document_state",
@@ -762,7 +784,10 @@ function WorkspaceShell({
           is_starred: null,
           read_later: null,
           progress_observed_at: Date.now(),
-          cursor: mediaProgressCursor(positionMs, durationMs),
+          cursor: {
+            ...mediaProgressCursor(positionMs, durationMs),
+            revision_id: revisionId,
+          },
         },
       ]);
     },
@@ -777,6 +802,7 @@ function WorkspaceShell({
     void queryClient.invalidateQueries({ queryKey: ["filter-rules"] });
     void queryClient.invalidateQueries({ queryKey: ["vocab-cards"] });
     void queryClient.invalidateQueries({ queryKey: ["vocab-stats"] });
+    void queryClient.invalidateQueries({ queryKey: ["knowledge-graph"] });
   }, [queryClient]);
 
   if (workspaceQuery.isLoading) {
@@ -848,8 +874,19 @@ function WorkspaceShell({
     setJumpIndicator(null);
     setActiveChapterIndex(targetChapterIndex);
     const nextBlock = blockIndex ?? 0;
+    const targetCoordinates =
+      targetChapterIndex === 0
+        ? (activeDoc?.coordinates ?? null)
+        : targetChapterIndex === activeChapterIndex
+          ? displayedCoordinates
+          : (queryClient.getQueryData<DocumentChapterView | null>([
+              "document-chapter",
+              activeDoc?.id ?? null,
+              targetChapterIndex,
+            ])?.coordinates ?? null);
+    const nextSentence = resolveFirstSentenceForBlock(targetCoordinates, nextBlock);
     setFocusedBlockIndex(nextBlock);
-    setActiveSentenceIndex(0);
+    setActiveSentenceIndex(nextSentence);
 
     if (!activeDoc) return;
     const knownLinear =
@@ -868,9 +905,10 @@ function WorkspaceShell({
           cursor: {
             chapter_index: targetChapterIndex,
             block_index: nextBlock,
-            sentence_index: 0,
+            sentence_index: nextSentence,
             scroll_ratio: 0,
             media_position_ms: null,
+            revision_id: activeLibraryMeta?.revision_id ?? null,
           },
         },
       ]);
@@ -935,6 +973,15 @@ function WorkspaceShell({
     selectDocument(target.document_id);
   };
 
+  const handleJumpToCitation = (anchor: CitationAnchor): void => {
+    handleJumpToVocabContext({
+      document_id: anchor.document_id,
+      chapter_index: anchor.chapter_index,
+      block_index: anchor.block_index,
+      sentence_index: anchor.sentence_index,
+    });
+  };
+
   const startRefresh = (action: "current" | "all") => {
     if (refreshMutation.isPending) return;
     setRefreshAction(action);
@@ -951,6 +998,7 @@ function WorkspaceShell({
       activeChapterIndex,
       nextIndex,
       sentences.length,
+      activeLibraryMeta?.revision_id ?? null,
     );
     setActiveSentenceIndex(nextIndex);
     setFocusedBlockIndex(anchor.blockIndex);
@@ -1094,6 +1142,12 @@ function WorkspaceShell({
           </Button>
           <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setE2eeOpen(true)}>
             E2EE 加密同步
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setSynthesisOpen(true)}>
+            知识图谱与简报
+          </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setPluginsOpen(true)}>
+            插件沙箱
           </Button>
           {snapshot.subscriptions.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)" }}>暂无订阅源</div>
@@ -1400,6 +1454,14 @@ function WorkspaceShell({
                 }}
               >
                 {sentenceFocusMode ? "退出逐句专注" : "逐句专注模式"}
+              </Button>
+
+              <Button
+                size="sm"
+                variant={agentDrawerOpen ? "primary" : "secondary"}
+                onClick={() => setAgentDrawerOpen(true)}
+              >
+                伴读伙伴
               </Button>
             </div>
 
@@ -1996,6 +2058,40 @@ function WorkspaceShell({
         />
       ) : null}
 
+      {agentDrawerOpen ? (
+        <ReadingAgentDrawer
+          open={agentDrawerOpen}
+          onOpenChange={setAgentDrawerOpen}
+          transport={transport}
+          documentId={activeDoc?.id ?? null}
+          documentTitle={activeDoc?.title ?? null}
+          onJumpToCitation={(anchor) => {
+            setAgentDrawerOpen(false);
+            handleJumpToCitation(anchor);
+          }}
+        />
+      ) : null}
+
+      {synthesisOpen ? (
+        <KnowledgeSynthesisModal
+          open={synthesisOpen}
+          onOpenChange={setSynthesisOpen}
+          transport={transport}
+          activeDocumentId={activeDoc?.id ?? null}
+          onJumpToCitation={handleJumpToCitation}
+          onGraphChanged={refreshReadingSurfaces}
+        />
+      ) : null}
+
+      {pluginsOpen ? (
+        <PluginSandboxModal
+          open={pluginsOpen}
+          onOpenChange={setPluginsOpen}
+          transport={transport}
+          activeDocumentId={activeDoc?.id ?? null}
+        />
+      ) : null}
+
       {opmlOpen ? (
         <OpmlModal
           open={opmlOpen}
@@ -2489,21 +2585,28 @@ function AdminConsoleModal({
   );
 }
 
+function resolveFirstSentenceForBlock(
+  coordinates: DocumentCoordinates | null | undefined,
+  blockIndex: number,
+): number {
+  if (blockIndex <= 0 || !coordinates || coordinates.sentence_offsets.length === 0) {
+    return 0;
+  }
+  const blockOffset = coordinates.block_offsets[blockIndex] ?? 0;
+  const idx = coordinates.sentence_offsets.findIndex((off) => off >= blockOffset);
+  return idx >= 0 ? idx : 0;
+}
+
 function sentenceAnchor(
   coordinates: DocumentCoordinates | null | undefined,
   chapterIndex: number,
   sentenceIndex: number,
   sentenceCount: number,
+  revisionId: string | null = null,
 ): {
   chapter: number;
   blockIndex: number;
-  cursor: {
-    chapter_index: number;
-    block_index: number;
-    sentence_index: number;
-    scroll_ratio: number;
-    media_position_ms: number | null;
-  };
+  cursor: ReadingCursor;
 } {
   const blockIndex = resolveBlockIndexForSentence(coordinates, sentenceIndex);
   const chapter = coordinates?.chapter_index ?? chapterIndex;
@@ -2516,6 +2619,7 @@ function sentenceAnchor(
       sentence_index: sentenceIndex,
       scroll_ratio: sentenceIndex / Math.max(1, sentenceCount - 1),
       media_position_ms: null,
+      revision_id: revisionId,
     },
   };
 }

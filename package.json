@@ -15,8 +15,9 @@
     "test:web": "pnpm --filter @lumi/web test",
     "test:rust": "cargo test -p lumi-core -p lumid -p lumi-cli -p lumi-typegen",
     "lint:ui-boundary": "node scripts/check_ui_boundary.mjs",
+    "lint:agent-fence": "node scripts/check_agent_fence.mjs",
     "lint:docs": "node scripts/check_docs_allowlist.mjs",
-    "check": "pnpm lint:docs && pnpm lint:ui-boundary && pnpm typegen:check && pnpm typecheck && pnpm test:web && pnpm build:web && cargo fmt --all -- --check && cargo clippy -p lumi-core -p lumid -p lumi-cli -p lumi-typegen -- -D warnings && pnpm test:rust"
+    "check": "pnpm lint:docs && pnpm lint:ui-boundary && pnpm lint:agent-fence && pnpm typegen:check && pnpm typecheck && pnpm test:web && pnpm build:web && cargo fmt --all -- --check && cargo clippy -p lumi-core -p lumid -p lumi-cli -p lumi-typegen -- -D warnings && pnpm test:rust"
   },
   "devDependencies": {
     "typescript": "^5.7.3"

@@ -2195,8 +2195,10 @@ async fn write_ahead_outbox_zero_nonce_reuse_across_retry_failures() {
         "new pack 2 must mint a fresh CSPRNG pack_id (zero nonce reuse)"
     );
 
-    // Both outbox rows must be marked uploaded = 1 with sealed_bytes scrubbed to empty BLOB.
-    let rows: Vec<(i64, i64, i64)> = dev_a
+    // M4 Pillar 4: after head.json covers pack_seq <= 2, pack 1 is atomically transferred into
+    // `e2ee_processed_packs` and pruned from `e2ee_outbox`, while highest anchor pack 2 remains
+    // marked uploaded = 1 with `sealed_bytes` scrubbed to empty BLOB.
+    let (rows, pruned_in_processed): (Vec<(i64, i64, i64)>, Option<String>) = dev_a
         .store
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
@@ -2204,10 +2206,23 @@ async fn write_ahead_outbox_zero_nonce_reuse_across_retry_failures() {
                  FROM e2ee_outbox ORDER BY pack_seq ASC",
             )?;
             let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            let rows = mapped.collect::<Result<Vec<_>, _>>()?;
+            let pruned_pack_id: Option<String> = conn
+                .query_row(
+                    "SELECT pack_id_hex FROM e2ee_processed_packs
+                     WHERE peer_hmac_hex = ?1 AND pack_seq = 1",
+                    [&hmac_a],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok((rows, pruned_pack_id))
         })
-        .expect("inspect uploaded outbox rows");
-    assert_eq!(rows, [(1, 1, 0), (2, 1, 0)]);
+        .expect("inspect uploaded outbox rows and pruned processed_packs transfer");
+    assert_eq!(rows, [(2, 1, 0)]);
+    assert_eq!(
+        pruned_in_processed.as_deref(),
+        Some(hex::encode(hdr1.pack_id).as_str())
+    );
 
     // Sub-case B: server persisted pack 3 before HTTP response timed out -> retry gets Ok(false)
     // from put_object_if_absent and completes idempotently with identical bytes.

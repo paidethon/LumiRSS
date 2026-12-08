@@ -2,6 +2,16 @@ export * from "./generated";
 
 import type {
   ActivateInviteRequest,
+  AgentAskRequest,
+  AgentAskResponse,
+  AgentCardsRequest,
+  AgentCardsResponse,
+  AgentSummaryRequest,
+  AgentSummaryResponse,
+  AgentThreadDetail,
+  AgentThreadSummary,
+  AiEgressGrant,
+  AiProviderConfig,
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
@@ -14,7 +24,9 @@ import type {
   ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DailyDigestRecord,
   DictionaryLookupResponse,
+  DirectoryExportReport,
   DocumentChapterView,
   DocumentStreamPage,
   DocumentStreamQuery,
@@ -22,19 +34,31 @@ import type {
   DomainCommand,
   E2eeStatusSnapshot,
   E2eeSyncReport,
+  EvaluatePluginRequest,
+  EvaluatePluginResponse,
+  ExtractKnowledgeRequest,
+  ExtractKnowledgeResponse,
+  FenceSettings,
   FilterRule,
+  GenerateDailyDigestRequest,
+  GrantPluginCapabilitiesRequest,
   ImapMailboxConfig,
   ImapPullResponse,
   ImportDictionaryRequest,
   ImportDictionaryResponse,
   ImportLibraryFileRequest,
   ImportLibraryFileResponse,
+  InstallPluginRequest,
   InviteCreatedResponse,
   InviteSummary,
+  KnowledgeGraphSnapshot,
   LoginRequest,
+  MergeKnowledgeEntityRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PluginCapabilityAuditEntry,
+  PluginRecord,
   PreviewCaptureRequest,
   PreviewCaptureResponse,
   RebuildReport,
@@ -52,10 +76,15 @@ import type {
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
+  SynthesisExportBundle,
+  SynthesisExportRequest,
   TranslateBlocksRequest,
   TranslateBlocksResponse,
   TranslationProviderConfig,
   UnlockE2eeRequest,
+  UpdateFenceSettingsRequest,
+  UpsertAiEgressGrantRequest,
+  UpsertAiProviderRequest,
   UpsertTranslationProviderRequest,
   UserSummary,
   VocabCard,
@@ -124,4 +153,47 @@ export interface LumiTransport {
   unlockE2ee?(req: UnlockE2eeRequest): Promise<E2eeStatusSnapshot>;
   rotateE2eePassphrase?(req: RotateE2eePassphraseRequest): Promise<E2eeStatusSnapshot>;
   triggerE2eeSync?(): Promise<E2eeSyncReport>;
+
+  // M4: Spoiler-Free Reading Agent, Knowledge Synthesis, Daily Digests & Plugin Sandbox
+  getFenceSettings?(): Promise<FenceSettings>;
+  updateFenceSettings?(req: UpdateFenceSettingsRequest): Promise<FenceSettings>;
+  summarizeDocument?(req: AgentSummaryRequest): Promise<AgentSummaryResponse>;
+  getCharacterCards?(req: AgentCardsRequest): Promise<AgentCardsResponse>;
+  askReadingAgent?(req: AgentAskRequest): Promise<AgentAskResponse>;
+  listAgentThreads?(documentId?: string): Promise<AgentThreadSummary[]>;
+  getAgentThread?(threadId: string): Promise<AgentThreadDetail>;
+  listAiProviders?(): Promise<AiProviderConfig[]>;
+  upsertAiProvider?(req: UpsertAiProviderRequest): Promise<AiProviderConfig>;
+  deleteAiProvider?(providerId: string): Promise<boolean>;
+  listAiEgressGrants?(): Promise<AiEgressGrant[]>;
+  upsertAiEgressGrant?(req: UpsertAiEgressGrantRequest): Promise<AiEgressGrant>;
+  deleteAiEgressGrant?(grantId: string): Promise<boolean>;
+  getKnowledgeGraph?(): Promise<KnowledgeGraphSnapshot>;
+  extractKnowledge?(req?: ExtractKnowledgeRequest): Promise<ExtractKnowledgeResponse>;
+  confirmAgentProposal?(proposalId: string): Promise<CommitBatchResponse>;
+  discardAgentProposal?(proposalId: string): Promise<boolean>;
+  mergeKnowledgeEntity?(req: MergeKnowledgeEntityRequest): Promise<CommitBatchResponse>;
+  listDailyDigests?(limit?: number): Promise<DailyDigestRecord[]>;
+  generateDailyDigest?(req?: GenerateDailyDigestRequest): Promise<DailyDigestRecord>;
+  exportSynthesisBundle?(req?: SynthesisExportRequest): Promise<SynthesisExportBundle>;
+  downloadSynthesisZip?(req?: SynthesisExportRequest): Promise<Uint8Array>;
+  exportSynthesisDirectory?(
+    rootPath: string,
+    req?: SynthesisExportRequest,
+  ): Promise<DirectoryExportReport>;
+  listPlugins?(): Promise<PluginRecord[]>;
+  installPlugin?(req: InstallPluginRequest): Promise<PluginRecord>;
+  grantPluginCapabilities?(
+    pluginId: string,
+    req: GrantPluginCapabilitiesRequest,
+  ): Promise<PluginRecord>;
+  uninstallPlugin?(pluginId: string): Promise<boolean>;
+  evaluatePlugin?(
+    pluginId: string,
+    req?: EvaluatePluginRequest,
+  ): Promise<EvaluatePluginResponse>;
+  listPluginAudit?(
+    pluginId?: string,
+    limit?: number,
+  ): Promise<PluginCapabilityAuditEntry[]>;
 }

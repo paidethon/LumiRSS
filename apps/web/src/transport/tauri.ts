@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActivateInviteRequest,
+  AgentAskRequest,
+  AgentAskResponse,
+  AgentCardsRequest,
+  AgentCardsResponse,
+  AgentSummaryRequest,
+  AgentSummaryResponse,
+  AgentThreadDetail,
+  AgentThreadSummary,
+  AiEgressGrant,
+  AiProviderConfig,
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
@@ -13,7 +23,9 @@ import type {
   ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DailyDigestRecord,
   DictionaryLookupResponse,
+  DirectoryExportReport,
   DocumentChapterView,
   DocumentStreamPage,
   DocumentStreamQuery,
@@ -21,20 +33,32 @@ import type {
   DomainCommand,
   E2eeStatusSnapshot,
   E2eeSyncReport,
+  EvaluatePluginRequest,
+  EvaluatePluginResponse,
+  ExtractKnowledgeRequest,
+  ExtractKnowledgeResponse,
+  FenceSettings,
   FilterRule,
+  GenerateDailyDigestRequest,
+  GrantPluginCapabilitiesRequest,
   ImapMailboxConfig,
   ImapPullResponse,
   ImportDictionaryRequest,
   ImportDictionaryResponse,
   ImportLibraryFileRequest,
   ImportLibraryFileResponse,
+  InstallPluginRequest,
   InviteCreatedResponse,
   InviteSummary,
+  KnowledgeGraphSnapshot,
   LoginRequest,
   LumiTransport,
+  MergeKnowledgeEntityRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PluginCapabilityAuditEntry,
+  PluginRecord,
   PreviewCaptureRequest,
   PreviewCaptureResponse,
   RebuildReport,
@@ -52,10 +76,15 @@ import type {
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
+  SynthesisExportBundle,
+  SynthesisExportRequest,
   TranslateBlocksRequest,
   TranslateBlocksResponse,
   TranslationProviderConfig,
   UnlockE2eeRequest,
+  UpdateFenceSettingsRequest,
+  UpsertAiEgressGrantRequest,
+  UpsertAiProviderRequest,
   UpsertTranslationProviderRequest,
   UserSummary,
   VocabCard,
@@ -87,6 +116,15 @@ function base64ToBytes(base64: string): Uint8Array {
     out[i] = binary.charCodeAt(i);
   }
   return out;
+}
+
+type TauriBinaryPayload = { bytes_base64: string } | string | number[] | Uint8Array;
+
+function decodeTauriBinary(payload: TauriBinaryPayload): Uint8Array {
+  if (payload instanceof Uint8Array) return payload;
+  if (typeof payload === "string") return base64ToBytes(payload);
+  if (Array.isArray(payload)) return new Uint8Array(payload);
+  return base64ToBytes(payload.bytes_base64);
 }
 
 export class TauriIpcTransport implements LumiTransport {
@@ -336,5 +374,164 @@ export class TauriIpcTransport implements LumiTransport {
 
   triggerE2eeSync(): Promise<E2eeSyncReport> {
     return invoke<E2eeSyncReport>("lumi_trigger_e2ee_sync");
+  }
+
+  // M4: Spoiler-Free Reading Agent, Knowledge Synthesis, Daily Digests & Plugin Sandbox
+
+  getFenceSettings(): Promise<FenceSettings> {
+    return invoke<FenceSettings>("lumi_get_fence_settings");
+  }
+
+  updateFenceSettings(req: UpdateFenceSettingsRequest): Promise<FenceSettings> {
+    return invoke<FenceSettings>("lumi_update_fence_settings", { req });
+  }
+
+  summarizeDocument(req: AgentSummaryRequest): Promise<AgentSummaryResponse> {
+    return invoke<AgentSummaryResponse>("lumi_agent_summarize", { req });
+  }
+
+  getCharacterCards(req: AgentCardsRequest): Promise<AgentCardsResponse> {
+    return invoke<AgentCardsResponse>("lumi_agent_cards", { req });
+  }
+
+  askReadingAgent(req: AgentAskRequest): Promise<AgentAskResponse> {
+    return invoke<AgentAskResponse>("lumi_agent_ask", { req });
+  }
+
+  listAgentThreads(documentId?: string): Promise<AgentThreadSummary[]> {
+    return invoke<AgentThreadSummary[]>("lumi_list_agent_threads", {
+      documentId: documentId ?? null,
+    });
+  }
+
+  getAgentThread(threadId: string): Promise<AgentThreadDetail> {
+    return invoke<AgentThreadDetail>("lumi_get_agent_thread", { threadId });
+  }
+
+  listAiProviders(): Promise<AiProviderConfig[]> {
+    return invoke<AiProviderConfig[]>("lumi_list_ai_providers");
+  }
+
+  upsertAiProvider(req: UpsertAiProviderRequest): Promise<AiProviderConfig> {
+    return invoke<AiProviderConfig>("lumi_upsert_ai_provider", { req });
+  }
+
+  deleteAiProvider(providerId: string): Promise<boolean> {
+    return invoke<boolean>("lumi_delete_ai_provider", { providerId });
+  }
+
+  listAiEgressGrants(): Promise<AiEgressGrant[]> {
+    return invoke<AiEgressGrant[]>("lumi_list_ai_egress_grants");
+  }
+
+  upsertAiEgressGrant(req: UpsertAiEgressGrantRequest): Promise<AiEgressGrant> {
+    return invoke<AiEgressGrant>("lumi_upsert_ai_egress_grant", { req });
+  }
+
+  deleteAiEgressGrant(grantId: string): Promise<boolean> {
+    return invoke<boolean>("lumi_delete_ai_egress_grant", { grantId });
+  }
+
+  getKnowledgeGraph(): Promise<KnowledgeGraphSnapshot> {
+    return invoke<KnowledgeGraphSnapshot>("lumi_get_knowledge_graph");
+  }
+
+  extractKnowledge(
+    req: ExtractKnowledgeRequest = { document_ids: null, auto_confirm: false },
+  ): Promise<ExtractKnowledgeResponse> {
+    return invoke<ExtractKnowledgeResponse>("lumi_extract_knowledge", { req });
+  }
+
+  confirmAgentProposal(proposalId: string): Promise<CommitBatchResponse> {
+    return invoke<CommitBatchResponse>("lumi_confirm_agent_proposal", { proposalId });
+  }
+
+  discardAgentProposal(proposalId: string): Promise<boolean> {
+    return invoke<boolean>("lumi_discard_agent_proposal", { proposalId });
+  }
+
+  mergeKnowledgeEntity(req: MergeKnowledgeEntityRequest): Promise<CommitBatchResponse> {
+    return invoke<CommitBatchResponse>("lumi_merge_knowledge_entity", { req });
+  }
+
+  listDailyDigests(limit?: number): Promise<DailyDigestRecord[]> {
+    return invoke<DailyDigestRecord[]>("lumi_list_daily_digests", {
+      limit: limit ?? null,
+    });
+  }
+
+  generateDailyDigest(
+    req: GenerateDailyDigestRequest = { digest_date: null, force: false, provider_id: null },
+  ): Promise<DailyDigestRecord> {
+    return invoke<DailyDigestRecord>("lumi_generate_daily_digest", { req });
+  }
+
+  exportSynthesisBundle(
+    req: SynthesisExportRequest = {
+      format: "obsidian_vault",
+      include_digests: true,
+      overwrite_conflicts: false,
+    },
+  ): Promise<SynthesisExportBundle> {
+    return invoke<SynthesisExportBundle>("lumi_export_synthesis_bundle", { req });
+  }
+
+  async downloadSynthesisZip(
+    req: SynthesisExportRequest = {
+      format: "obsidian_vault",
+      include_digests: true,
+      overwrite_conflicts: false,
+    },
+  ): Promise<Uint8Array> {
+    const payload = await invoke<TauriBinaryPayload>("lumi_export_synthesis_zip", { req });
+    return decodeTauriBinary(payload);
+  }
+
+  exportSynthesisDirectory(
+    rootPath: string,
+    req: SynthesisExportRequest = {
+      format: "markdown_dir",
+      include_digests: true,
+      overwrite_conflicts: false,
+    },
+  ): Promise<DirectoryExportReport> {
+    return invoke<DirectoryExportReport>("lumi_export_synthesis_directory", { rootPath, req });
+  }
+
+  listPlugins(): Promise<PluginRecord[]> {
+    return invoke<PluginRecord[]>("lumi_list_plugins");
+  }
+
+  installPlugin(req: InstallPluginRequest): Promise<PluginRecord> {
+    return invoke<PluginRecord>("lumi_install_plugin", { req });
+  }
+
+  grantPluginCapabilities(
+    pluginId: string,
+    req: GrantPluginCapabilitiesRequest,
+  ): Promise<PluginRecord> {
+    return invoke<PluginRecord>("lumi_grant_plugin_capabilities", { pluginId, req });
+  }
+
+  uninstallPlugin(pluginId: string): Promise<boolean> {
+    return invoke<boolean>("lumi_uninstall_plugin", { pluginId });
+  }
+
+  evaluatePlugin(
+    pluginId: string,
+    req: EvaluatePluginRequest = {
+      document_id: null,
+      contribution_id: null,
+      invoke_capability: null,
+    },
+  ): Promise<EvaluatePluginResponse> {
+    return invoke<EvaluatePluginResponse>("lumi_evaluate_plugin", { pluginId, req });
+  }
+
+  listPluginAudit(pluginId?: string, limit?: number): Promise<PluginCapabilityAuditEntry[]> {
+    return invoke<PluginCapabilityAuditEntry[]>("lumi_list_plugin_audit", {
+      pluginId: pluginId ?? null,
+      limit: limit ?? null,
+    });
   }
 }

@@ -1,9 +1,11 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
@@ -11,9 +13,11 @@ use axum::{
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
+use tokio::sync::OwnedSemaphorePermit;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use lumi_core::{
+    agent::FencedStoreView,
     capture::list_site_catalog,
     dictionary,
     discovery::DiscoveryOptions,
@@ -21,18 +25,23 @@ use lumi_core::{
     library::import_library_file,
     mailbox,
     models::{
-        ActivateInviteRequest, ApplyFilterRulesRequest, BlobUploadInitRequest, CommitBatchRequest,
-        ConfigureE2eeRequest, ConfigureImapRequest, CreateInviteRequest, DocumentStreamQuery,
-        EventActor, ExtractDocumentRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
-        LoginRequest, OpmlImportRequest, PreviewCaptureRequest, RefreshSourcesRequest,
+        ActivateInviteRequest, AgentAskRequest, AgentCardsRequest, AgentSummaryRequest,
+        ApplyFilterRulesRequest, BlobUploadInitRequest, CommitBatchRequest, ConfigureE2eeRequest,
+        ConfigureImapRequest, CreateInviteRequest, DocumentStreamQuery, EvaluatePluginRequest,
+        EventActor, ExtractDocumentRequest, ExtractKnowledgeRequest, GenerateDailyDigestRequest,
+        GrantPluginCapabilitiesRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
+        InstallPluginRequest, LoginRequest, MergeKnowledgeEntityRequest, OpmlImportRequest,
+        PreviewCaptureRequest, ReadingContextRequest, RefreshSourcesRequest,
         ReviewVocabCardRequest, RotateE2eePassphraseRequest, RuntimeHabitat, SetupRequest,
         SiteDiscoverRequest, StreamCursor, StreamFilterKind, StreamSortMode,
-        SubscribeCaptureRequest, SubscribeSourceRequest, SyncPushRequest, TranslateBlocksRequest,
-        UnlockE2eeRequest, UpdateRegistrationPolicyRequest, UpsertTranslationProviderRequest,
-        UserRole, UserSummary, ViewMode, APP_VERSION, PROTOCOL_VERSION,
+        SubscribeCaptureRequest, SubscribeSourceRequest, SyncPushRequest, SynthesisExportRequest,
+        TranslateBlocksRequest, UnlockE2eeRequest, UpdateFenceSettingsRequest,
+        UpdateRegistrationPolicyRequest, UpsertAiEgressGrantRequest, UpsertAiProviderRequest,
+        UpsertTranslationProviderRequest, UserRole, UserSummary, ViewMode, APP_VERSION,
+        PROTOCOL_VERSION,
     },
     net::AllowlistPolicy,
-    vocab, ErrorCode, LumiError, LumiResult,
+    plugin, synthesis, vocab, ErrorCode, LumiError, LumiResult,
 };
 
 use crate::tenant::AppState;
@@ -41,6 +50,8 @@ const SESSION_COOKIE_NAME: &str = "lumi_session";
 const LARGE_PAYLOAD_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const BLOB_AND_BOOK_BODY_LIMIT: usize = 64 * 1024 * 1024;
 const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const BLOB_STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const BLOB_STREAM_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const LEGACY_SW_CLEANUP_JS: &str = "\
 self.addEventListener('install', () => { self.skipWaiting(); });
 self.addEventListener('activate', (event) => {
@@ -80,7 +91,9 @@ impl IntoResponse for HttpError {
                 StatusCode::CONFLICT
             }
             ErrorCode::ValidationFailed | ErrorCode::InvalidInvite => StatusCode::BAD_REQUEST,
-            ErrorCode::ParseFailed | ErrorCode::CryptoFailed => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ParseFailed | ErrorCode::CryptoFailed | ErrorCode::SpoilerFenceViolation => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             ErrorCode::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
@@ -99,6 +112,23 @@ impl IntoResponse for HttpError {
 }
 
 type ApiResult<T> = Result<T, HttpError>;
+
+/// Infallible peer address extractor working both under live
+/// `into_make_service_with_connect_info::<SocketAddr>()` and in `tower::ServiceExt::oneshot` tests
+/// where `ConnectInfo` is absent.
+struct MaybeConnectInfo(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
+    }
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let large_routes = Router::new()
@@ -195,6 +225,61 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(e2ee_rotate_passphrase_handler),
         )
         .route("/e2ee/sync", post(e2ee_sync_handler))
+        .route(
+            "/agent/fence-settings",
+            get(get_fence_settings_handler).put(update_fence_settings_handler),
+        )
+        .route("/agent/context", post(assemble_agent_context_handler))
+        .route("/agent/summarize", post(agent_summarize_handler))
+        .route("/agent/cards", post(agent_cards_handler))
+        .route("/agent/ask", post(agent_ask_handler))
+        .route("/agent/threads", get(list_agent_threads_handler))
+        .route("/agent/threads/{id}", get(get_agent_thread_handler))
+        .route(
+            "/ai/providers",
+            get(list_ai_providers_handler).post(upsert_ai_provider_handler),
+        )
+        .route("/ai/providers/{id}", delete(delete_ai_provider_handler))
+        .route(
+            "/ai/egress-grants",
+            get(list_ai_egress_grants_handler).post(upsert_ai_egress_grant_handler),
+        )
+        .route(
+            "/ai/egress-grants/{id}",
+            delete(delete_ai_egress_grant_handler),
+        )
+        .route("/synthesis/graph", get(synthesis_graph_handler))
+        .route("/synthesis/extract", post(synthesis_extract_handler))
+        .route(
+            "/synthesis/proposals/{id}/confirm",
+            post(confirm_agent_proposal_handler),
+        )
+        .route(
+            "/synthesis/proposals/{id}/discard",
+            post(discard_agent_proposal_handler),
+        )
+        .route(
+            "/synthesis/entities/merge",
+            post(merge_knowledge_entity_handler),
+        )
+        .route("/synthesis/digests", get(list_daily_digests_handler))
+        .route(
+            "/synthesis/digests/generate",
+            post(generate_daily_digest_handler),
+        )
+        .route("/synthesis/export", post(synthesis_export_handler))
+        .route("/synthesis/export-zip", post(synthesis_export_zip_handler))
+        .route(
+            "/plugins",
+            get(list_plugins_handler).post(install_plugin_handler),
+        )
+        .route("/plugins/audit", get(list_plugin_audit_handler))
+        .route("/plugins/{id}", delete(uninstall_plugin_handler))
+        .route(
+            "/plugins/{id}/grants",
+            post(grant_plugin_capabilities_handler),
+        )
+        .route("/plugins/{id}/evaluate", post(evaluate_plugin_handler))
         .merge(large_routes)
         .merge(blob_and_book_routes);
 
@@ -245,10 +330,14 @@ async fn bootstrap_handler(
 
 async fn setup_handler(
     State(state): State<Arc<AppState>>,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> ApiResult<Response> {
     verify_csrf_origin(&Method::POST, &headers, false)?;
+    let client_key = state.extract_client_bucket_key(&headers, peer_addr);
+    state.check_prelogin_rate_limit(&client_key, &req.username)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let auth = run_blocking(move || {
         let created = state.control.setup_initial_admin(&req)?;
         let _ = state.user_store(&created.user.id)?;
@@ -260,10 +349,14 @@ async fn setup_handler(
 
 async fn login_handler(
     State(state): State<Arc<AppState>>,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     verify_csrf_origin(&Method::POST, &headers, false)?;
+    let client_key = state.extract_client_bucket_key(&headers, peer_addr);
+    state.check_prelogin_rate_limit(&client_key, &req.username)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let auth = run_blocking(move || {
         let authed = state.control.login(&req)?;
         let _ = state.user_store(&authed.user.id)?;
@@ -291,10 +384,14 @@ async fn logout_handler(
 
 async fn activate_handler(
     State(state): State<Arc<AppState>>,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<ActivateInviteRequest>,
 ) -> ApiResult<Response> {
     verify_csrf_origin(&Method::POST, &headers, false)?;
+    let client_key = state.extract_client_bucket_key(&headers, peer_addr);
+    state.check_prelogin_rate_limit(&client_key, &req.username)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let auth = run_blocking(move || {
         let activated = state.control.activate_invite(&req)?;
         let _ = state.user_store(&activated.user.id)?;
@@ -306,10 +403,14 @@ async fn activate_handler(
 
 async fn register_handler(
     State(state): State<Arc<AppState>>,
+    MaybeConnectInfo(peer_addr): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> ApiResult<Response> {
     verify_csrf_origin(&Method::POST, &headers, false)?;
+    let client_key = state.extract_client_bucket_key(&headers, peer_addr);
+    state.check_prelogin_rate_limit(&client_key, &req.username)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let auth = run_blocking(move || {
         let registered = state.control.register_public(&req)?;
         let _ = state.user_store(&registered.user.id)?;
@@ -887,6 +988,13 @@ fn parse_http_byte_range(raw: &str) -> LumiResult<(u64, Option<u64>)> {
     Ok((start, end))
 }
 
+struct BlobStreamState {
+    file: tokio::fs::File,
+    remaining: u64,
+    lease_deadline: tokio::time::Instant,
+    _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
 async fn blob_get_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -903,13 +1011,12 @@ async fn blob_get_handler(
         None => None,
     };
 
-    let stream_permit = Arc::clone(&state.blob_stream_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| LumiError::new(ErrorCode::Internal, "Blob stream semaphore closed"))?;
+    let st_tenant = Arc::clone(&state);
+    let uid = user.id;
+    let tenant = run_blocking(move || st_tenant.tenant(&uid)).await?;
+    let stream_permits = state.acquire_blob_stream_permits(&tenant).await?;
 
     let opened = run_blocking(move || {
-        let tenant = state.tenant(&user.id)?;
         tenant
             .cas
             .authorize_and_open_range(&tenant.store, &sha256, requested_range)
@@ -946,34 +1053,72 @@ async fn blob_get_handler(
     }
 
     let async_file = tokio::fs::File::from_std(opened.file);
-    let stream = futures_util::stream::unfold(
-        (async_file, content_length, stream_permit),
-        |(mut file, remaining, permit)| async move {
-            if remaining == 0 {
-                return None;
+    let lease_deadline = tokio::time::Instant::now() + BLOB_STREAM_LEASE_TIMEOUT;
+    let stream_state = BlobStreamState {
+        file: async_file,
+        remaining: content_length,
+        lease_deadline,
+        _permits: Some(stream_permits),
+    };
+    let stream = futures_util::stream::unfold(stream_state, |mut st| async move {
+        if st.remaining == 0 {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= st.lease_deadline {
+            st.remaining = 0;
+            st._permits = None;
+            return Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Blob stream lease deadline exceeded",
+                )),
+                st,
+            ));
+        }
+        let step_timeout =
+            BLOB_STREAM_CHUNK_TIMEOUT.min(st.lease_deadline.saturating_duration_since(now));
+        let to_read = usize::try_from(st.remaining.min(BLOB_STREAM_CHUNK_BYTES as u64))
+            .unwrap_or(BLOB_STREAM_CHUNK_BYTES);
+        let mut buf = vec![0u8; to_read];
+        match tokio::time::timeout(step_timeout, st.file.read(&mut buf)).await {
+            Err(_) => {
+                st.remaining = 0;
+                st._permits = None;
+                Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Blob stream read timed out",
+                    )),
+                    st,
+                ))
             }
-            let to_read = usize::try_from(remaining.min(BLOB_STREAM_CHUNK_BYTES as u64))
-                .unwrap_or(BLOB_STREAM_CHUNK_BYTES);
-            let mut buf = vec![0u8; to_read];
-            match file.read(&mut buf).await {
-                Ok(0) => Some((
+            Ok(Ok(0)) => {
+                st.remaining = 0;
+                st._permits = None;
+                Some((
                     Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "CAS blob truncated during stream",
                     )),
-                    (file, 0, permit),
-                )),
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((
-                        Ok(Bytes::from(buf)),
-                        (file, remaining.saturating_sub(n as u64), permit),
-                    ))
-                }
-                Err(err) => Some((Err(err), (file, 0, permit))),
+                    st,
+                ))
             }
-        },
-    );
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                st.remaining = st.remaining.saturating_sub(n as u64);
+                if st.remaining == 0 {
+                    st._permits = None;
+                }
+                Some((Ok(Bytes::from(buf)), st))
+            }
+            Ok(Err(err)) => {
+                st.remaining = 0;
+                st._permits = None;
+                Some((Err(err), st))
+            }
+        }
+    });
 
     Ok(builder
         .body(Body::from_stream(stream))
@@ -986,17 +1131,10 @@ async fn import_library_file_handler(
     Json(req): Json<ImportLibraryFileRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
-    let _permit = state
-        .heavy_parse_semaphore
-        .acquire()
-        .await
-        .map_err(|_| LumiError::new(ErrorCode::Internal, "Heavy parse semaphore closed"))?;
     let st = Arc::clone(&state);
-    let resp = run_blocking(move || {
-        let tenant = st.tenant(&user.id)?;
-        import_library_file(&tenant.store, &tenant.cas, &req)
-    })
-    .await?;
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let _permits = state.acquire_heavy_parse_permits(&tenant).await?;
+    let resp = run_blocking(move || import_library_file(&tenant.store, &tenant.cas, &req)).await?;
     Ok(Json(resp))
 }
 
@@ -1145,17 +1283,11 @@ async fn import_dictionary_handler(
     Json(req): Json<ImportDictionaryRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
-    let _permit = state
-        .heavy_parse_semaphore
-        .acquire()
-        .await
-        .map_err(|_| LumiError::new(ErrorCode::Internal, "Heavy parse semaphore closed"))?;
     let st = Arc::clone(&state);
-    let resp = run_blocking(move || {
-        let store = st.user_store(&user.id)?;
-        dictionary::import_dictionary_corpus(&store, &req)
-    })
-    .await?;
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let _permits = state.acquire_heavy_parse_permits(&tenant).await?;
+    let resp =
+        run_blocking(move || dictionary::import_dictionary_corpus(&tenant.store, &req)).await?;
     Ok(Json(resp))
 }
 
@@ -1233,7 +1365,6 @@ async fn reject_if_login_password_reused(
     if candidate_passphrase.is_empty() {
         return Ok(());
     }
-    state.acquire_password_check_slot(user_id)?;
     let st = Arc::clone(state);
     let uid = user_id.to_string();
     let pass = candidate_passphrase.to_string();
@@ -1262,6 +1393,13 @@ async fn e2ee_configure_handler(
             "Requested E2EE backend or private endpoint requires administrator privileges",
         )));
     }
+    let has_passphrase = req.passphrase.as_deref().is_some_and(|p| !p.is_empty());
+    let _argon2_permit = if has_passphrase {
+        state.acquire_user_e2ee_slot(&user.id)?;
+        Some(state.acquire_argon2_permit().await?)
+    } else {
+        None
+    };
     if let Some(ref pass) = req.passphrase {
         reject_if_login_password_reused(&state, &user.id, pass).await?;
     }
@@ -1282,6 +1420,8 @@ async fn e2ee_unlock_handler(
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
     let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    state.acquire_user_e2ee_slot(&user.id)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let st = Arc::clone(&state);
     let uid = user.id;
     let tenant = run_blocking(move || st.tenant(&uid)).await?;
@@ -1299,6 +1439,8 @@ async fn e2ee_rotate_passphrase_handler(
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
     let allow_private = can_allow_private_endpoint(RuntimeHabitat::Server, user.role);
+    state.acquire_user_e2ee_slot(&user.id)?;
+    let _argon2_permit = state.acquire_argon2_permit().await?;
     let st_tenant = Arc::clone(&state);
     let uid = user.id;
     let uid_check = uid.clone();
@@ -1308,7 +1450,6 @@ async fn e2ee_rotate_passphrase_handler(
         if candidate.is_empty() {
             return Ok(false);
         }
-        st_check.acquire_password_check_slot(&uid_check)?;
         st_check
             .control
             .matches_user_password(&uid_check, candidate)
@@ -1340,6 +1481,494 @@ async fn e2ee_sync_handler(
         .sync_now_with_policy(tenant.store, tenant.cas, tenant.vault, allow_private)
         .await?;
     Ok(Json(report))
+}
+
+// ==================== M4 Pillar 1: Hard Spoiler-Fence Reading Agent & AI ====================
+
+async fn get_fence_settings_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let settings = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).get_fence_settings()
+    })
+    .await?;
+    Ok(Json(settings))
+}
+
+async fn update_fence_settings_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateFenceSettingsRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::PUT, &headers).await?;
+    let settings = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).update_fence_settings(&req)
+    })
+    .await?;
+    Ok(Json(settings))
+}
+
+async fn assemble_agent_context_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReadingContextRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let manifest = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let bundle = FencedStoreView::new(&store).assemble_reading_context(&req)?;
+        Ok(bundle.manifest().clone())
+    })
+    .await?;
+    Ok(Json(manifest))
+}
+
+async fn agent_summarize_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AgentSummaryRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let st = Arc::clone(&state);
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let resp =
+        synthesis::summarize_document(&view, &state.ai, &tenant.vault, caller_allows_private, &req)
+            .await?;
+    Ok(Json(resp))
+}
+
+async fn agent_cards_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AgentCardsRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::build_character_concept_cards(&view, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn agent_ask_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AgentAskRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let st = Arc::clone(&state);
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let resp =
+        synthesis::ask_reading_agent(&view, &state.ai, &tenant.vault, caller_allows_private, &req)
+            .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AgentThreadsQuery {
+    document_id: Option<String>,
+}
+
+async fn list_agent_threads_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AgentThreadsQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let doc_id = q
+        .document_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let threads = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).list_agent_threads(doc_id.as_deref())
+    })
+    .await?;
+    Ok(Json(threads))
+}
+
+async fn get_agent_thread_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let detail = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).get_agent_thread_detail(&thread_id)
+    })
+    .await?
+    .ok_or_else(|| LumiError::new(ErrorCode::NotFound, "Agent thread not found"))?;
+    Ok(Json(detail))
+}
+
+async fn list_ai_providers_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let providers = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        FencedStoreView::new(&tenant.store).list_ai_providers(&tenant.vault)
+    })
+    .await?;
+    Ok(Json(providers))
+}
+
+async fn upsert_ai_provider_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAiProviderRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let provider = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        FencedStoreView::new(&tenant.store).upsert_ai_provider(
+            &tenant.vault,
+            caller_allows_private,
+            &req,
+        )
+    })
+    .await?;
+    Ok(Json(provider))
+}
+
+async fn delete_ai_provider_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    let deleted = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        FencedStoreView::new(&tenant.store).delete_ai_provider(&tenant.vault, &provider_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn list_ai_egress_grants_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let grants = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).list_ai_egress_grants()
+    })
+    .await?;
+    Ok(Json(grants))
+}
+
+async fn upsert_ai_egress_grant_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAiEgressGrantRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let grant = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).upsert_ai_egress_grant(&req)
+    })
+    .await?;
+    Ok(Json(grant))
+}
+
+async fn delete_ai_egress_grant_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(grant_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    let deleted = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).delete_ai_egress_grant(&grant_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+// ==================== M4 Pillar 2: Knowledge Synthesis, Digests & Export ====================
+
+async fn synthesis_graph_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let graph = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::get_knowledge_graph(&view)
+    })
+    .await?;
+    Ok(Json(graph))
+}
+
+async fn synthesis_extract_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<ExtractKnowledgeRequest>>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::extract_knowledge(&view, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn confirm_agent_proposal_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::confirm_agent_proposal(&view, &proposal_id)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn discard_agent_proposal_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let discarded = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::discard_agent_proposal(&view, &proposal_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "discarded": discarded })))
+}
+
+async fn merge_knowledge_entity_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MergeKnowledgeEntityRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let resp = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::merge_knowledge_entity(&view, &req)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DailyDigestsQuery {
+    limit: Option<usize>,
+}
+
+async fn list_daily_digests_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DailyDigestsQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let limit = q.limit.unwrap_or(30).clamp(1, 365);
+    let digests = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).list_daily_digests(limit)
+    })
+    .await?;
+    Ok(Json(digests))
+}
+
+async fn generate_daily_digest_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<GenerateDailyDigestRequest>>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let st = Arc::clone(&state);
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let record = synthesis::generate_daily_digest(
+        &view,
+        &state.ai,
+        &tenant.vault,
+        caller_allows_private,
+        &req,
+    )
+    .await?;
+    Ok(Json(record))
+}
+
+async fn synthesis_export_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<SynthesisExportRequest>>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let bundle = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::render_export_bundle(&view, &req)
+    })
+    .await?;
+    Ok(Json(bundle))
+}
+
+async fn synthesis_export_zip_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<SynthesisExportRequest>>,
+) -> ApiResult<Response> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let zip_bytes = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        synthesis::render_export_zip(&view, &req)
+    })
+    .await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"lumi-obsidian-export.zip\"",
+        )
+        .header(header::CONTENT_LENGTH, zip_bytes.len().to_string())
+        .body(Body::from(zip_bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+// ==================== M4 Pillar 3: Zero-Privilege Plugin Sandbox ====================
+
+async fn list_plugins_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let plugins = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).list_plugin_records()
+    })
+    .await?;
+    Ok(Json(plugins))
+}
+
+async fn install_plugin_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let record = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        plugin::install_plugin(&view, &state.ssrf_guard, &req)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn uninstall_plugin_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    let deleted = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        plugin::uninstall_plugin(&view, &plugin_id)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn grant_plugin_capabilities_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    Json(req): Json<GrantPluginCapabilitiesRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let record = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        let view = FencedStoreView::new(&store);
+        plugin::grant_plugin_capabilities(&view, &plugin_id, &req)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn evaluate_plugin_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    body: Option<Json<EvaluatePluginRequest>>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let caller_allows_private = user.role == UserRole::Admin;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let st = Arc::clone(&state);
+    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let resp = plugin::evaluate_plugin(
+        &view,
+        &tenant.vault,
+        &state.ssrf_guard,
+        &state.ai,
+        caller_allows_private,
+        &plugin_id,
+        &req,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginAuditQuery {
+    plugin_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_plugin_audit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginAuditQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    let plugin_id = q
+        .plugin_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(100).clamp(1, 5000);
+    let entries = run_blocking(move || {
+        let store = state.user_store(&user.id)?;
+        FencedStoreView::new(&store).list_plugin_audit(plugin_id.as_deref(), limit)
+    })
+    .await?;
+    Ok(Json(entries))
 }
 
 async fn static_asset_fallback(uri: Uri) -> Response {

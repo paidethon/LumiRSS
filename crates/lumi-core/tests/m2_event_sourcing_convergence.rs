@@ -221,6 +221,7 @@ fn reading_progress_keeps_unread_and_estimated_published_at_is_stable() {
                         sentence_index: 2,
                         scroll_ratio: 0.95,
                         media_position_ms: Some(185_000),
+                        revision_id: None,
                     }),
                 ),
             ),
@@ -595,6 +596,7 @@ fn keyset_pages_cover_each_of_1200_documents_once() {
         0,
     ));
 
+    let mut user_commands = Vec::new();
     for index in 0..1200 {
         let id = doc_id(index);
         let source_id = source_of(index);
@@ -620,7 +622,7 @@ fn keyset_pages_cover_each_of_1200_documents_once() {
             None,
         ));
         if index % 29 == 0 {
-            commands.push(DomainCommand::PromoteToLibrary { document_id: id });
+            user_commands.push(DomainCommand::PromoteToLibrary { document_id: id });
         }
         if matches!(index, 5..=7) {
             commands.push(view_mode(&doc_id(index), ViewMode::Gallery));
@@ -632,6 +634,9 @@ fn keyset_pages_cover_each_of_1200_documents_once() {
     for chunk in commands.chunks(400) {
         store.commit_events(EventActor::Scheduler, chunk).unwrap();
     }
+    store
+        .commit_events(EventActor::User, &user_commands)
+        .unwrap();
 
     let snap = store.snapshot().unwrap();
     assert_eq!(snap.documents.len(), 1200);
@@ -2038,6 +2043,7 @@ fn media_cursor(chapter: u32, scroll_ratio: f64, media_position_ms: u64) -> Read
         sentence_index: chapter,
         scroll_ratio,
         media_position_ms: Some(media_position_ms),
+        revision_id: None,
     }
 }
 

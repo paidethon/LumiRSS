@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lumi_core::{
+    agent::{AiProviderService, FencedStoreView},
     blobs::CasBlobStore,
     capture::list_site_catalog,
     dictionary,
@@ -12,14 +13,21 @@ use lumi_core::{
     ingest::IngestionCoordinator,
     library::{default_mime_for_format, detect_library_format, import_library_file},
     models::{
-        ApplyFilterRulesRequest, ConfigureE2eeRequest, CreateInviteRequest, E2eeBackendKind,
-        EventActor, ImportDictionaryRequest, ImportLibraryFileRequest, OpmlImportRequest,
-        PreviewCaptureRequest, RefreshSourcesRequest, ReviewVocabCardRequest,
-        RotateE2eePassphraseRequest, SiteCaptureRule, SiteDiscoverRequest, SubscribeSourceRequest,
-        TranslateBlocksRequest, UnlockE2eeRequest, UserRole, VocabReviewRating,
+        AgentAskRequest, AgentCardsRequest, AgentSummaryRequest, ApplyFilterRulesRequest,
+        Capability, ConfigureE2eeRequest, CreateInviteRequest, E2eeBackendKind,
+        EvaluatePluginRequest, EventActor, ExportTargetKind, ExtractKnowledgeRequest,
+        FenceAnchorPolicy, FenceStrictness, GenerateDailyDigestRequest,
+        GrantPluginCapabilitiesRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
+        InstallPluginRequest, OpmlImportRequest, PluginManifestV1, PreviewCaptureRequest,
+        RefreshSourcesRequest, ReviewVocabCardRequest, RotateE2eePassphraseRequest,
+        SiteCaptureRule, SiteDiscoverRequest, SubscribeSourceRequest, SynthesisExportRequest,
+        TranslateBlocksRequest, UnlockE2eeRequest, UpdateFenceSettingsRequest, UserRole,
+        VocabReviewRating,
     },
     net::{AllowlistPolicy, SsrfGuard},
+    plugin,
     secrets::SecretVault,
+    synthesis,
     translation::TranslationService,
     vocab::{self, UpsertVocabCardInput},
     ControlStore, UserStore,
@@ -164,6 +172,21 @@ enum Commands {
     E2ee {
         #[command(subcommand)]
         action: E2eeAction,
+    },
+    /// Hard spoiler-fence reading agent: summaries, character/concept cards, Q&A, and fence settings
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// Knowledge synthesis graph, fenced extraction, daily digests, and Obsidian/Markdown export
+    Synthesis {
+        #[command(subcommand)]
+        action: SynthesisAction,
+    },
+    /// Zero-privilege capability-gated plugin manifest management, evaluation, and audit logs
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
     },
 }
 
@@ -332,6 +355,171 @@ enum E2eeAction {
         blobs_dir: Option<PathBuf>,
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentAction {
+    /// Generate a spoiler-fenced cited summary of a document
+    Summary {
+        document_id: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        target_sentences: Option<u16>,
+        #[arg(long)]
+        include_footnotes: bool,
+        #[arg(long)]
+        provider_id: Option<String>,
+    },
+    /// Extract spoiler-fenced character & concept cards for a document
+    Cards {
+        document_id: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        max_cards: Option<u16>,
+        #[arg(long)]
+        include_footnotes: bool,
+    },
+    /// Ask a spoiler-fenced question grounded strictly in visible citations
+    Ask {
+        document_id: String,
+        question: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        thread_id: Option<String>,
+        #[arg(long)]
+        include_footnotes: bool,
+        #[arg(long)]
+        provider_id: Option<String>,
+    },
+    /// Inspect or update local operational spoiler-fence settings
+    FenceSettings {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        /// Strictness mode: sentence | block | chapter
+        #[arg(long)]
+        strictness: Option<String>,
+        /// Anchor policy: follow_cursor | session_high_water_mark | pinned_cursor
+        #[arg(long)]
+        anchor_policy: Option<String>,
+        #[arg(long)]
+        pinned_chapter: Option<u32>,
+        #[arg(long)]
+        pinned_block: Option<u32>,
+        #[arg(long)]
+        pinned_sentence: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SynthesisAction {
+    /// Extract fenced knowledge entities and co-occurrence edges into proposals (or auto-confirm)
+    Extract {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long = "document-id")]
+        document_ids: Vec<String>,
+        #[arg(long)]
+        auto_confirm: bool,
+    },
+    /// Dump the current knowledge graph snapshot (entities, edges, notes, clusters, proposals)
+    Graph {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+    /// Generate (or list) spoiler-fenced UTC daily digests
+    Digest {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        provider_id: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Export knowledge notes & entities to an Obsidian vault / Markdown directory (or print bundle JSON)
+    Export {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Export format: obsidian_vault | markdown_dir
+        #[arg(long, default_value = "obsidian_vault")]
+        format: String,
+        #[arg(long)]
+        include_digests: bool,
+        #[arg(long)]
+        overwrite_conflicts: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginAction {
+    /// List installed plugins and their active capability grants
+    List {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+    /// Validate and install a PluginManifestV1 JSON file (zero-privilege disabled by default)
+    Install {
+        manifest: PathBuf,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+    /// Grant explicit capabilities and enable/disable an installed plugin
+    Grant {
+        plugin_id: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        /// JSON array of Capability objects to grant (default: [])
+        #[arg(long)]
+        capabilities_json: Option<String>,
+        /// Grant all declared capabilities supported in M4 (excluding emit_domain_command)
+        #[arg(long)]
+        all_declared: bool,
+        /// Disable the plugin instead of enabling it
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        expires_in_days: Option<u32>,
+    },
+    /// Evaluate a plugin contribution or capability call inside the sandbox
+    Eval {
+        plugin_id: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        document_id: Option<String>,
+        #[arg(long)]
+        contribution_id: Option<String>,
+        /// Optional JSON-serialized Capability to invoke directly
+        #[arg(long)]
+        capability_json: Option<String>,
+    },
+    /// Inspect append-only plugin capability allow/deny audit entries
+    Audit {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        plugin_id: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
 }
 
@@ -817,6 +1005,326 @@ async fn main() -> anyhow::Result<()> {
                 let coordinator = E2eeSyncCoordinator::new(SsrfGuard::default());
                 let report = coordinator.sync_now(store, cas, secret_vault).await?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        },
+        Commands::Agent { action } => match action {
+            AgentAction::Summary {
+                document_id,
+                db,
+                vault,
+                target_sentences,
+                include_footnotes,
+                provider_id,
+            } => {
+                let vault_path = vault.unwrap_or_else(|| default_sibling_path(&db, "secrets.json"));
+                let store = UserStore::open(db)?;
+                let secret_vault = SecretVault::new(vault_path);
+                let ai = AiProviderService::new(SsrfGuard::default());
+                let view = FencedStoreView::new(&store);
+                let resp = synthesis::summarize_document(
+                    &view,
+                    &ai,
+                    &secret_vault,
+                    true,
+                    &AgentSummaryRequest {
+                        document_id,
+                        target_sentences,
+                        include_footnotes,
+                        provider_id,
+                        max_cursor: None,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            AgentAction::Cards {
+                document_id,
+                db,
+                max_cards,
+                include_footnotes,
+            } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let resp = synthesis::build_character_concept_cards(
+                    &view,
+                    &AgentCardsRequest {
+                        document_id,
+                        max_cards,
+                        include_footnotes,
+                        max_cursor: None,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            AgentAction::Ask {
+                document_id,
+                question,
+                db,
+                vault,
+                thread_id,
+                include_footnotes,
+                provider_id,
+            } => {
+                let vault_path = vault.unwrap_or_else(|| default_sibling_path(&db, "secrets.json"));
+                let store = UserStore::open(db)?;
+                let secret_vault = SecretVault::new(vault_path);
+                let ai = AiProviderService::new(SsrfGuard::default());
+                let view = FencedStoreView::new(&store);
+                let resp = synthesis::ask_reading_agent(
+                    &view,
+                    &ai,
+                    &secret_vault,
+                    true,
+                    &AgentAskRequest {
+                        document_id,
+                        thread_id,
+                        question,
+                        include_footnotes,
+                        provider_id,
+                        max_cursor: None,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            AgentAction::FenceSettings {
+                db,
+                strictness,
+                anchor_policy,
+                pinned_chapter,
+                pinned_block,
+                pinned_sentence,
+            } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let current = view.get_fence_settings()?;
+                let updating = strictness.is_some()
+                    || anchor_policy.is_some()
+                    || pinned_chapter.is_some()
+                    || pinned_block.is_some()
+                    || pinned_sentence.is_some();
+                let result = if updating {
+                    let next_strictness = match strictness.as_deref().map(str::trim) {
+                        None => current.strictness,
+                        Some("sentence") => FenceStrictness::Sentence,
+                        Some("block") => FenceStrictness::Block,
+                        Some("chapter") => FenceStrictness::Chapter,
+                        Some(other) => anyhow::bail!(
+                            "Invalid strictness '{}': expected sentence | block | chapter",
+                            other
+                        ),
+                    };
+                    let next_policy = match anchor_policy.as_deref().map(str::trim) {
+                        None => current.anchor_policy,
+                        Some("follow_cursor") => FenceAnchorPolicy::FollowCursor,
+                        Some("session_high_water_mark") => FenceAnchorPolicy::SessionHighWaterMark,
+                        Some("pinned_cursor") => FenceAnchorPolicy::PinnedCursor,
+                        Some(other) => anyhow::bail!(
+                            "Invalid anchor policy '{}': expected follow_cursor | session_high_water_mark | pinned_cursor",
+                            other
+                        ),
+                    };
+                    view.update_fence_settings(&UpdateFenceSettingsRequest {
+                        strictness: next_strictness,
+                        anchor_policy: next_policy,
+                        pinned_chapter: pinned_chapter.or(current.pinned_chapter),
+                        pinned_block: pinned_block.or(current.pinned_block),
+                        pinned_sentence: pinned_sentence.or(current.pinned_sentence),
+                    })?
+                } else {
+                    current
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        },
+        Commands::Synthesis { action } => match action {
+            SynthesisAction::Extract {
+                db,
+                document_ids,
+                auto_confirm,
+            } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let req = ExtractKnowledgeRequest {
+                    document_ids: if document_ids.is_empty() {
+                        None
+                    } else {
+                        Some(document_ids)
+                    },
+                    auto_confirm,
+                };
+                let resp = synthesis::extract_knowledge(&view, &req)?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            SynthesisAction::Graph { db } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let graph = synthesis::get_knowledge_graph(&view)?;
+                println!("{}", serde_json::to_string_pretty(&graph)?);
+            }
+            SynthesisAction::Digest {
+                db,
+                vault,
+                date,
+                force,
+                provider_id,
+                list,
+                limit,
+            } => {
+                let store = UserStore::open(&db)?;
+                let view = FencedStoreView::new(&store);
+                if list {
+                    let digests = view.list_daily_digests(limit.clamp(1, 365))?;
+                    println!("{}", serde_json::to_string_pretty(&digests)?);
+                } else {
+                    let vault_path =
+                        vault.unwrap_or_else(|| default_sibling_path(&db, "secrets.json"));
+                    let secret_vault = SecretVault::new(vault_path);
+                    let ai = AiProviderService::new(SsrfGuard::default());
+                    let record = synthesis::generate_daily_digest(
+                        &view,
+                        &ai,
+                        &secret_vault,
+                        true,
+                        &GenerateDailyDigestRequest {
+                            digest_date: date,
+                            force,
+                            provider_id,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&record)?);
+                }
+            }
+            SynthesisAction::Export {
+                db,
+                out_dir,
+                format,
+                include_digests,
+                overwrite_conflicts,
+            } => {
+                let target_format = match format.trim() {
+                    "obsidian_vault" => ExportTargetKind::ObsidianVault,
+                    "markdown_dir" => ExportTargetKind::MarkdownDir,
+                    other => anyhow::bail!(
+                        "Invalid export format '{}': expected obsidian_vault | markdown_dir",
+                        other
+                    ),
+                };
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let req = SynthesisExportRequest {
+                    format: target_format,
+                    include_digests,
+                    overwrite_conflicts,
+                };
+                if let Some(dir) = out_dir {
+                    let report = synthesis::export_to_directory(&view, &dir, &req)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let bundle = synthesis::render_export_bundle(&view, &req)?;
+                    println!("{}", serde_json::to_string_pretty(&bundle)?);
+                }
+            }
+        },
+        Commands::Plugin { action } => match action {
+            PluginAction::List { db } => {
+                let store = UserStore::open(db)?;
+                let plugins = FencedStoreView::new(&store).list_plugin_records()?;
+                println!("{}", serde_json::to_string_pretty(&plugins)?);
+            }
+            PluginAction::Install { manifest, db } => {
+                let raw = std::fs::read_to_string(&manifest)?;
+                let parsed: PluginManifestV1 = serde_json::from_str(&raw)?;
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let record = plugin::install_plugin(
+                    &view,
+                    &SsrfGuard::default(),
+                    &InstallPluginRequest { manifest: parsed },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+            PluginAction::Grant {
+                plugin_id,
+                db,
+                capabilities_json,
+                all_declared,
+                disable,
+                expires_in_days,
+            } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let capabilities: Vec<Capability> = if let Some(raw_json) = capabilities_json {
+                    serde_json::from_str(&raw_json)?
+                } else if all_declared {
+                    let existing = view
+                        .get_plugin_record(&plugin_id)?
+                        .ok_or_else(|| anyhow::anyhow!("Plugin '{}' not found", plugin_id))?;
+                    existing
+                        .manifest
+                        .capabilities
+                        .into_iter()
+                        .map(|req| req.capability)
+                        .filter(|cap| !matches!(cap, Capability::EmitDomainCommand { .. }))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let record = plugin::grant_plugin_capabilities(
+                    &view,
+                    &plugin_id,
+                    &GrantPluginCapabilitiesRequest {
+                        capabilities,
+                        enabled: !disable,
+                        expires_in_days,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+            PluginAction::Eval {
+                plugin_id,
+                db,
+                vault,
+                document_id,
+                contribution_id,
+                capability_json,
+            } => {
+                let invoke_capability = match capability_json {
+                    Some(raw_json) => Some(serde_json::from_str::<Capability>(&raw_json)?),
+                    None => None,
+                };
+                let vault_path = vault.unwrap_or_else(|| default_sibling_path(&db, "secrets.json"));
+                let store = UserStore::open(db)?;
+                let secret_vault = SecretVault::new(vault_path);
+                let guard = SsrfGuard::default();
+                let ai = AiProviderService::new(guard.clone());
+                let view = FencedStoreView::new(&store);
+                let resp = plugin::evaluate_plugin(
+                    &view,
+                    &secret_vault,
+                    &guard,
+                    &ai,
+                    true,
+                    &plugin_id,
+                    &EvaluatePluginRequest {
+                        document_id,
+                        contribution_id,
+                        invoke_capability,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            PluginAction::Audit {
+                db,
+                plugin_id,
+                limit,
+            } => {
+                let store = UserStore::open(db)?;
+                let entries = FencedStoreView::new(&store)
+                    .list_plugin_audit(plugin_id.as_deref(), limit.clamp(1, 5000))?;
+                println!("{}", serde_json::to_string_pretty(&entries)?);
             }
         },
     }

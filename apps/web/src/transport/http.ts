@@ -1,5 +1,15 @@
 import type {
   ActivateInviteRequest,
+  AgentAskRequest,
+  AgentAskResponse,
+  AgentCardsRequest,
+  AgentCardsResponse,
+  AgentSummaryRequest,
+  AgentSummaryResponse,
+  AgentThreadDetail,
+  AgentThreadSummary,
+  AiEgressGrant,
+  AiProviderConfig,
   ApiErrorPayload,
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
@@ -13,6 +23,7 @@ import type {
   ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  DailyDigestRecord,
   DictionaryLookupResponse,
   DocumentChapterView,
   DocumentStreamPage,
@@ -21,20 +32,32 @@ import type {
   DomainCommand,
   E2eeStatusSnapshot,
   E2eeSyncReport,
+  EvaluatePluginRequest,
+  EvaluatePluginResponse,
+  ExtractKnowledgeRequest,
+  ExtractKnowledgeResponse,
+  FenceSettings,
   FilterRule,
+  GenerateDailyDigestRequest,
+  GrantPluginCapabilitiesRequest,
   ImapMailboxConfig,
   ImapPullResponse,
   ImportDictionaryRequest,
   ImportDictionaryResponse,
   ImportLibraryFileRequest,
   ImportLibraryFileResponse,
+  InstallPluginRequest,
   InviteCreatedResponse,
   InviteSummary,
+  KnowledgeGraphSnapshot,
   LoginRequest,
   LumiTransport,
+  MergeKnowledgeEntityRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
+  PluginCapabilityAuditEntry,
+  PluginRecord,
   PreviewCaptureRequest,
   PreviewCaptureResponse,
   RebuildReport,
@@ -52,10 +75,15 @@ import type {
   SubscribeSourceRequest,
   SubscribeSourceResponse,
   SyncStatusSnapshot,
+  SynthesisExportBundle,
+  SynthesisExportRequest,
   TranslateBlocksRequest,
   TranslateBlocksResponse,
   TranslationProviderConfig,
   UnlockE2eeRequest,
+  UpdateFenceSettingsRequest,
+  UpsertAiEgressGrantRequest,
+  UpsertAiProviderRequest,
   UpsertTranslationProviderRequest,
   UserSummary,
   VocabCard,
@@ -562,5 +590,231 @@ export class HttpTransport implements LumiTransport {
     return requestJson<E2eeSyncReport>("/e2ee/sync", {
       method: "POST",
     });
+  }
+
+  // M4: Spoiler-Free Reading Agent, Knowledge Synthesis, Daily Digests & Plugin Sandbox
+
+  getFenceSettings(): Promise<FenceSettings> {
+    return requestJson<FenceSettings>("/agent/fence-settings");
+  }
+
+  updateFenceSettings(req: UpdateFenceSettingsRequest): Promise<FenceSettings> {
+    return requestJson<FenceSettings>("/agent/fence-settings", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    });
+  }
+
+  summarizeDocument(req: AgentSummaryRequest): Promise<AgentSummaryResponse> {
+    return requestJson<AgentSummaryResponse>("/agent/summarize", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  getCharacterCards(req: AgentCardsRequest): Promise<AgentCardsResponse> {
+    return requestJson<AgentCardsResponse>("/agent/cards", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  askReadingAgent(req: AgentAskRequest): Promise<AgentAskResponse> {
+    return requestJson<AgentAskResponse>("/agent/ask", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listAgentThreads(documentId?: string): Promise<AgentThreadSummary[]> {
+    const query =
+      documentId !== undefined && documentId.length > 0
+        ? `?${new URLSearchParams({ document_id: documentId }).toString()}`
+        : "";
+    return requestJson<AgentThreadSummary[]>(`/agent/threads${query}`);
+  }
+
+  getAgentThread(threadId: string): Promise<AgentThreadDetail> {
+    return requestJson<AgentThreadDetail>(`/agent/threads/${encodeURIComponent(threadId)}`);
+  }
+
+  listAiProviders(): Promise<AiProviderConfig[]> {
+    return requestJson<AiProviderConfig[]>("/ai/providers");
+  }
+
+  upsertAiProvider(req: UpsertAiProviderRequest): Promise<AiProviderConfig> {
+    return requestJson<AiProviderConfig>("/ai/providers", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteAiProvider(providerId: string): Promise<boolean> {
+    const res = await requestJson<boolean | { deleted: boolean }>(
+      `/ai/providers/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" },
+    );
+    return typeof res === "boolean" ? res : Boolean(res.deleted);
+  }
+
+  listAiEgressGrants(): Promise<AiEgressGrant[]> {
+    return requestJson<AiEgressGrant[]>("/ai/egress-grants");
+  }
+
+  upsertAiEgressGrant(req: UpsertAiEgressGrantRequest): Promise<AiEgressGrant> {
+    return requestJson<AiEgressGrant>("/ai/egress-grants", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteAiEgressGrant(grantId: string): Promise<boolean> {
+    const res = await requestJson<boolean | { deleted: boolean }>(
+      `/ai/egress-grants/${encodeURIComponent(grantId)}`,
+      { method: "DELETE" },
+    );
+    return typeof res === "boolean" ? res : Boolean(res.deleted);
+  }
+
+  getKnowledgeGraph(): Promise<KnowledgeGraphSnapshot> {
+    return requestJson<KnowledgeGraphSnapshot>("/synthesis/graph");
+  }
+
+  extractKnowledge(
+    req: ExtractKnowledgeRequest = { document_ids: null, auto_confirm: false },
+  ): Promise<ExtractKnowledgeResponse> {
+    return requestJson<ExtractKnowledgeResponse>("/synthesis/extract", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  confirmAgentProposal(proposalId: string): Promise<CommitBatchResponse> {
+    return requestJson<CommitBatchResponse>(
+      `/synthesis/proposals/${encodeURIComponent(proposalId)}/confirm`,
+      { method: "POST" },
+    );
+  }
+
+  async discardAgentProposal(proposalId: string): Promise<boolean> {
+    const res = await requestJson<boolean | { discarded?: boolean; deleted?: boolean }>(
+      `/synthesis/proposals/${encodeURIComponent(proposalId)}/discard`,
+      { method: "POST" },
+    );
+    return typeof res === "boolean" ? res : Boolean(res.discarded ?? res.deleted);
+  }
+
+  mergeKnowledgeEntity(req: MergeKnowledgeEntityRequest): Promise<CommitBatchResponse> {
+    return requestJson<CommitBatchResponse>("/synthesis/entities/merge", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listDailyDigests(limit?: number): Promise<DailyDigestRecord[]> {
+    const query =
+      limit !== undefined ? `?${new URLSearchParams({ limit: String(limit) }).toString()}` : "";
+    return requestJson<DailyDigestRecord[]>(`/synthesis/digests${query}`);
+  }
+
+  generateDailyDigest(
+    req: GenerateDailyDigestRequest = { digest_date: null, force: false, provider_id: null },
+  ): Promise<DailyDigestRecord> {
+    return requestJson<DailyDigestRecord>("/synthesis/digests/generate", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  exportSynthesisBundle(
+    req: SynthesisExportRequest = {
+      format: "obsidian_vault",
+      include_digests: true,
+      overwrite_conflicts: false,
+    },
+  ): Promise<SynthesisExportBundle> {
+    return requestJson<SynthesisExportBundle>("/synthesis/export", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async downloadSynthesisZip(
+    req: SynthesisExportRequest = {
+      format: "obsidian_vault",
+      include_digests: true,
+      overwrite_conflicts: false,
+    },
+  ): Promise<Uint8Array> {
+    const response = await fetch("/api/v1/synthesis/export-zip", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  listPlugins(): Promise<PluginRecord[]> {
+    return requestJson<PluginRecord[]>("/plugins");
+  }
+
+  installPlugin(req: InstallPluginRequest): Promise<PluginRecord> {
+    return requestJson<PluginRecord>("/plugins", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  grantPluginCapabilities(
+    pluginId: string,
+    req: GrantPluginCapabilitiesRequest,
+  ): Promise<PluginRecord> {
+    return requestJson<PluginRecord>(`/plugins/${encodeURIComponent(pluginId)}/grants`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async uninstallPlugin(pluginId: string): Promise<boolean> {
+    const res = await requestJson<boolean | { deleted: boolean }>(
+      `/plugins/${encodeURIComponent(pluginId)}`,
+      { method: "DELETE" },
+    );
+    return typeof res === "boolean" ? res : Boolean(res.deleted);
+  }
+
+  evaluatePlugin(
+    pluginId: string,
+    req: EvaluatePluginRequest = {
+      document_id: null,
+      contribution_id: null,
+      invoke_capability: null,
+    },
+  ): Promise<EvaluatePluginResponse> {
+    return requestJson<EvaluatePluginResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/evaluate`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+  }
+
+  listPluginAudit(pluginId?: string, limit?: number): Promise<PluginCapabilityAuditEntry[]> {
+    const params = new URLSearchParams();
+    if (pluginId !== undefined && pluginId.length > 0) {
+      params.set("plugin_id", pluginId);
+    }
+    if (limit !== undefined) {
+      params.set("limit", String(limit));
+    }
+    const query = params.toString();
+    return requestJson<PluginCapabilityAuditEntry[]>(
+      query.length > 0 ? `/plugins/audit?${query}` : "/plugins/audit",
+    );
   }
 }

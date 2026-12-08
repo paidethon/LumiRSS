@@ -579,6 +579,9 @@ mod tests {
             filter_rules: None,
             vocab_cards: None,
             library_metas: None,
+            knowledge_entities: None,
+            knowledge_edges: None,
+            synthesis_notes: None,
         }
     }
 

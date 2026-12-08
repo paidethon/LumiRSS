@@ -133,6 +133,7 @@ export interface ModalDialogProps {
   onOpenChange: (open: boolean) => void;
   title: string;
   description?: string;
+  maxWidth?: number;
   children: React.ReactNode;
 }
 
@@ -141,6 +142,7 @@ export function ModalDialog({
   onOpenChange,
   title,
   description,
+  maxWidth = 540,
   children,
 }: ModalDialogProps): React.ReactElement {
   return (
@@ -160,7 +162,7 @@ export function ModalDialog({
             top: "50%",
             left: "50%",
             transform: "translate(-50%, -50%)",
-            width: "min(540px, calc(100vw - 32px))",
+            width: `min(${maxWidth}px, calc(100vw - 32px))`,
             maxHeight: "calc(100vh - 48px)",
             overflowY: "auto",
             background: "var(--lumi-bg-elevated)",
@@ -365,3 +367,4 @@ export function StatusBanner({
 
 export * from "./multi-modal";
 export * from "./bookshelf-bilingual";
+export * from "./reading-agent";

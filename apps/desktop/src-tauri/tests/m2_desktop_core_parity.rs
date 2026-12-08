@@ -211,6 +211,7 @@ fn reading_cursor(media_position_ms: u64, scroll_ratio: f64) -> ReadingCursor {
         sentence_index: 0,
         scroll_ratio,
         media_position_ms: Some(media_position_ms),
+        revision_id: None,
     }
 }
 

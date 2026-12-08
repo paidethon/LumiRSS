@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -26,6 +27,7 @@ const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 pub struct ControlStore {
     path: PathBuf,
     conn: Mutex<Connection>,
+    dummy_password_hash: String,
 }
 
 impl ControlStore {
@@ -34,9 +36,11 @@ impl ControlStore {
         let conn = open_wal_connection(&path_buf)?;
         ensure_schema_kind(&conn, "control")?;
         Self::migrate(&conn)?;
+        let dummy_password_hash = precomputed_dummy_password_hash()?;
         Ok(Self {
             path: path_buf,
             conn: Mutex::new(conn),
+            dummy_password_hash,
         })
     }
 
@@ -112,6 +116,18 @@ impl ControlStore {
 
     pub fn setup_initial_admin(&self, req: &SetupRequest) -> LumiResult<AuthSuccessResponse> {
         validate_credentials(&req.username, &req.password)?;
+        // Cheap pre-Argon2id fast-reject so completed instances cannot be CPU-starved by setup probes.
+        {
+            let conn = self.conn.lock();
+            let existing: i64 =
+                conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            if existing > 0 {
+                return Err(LumiError::new(
+                    ErrorCode::SetupAlreadyCompleted,
+                    "Initial administrator setup has already been completed",
+                ));
+            }
+        }
         let password_hash = hash_password(&req.password)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -172,7 +188,7 @@ impl ControlStore {
             ));
         }
 
-        let (user, stored_hash) = {
+        let lookup = {
             let conn = self.conn.lock();
             let total_users: i64 =
                 conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
@@ -192,8 +208,8 @@ impl ControlStore {
                 )
                 .optional()?;
 
-            match row {
-                Some((id, uname, phash, role_str, created_at)) => (
+            row.map(|(id, uname, phash, role_str, created_at)| {
+                (
                     UserSummary {
                         id,
                         username: uname,
@@ -201,14 +217,17 @@ impl ControlStore {
                         created_at,
                     },
                     phash,
-                ),
-                None => {
-                    return Err(LumiError::new(
-                        ErrorCode::InvalidCredentials,
-                        "Invalid username or password",
-                    ))
-                }
-            }
+                )
+            })
+        };
+
+        let Some((user, stored_hash)) = lookup else {
+            // Equalize Argon2id work across unknown and known usernames (with DB lock released).
+            let _ = verify_password(&req.password, &self.dummy_password_hash);
+            return Err(LumiError::new(
+                ErrorCode::InvalidCredentials,
+                "Invalid username or password",
+            ));
         };
 
         verify_password(&req.password, &stored_hash)?;
@@ -357,9 +376,48 @@ impl ControlStore {
             ));
         }
         let code_hash = sha256_hex(code_trimmed);
+        let username = req.username.trim().to_string();
+
+        // Phase 1: pre-Argon2id fast-reject under lock (released before hashing).
+        {
+            let pre_now = now_ms();
+            let conn = self.conn.lock();
+            let inv_row: Option<(i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT expires_at, used_by FROM invites WHERE token_sha256 = ?1",
+                    [&code_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (expires_at, used_by) = inv_row.ok_or_else(|| {
+                LumiError::new(ErrorCode::InvalidInvite, "Invalid or expired invite code")
+            })?;
+            if used_by.is_some() || expires_at <= pre_now {
+                return Err(LumiError::new(
+                    ErrorCode::InvalidInvite,
+                    "Invite code has already been used or expired",
+                ));
+            }
+            let taken: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    [&username],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(LumiError::new(
+                    ErrorCode::Conflict,
+                    "Username is already taken",
+                ));
+            }
+        }
+
+        // Phase 2: Argon2id hashing outside DB lock.
         let password_hash = hash_password(&req.password)?;
         let now = now_ms();
 
+        // Phase 3: authoritative TOCTOU-proof write transaction (`BEGIN IMMEDIATE`).
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -382,7 +440,6 @@ impl ControlStore {
             ));
         }
 
-        let username = req.username.trim().to_string();
         let taken: Option<String> = tx
             .query_row(
                 "SELECT id FROM users WHERE username = ?1",
@@ -403,10 +460,17 @@ impl ControlStore {
              VALUES (?1, ?2, ?3, 'member', ?4)",
             params![user_id, username, password_hash, now],
         )?;
-        tx.execute(
-            "UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3",
+        let updated_rows = tx.execute(
+            "UPDATE invites SET used_by = ?1, used_at = ?2
+             WHERE id = ?3 AND used_by IS NULL AND expires_at > ?2",
             params![user_id, now, invite_id],
         )?;
+        if updated_rows != 1 {
+            return Err(LumiError::new(
+                ErrorCode::InvalidInvite,
+                "Invite code has already been used or expired",
+            ));
+        }
 
         let raw_session = generate_secret_token("lumi_sess");
         let sess_hash = sha256_hex(&raw_session);
@@ -439,9 +503,37 @@ impl ControlStore {
 
     pub fn register_public(&self, req: &SetupRequest) -> LumiResult<AuthSuccessResponse> {
         validate_credentials(&req.username, &req.password)?;
+        let username = req.username.trim().to_string();
+
+        // Phase 1: pre-Argon2id fast-reject under lock (released before hashing).
+        {
+            let conn = self.conn.lock();
+            if !self.read_allow_public_registration(&conn)? {
+                return Err(LumiError::new(
+                    ErrorCode::RegistrationDisabled,
+                    "Public registration is disabled on this instance",
+                ));
+            }
+            let taken: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    [&username],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(LumiError::new(
+                    ErrorCode::Conflict,
+                    "Username is already taken",
+                ));
+            }
+        }
+
+        // Phase 2: Argon2id hashing outside DB lock.
         let password_hash = hash_password(&req.password)?;
         let now = now_ms();
 
+        // Phase 3: authoritative re-verification inside `BEGIN IMMEDIATE`.
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !self.read_allow_public_registration(&tx)? {
@@ -451,7 +543,6 @@ impl ControlStore {
             ));
         }
 
-        let username = req.username.trim().to_string();
         let taken: Option<String> = tx
             .query_row(
                 "SELECT id FROM users WHERE username = ?1",
@@ -530,6 +621,60 @@ impl ControlStore {
         Ok(allow)
     }
 
+    pub fn set_user_role(
+        &self,
+        actor_user_id: Option<&str>,
+        target_user_id: &str,
+        role: UserRole,
+    ) -> LumiResult<UserSummary> {
+        let target_id = target_user_id.trim();
+        if target_id.is_empty() {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "Target user ID is required",
+            ));
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT id, username, role, created_at FROM users WHERE id = ?1",
+                [target_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (id, username, previous_role, created_at) = existing.ok_or_else(|| {
+            LumiError::new(ErrorCode::NotFound, format!("User '{target_id}' not found"))
+        })?;
+        let new_role = role.as_str();
+        tx.execute(
+            "UPDATE users SET role = ?1 WHERE id = ?2",
+            params![new_role, id],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+             VALUES (?1, 'set_user_role', ?2, ?3)",
+            params![
+                actor_user_id,
+                serde_json::json!({
+                    "target_user_id": id,
+                    "previous_role": previous_role,
+                    "role": new_role,
+                })
+                .to_string(),
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(UserSummary {
+            id,
+            username,
+            role,
+            created_at,
+        })
+    }
+
     pub fn list_users(&self) -> LumiResult<Vec<UserSummary>> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -602,6 +747,16 @@ fn validate_credentials(username: &str, password: &str) -> LumiResult<()> {
         ));
     }
     Ok(())
+}
+
+fn precomputed_dummy_password_hash() -> LumiResult<String> {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    if let Some(existing) = DUMMY_HASH.get() {
+        return Ok(existing.clone());
+    }
+    let computed = hash_password(&generate_secret_token("lumi_dummy"))?;
+    let _ = DUMMY_HASH.set(computed.clone());
+    Ok(computed)
 }
 
 fn hash_password(password: &str) -> LumiResult<String> {
@@ -713,5 +868,141 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(authed.username, "alice");
+    }
+
+    #[test]
+    fn concurrent_activate_invite_allows_only_single_winner() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(dir.path().join("control.sqlite")).unwrap());
+        let admin = store
+            .setup_initial_admin(&SetupRequest {
+                username: "admin".into(),
+                password: "admin-secure-password".into(),
+            })
+            .unwrap();
+        let invite = store
+            .create_invite(
+                &admin.user.id,
+                &CreateInviteRequest {
+                    note: Some("Race test".into()),
+                    expires_in_hours: Some(24),
+                },
+            )
+            .unwrap();
+
+        const WORKERS: usize = 6;
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for idx in 0..WORKERS {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            let code = invite.invite_code.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                store.activate_invite(&ActivateInviteRequest {
+                    invite_code: code,
+                    username: format!("racer_{idx}"),
+                    password: format!("secure-pass-{idx}-xyz"),
+                })
+            }));
+        }
+
+        let mut successes = 0usize;
+        let mut invalid_invites = 0usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::InvalidInvite);
+                    invalid_invites += 1;
+                }
+            }
+        }
+        assert_eq!(
+            successes, 1,
+            "exactly one concurrent invite redemption must win"
+        );
+        assert_eq!(invalid_invites, WORKERS - 1);
+        assert_eq!(store.list_users().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn setup_fast_reject_login_dummy_hash_and_set_user_role() {
+        let dir = tempdir().unwrap();
+        let store = ControlStore::open(dir.path().join("control.sqlite")).unwrap();
+
+        // Pre-computed dummy hash must be a valid Argon2id PHC string.
+        assert!(store.dummy_password_hash.starts_with("$argon2id$"));
+        assert!(PasswordHash::new(&store.dummy_password_hash).is_ok());
+
+        let admin = store
+            .setup_initial_admin(&SetupRequest {
+                username: "root_admin".into(),
+                password: "root-admin-password-1".into(),
+            })
+            .unwrap();
+
+        // Post-setup fast-reject runs before Argon2id hashing and still returns SetupAlreadyCompleted.
+        let fast_start = std::time::Instant::now();
+        for _ in 0..5 {
+            let err = store
+                .setup_initial_admin(&SetupRequest {
+                    username: "late_user".into(),
+                    password: "late-user-password-1".into(),
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::SetupAlreadyCompleted);
+        }
+        assert!(
+            fast_start.elapsed() < std::time::Duration::from_secs(2),
+            "post-setup fast-reject should avoid repeated Argon2id hashing"
+        );
+
+        // Unknown username must execute dummy Argon2id verify path and return InvalidCredentials.
+        let unknown_err = store
+            .login(&LoginRequest {
+                username: "does_not_exist".into(),
+                password: "wrong-password-123".into(),
+            })
+            .unwrap_err();
+        assert_eq!(unknown_err.code(), ErrorCode::InvalidCredentials);
+
+        let wrong_pw_err = store
+            .login(&LoginRequest {
+                username: "root_admin".into(),
+                password: "wrong-password-123".into(),
+            })
+            .unwrap_err();
+        assert_eq!(wrong_pw_err.code(), ErrorCode::InvalidCredentials);
+
+        // Promote/demote via set_user_role updates users.role and appends audit_log.
+        let demoted = store
+            .set_user_role(Some(&admin.user.id), &admin.user.id, UserRole::Member)
+            .unwrap();
+        assert_eq!(demoted.role, UserRole::Member);
+        let authed = store
+            .authenticate_session(&admin.session_token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(authed.role, UserRole::Member);
+
+        let audit_count: i64 = {
+            let conn = store.conn.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'set_user_role'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(audit_count, 1);
+
+        let missing = store
+            .set_user_role(None, "missing-user-id", UserRole::Admin)
+            .unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::NotFound);
     }
 }

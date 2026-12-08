@@ -393,9 +393,7 @@ export function E2eeVaultModal({
               placeholder={
                 backend === "s3"
                   ? "https://s3.amazonaws.com"
-                  : backend === "memory"
-                    ? "memory://local"
-                    : "https://dav.example.com/dav"
+                  : "https://dav.example.com/dav"
               }
             />
 

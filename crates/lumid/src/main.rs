@@ -61,12 +61,15 @@ async fn main() -> anyhow::Result<()> {
         bind, data_root_display
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await?;
 
     let _ = sched_handle.await;
     Ok(())
@@ -389,11 +392,14 @@ mod tests {
         let server_router = router.clone();
         let mut server_shutdown = shutdown_rx;
         let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(lumid_listener, server_router)
-                .with_graceful_shutdown(async move {
-                    let _ = server_shutdown.changed().await;
-                })
-                .await;
+            let _ = axum::serve(
+                lumid_listener,
+                server_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = server_shutdown.changed().await;
+            })
+            .await;
         });
 
         // 1. Setup admin account
@@ -696,5 +702,348 @@ mod tests {
         let _ = sched_handle.await;
         let _ = server_handle.await;
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn real_router_admin_to_member_demotion_forbids_e2ee_operations() {
+        use lumi_core::models::{
+            ConfigureE2eeRequest, E2eeBackendKind, E2eeStatusSnapshot, RotateE2eePassphraseRequest,
+            UnlockE2eeRequest, UserRole, UserSummary,
+        };
+
+        let dir = tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Setup initial admin (no backend_override on real router)
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"zephyr","password":"admin-password-123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let admin: AuthSuccessResponse =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let bearer = format!("Bearer {}", admin.session_token);
+
+        // 2. Admin initializes an in-memory E2EE vault
+        let cfg_req = ConfigureE2eeRequest {
+            enabled: true,
+            backend: E2eeBackendKind::Memory,
+            endpoint_url: format!("demotion-e2e-{}", admin.user.id),
+            bucket_or_root: "vault".into(),
+            region: None,
+            access_key_or_user: None,
+            secret_key_or_password: None,
+            passphrase: Some("vault-secret-passphrase-2026".into()),
+            allow_private_endpoint: false,
+        };
+        let cfg_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/e2ee/configure")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&cfg_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_res.status(), StatusCode::OK);
+        let configured: E2eeStatusSnapshot =
+            serde_json::from_slice(&cfg_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(configured.vault_id.is_some());
+
+        // 3. Demote admin -> member directly in control.sqlite while reusing existing session token
+        let demoted = state
+            .control
+            .set_user_role(None, &admin.user.id, UserRole::Member)
+            .unwrap();
+        assert_eq!(demoted.role, UserRole::Member);
+
+        let me_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/auth/me")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me_res.status(), StatusCode::OK);
+        let me: UserSummary =
+            serde_json::from_slice(&me_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(me.role, UserRole::Member);
+
+        // 4. Every privileged E2EE endpoint must return 403 Forbidden post-demotion
+        let unlock_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/e2ee/unlock")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&UnlockE2eeRequest {
+                            passphrase: "vault-secret-passphrase-2026".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unlock_res.status(),
+            StatusCode::FORBIDDEN,
+            "Demoted member must receive 403 on /api/v1/e2ee/unlock"
+        );
+
+        let rotate_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/e2ee/rotate-passphrase")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&RotateE2eePassphraseRequest {
+                            old_passphrase: "vault-secret-passphrase-2026".into(),
+                            new_passphrase: "rotated-vault-passphrase-9999".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rotate_res.status(),
+            StatusCode::FORBIDDEN,
+            "Demoted member must receive 403 on /api/v1/e2ee/rotate-passphrase"
+        );
+
+        let sync_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/e2ee/sync")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sync_res.status(),
+            StatusCode::FORBIDDEN,
+            "Demoted member must receive 403 on /api/v1/e2ee/sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn prelogin_argon2_rate_limiter_returns_429() {
+        use axum::extract::ConnectInfo;
+        use lumi_core::{ApiErrorPayload, ErrorCode};
+
+        let dir = tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        let app = build_router(state);
+
+        let peer_a: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+        let peer_b: SocketAddr = "198.51.100.20:40002".parse().unwrap();
+
+        let make_login = |peer: SocketAddr, username: &str| {
+            let mut req = Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "username": username, "password": "" }).to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
+        };
+
+        // Per-(client, account) bucket allows 6 rapid attempts, then rejects the 7th with 429.
+        for attempt in 0..6 {
+            let res = app
+                .clone()
+                .oneshot(make_login(peer_a, "alice"))
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} should reach auth handler before bucket exhaustion"
+            );
+        }
+        let limited_acct = app
+            .clone()
+            .oneshot(make_login(peer_a, "alice"))
+            .await
+            .unwrap();
+        assert_eq!(limited_acct.status(), StatusCode::TOO_MANY_REQUESTS);
+        let acct_payload: ApiErrorPayload =
+            serde_json::from_slice(&limited_acct.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(acct_payload.code, ErrorCode::RateLimited);
+
+        // Remaining 6 tokens in peer_a's per-client bucket (capacity=12) serve distinct accounts,
+        // after which peer_a hits the per-client 429 limit. Allow skipping a rare 1/4096 random
+        // boot-secret stripe collision with `alice`'s exhausted account bucket.
+        let mut drained = 0usize;
+        for idx in 0..16 {
+            let res = app
+                .clone()
+                .oneshot(make_login(peer_a, &format!("other_user_{idx}")))
+                .await
+                .unwrap();
+            if res.status() == StatusCode::UNAUTHORIZED {
+                drained += 1;
+                if drained == 6 {
+                    break;
+                }
+            } else {
+                assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        assert_eq!(drained, 6, "expected 6 remaining per-client auth tokens");
+        let limited_client = app
+            .clone()
+            .oneshot(make_login(peer_a, "fresh_user_after_cap"))
+            .await
+            .unwrap();
+        assert_eq!(limited_client.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Distinct client IPs retain independent token buckets (check two to rule out 1/4096
+        // single-stripe collision under the per-boot random secret).
+        let peer_b2: SocketAddr = "198.51.100.21:40003".parse().unwrap();
+        let peer_b_ok = app
+            .clone()
+            .oneshot(make_login(peer_b, "alice"))
+            .await
+            .unwrap()
+            .status()
+            == StatusCode::UNAUTHORIZED
+            || app
+                .clone()
+                .oneshot(make_login(peer_b2, "alice"))
+                .await
+                .unwrap()
+                .status()
+                == StatusCode::UNAUTHORIZED;
+        assert!(
+            peer_b_ok,
+            "distinct client IP must not be blocked by peer_a"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_tenant_semaphore_acquisition_timeout_returns_429() {
+        use lumi_core::models::ImportLibraryFileRequest;
+        use lumi_core::{ApiErrorPayload, ErrorCode};
+
+        let dir = tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"zephyr","password":"admin-password-123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let admin: AuthSuccessResponse =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let bearer = format!("Bearer {}", admin.session_token);
+
+        let tenant = state.tenant(&admin.user.id).unwrap();
+        // Saturate BOTH per-tenant heavy_parse permits (2) and ALL 4 per-tenant blob_stream permits
+        // without touching the global semaphores.
+        let _hp1 = Arc::clone(&tenant.heavy_parse_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let _hp2 = Arc::clone(&tenant.heavy_parse_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let _bs1 = Arc::clone(&tenant.blob_stream_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let _bs2 = Arc::clone(&tenant.blob_stream_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let _bs3 = Arc::clone(&tenant.blob_stream_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let _bs4 = Arc::clone(&tenant.blob_stream_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let import_req = ImportLibraryFileRequest {
+            filename: "book.md".into(),
+            mime: Some("text/markdown".into()),
+            data_base64: Some("IyBIZWxsbwo=".into()),
+            blob_sha256: None,
+            title_override: None,
+            author_override: None,
+            folder: None,
+        };
+        let import_fut = app.clone().oneshot(
+            Request::post("/api/v1/library/import")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&import_req).unwrap()))
+                .unwrap(),
+        );
+        let blob_fut = app.clone().oneshot(
+            Request::get(
+                "/api/v1/blobs/0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        );
+
+        let (import_res, blob_res) = tokio::join!(import_fut, blob_fut);
+        let import_res = import_res.unwrap();
+        let blob_res = blob_res.unwrap();
+
+        assert_eq!(import_res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let import_err: ApiErrorPayload =
+            serde_json::from_slice(&import_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(import_err.code, ErrorCode::RateLimited);
+
+        assert_eq!(blob_res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let blob_err: ApiErrorPayload =
+            serde_json::from_slice(&blob_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(blob_err.code, ErrorCode::RateLimited);
+
+        // Global semaphores remain untouched because per-tenant semaphores gated first.
+        assert_eq!(state.heavy_parse_semaphore.available_permits(), 4);
+        assert_eq!(state.blob_stream_semaphore.available_permits(), 16);
     }
 }

@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod blobs;
 pub mod capture;
 pub mod coordinates;
@@ -16,10 +17,12 @@ pub mod models;
 pub mod net;
 pub mod object_store;
 pub mod opml;
+pub mod plugin;
 pub mod readability;
 pub mod rules;
 pub mod secrets;
 pub mod sync;
+pub mod synthesis;
 pub mod translation;
 pub mod vocab;
 

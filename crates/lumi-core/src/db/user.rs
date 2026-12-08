@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -14,15 +14,16 @@ use crate::intelligence::{
     cluster_cross_source_stories, compute_document_simhash, rerank_anti_bubble, RankableDocument,
 };
 use crate::models::{
-    Annotation, ApplyFilterRulesRequest, ApplyFilterRulesResponse, CommitBatchResponse,
-    DocumentChapterSummary, DocumentChapterView, DocumentCoordinates, DocumentKind, DocumentState,
-    DocumentStreamItem, DocumentStreamPage, DocumentStreamQuery, DocumentView, DomainCommand,
-    DomainEvent, EventActor, FilterRule, FsrsMemoryState, LibraryDocumentMeta, LibraryFormat,
-    MediaAttachment, ReadingCursor, RebuildReport, RuleValidationState, SearchHit, SiteCaptureRule,
-    Source, SourceCaptureRuleRecord, SourceFetchStatus, SourceKind, StoryClusterSummary,
-    StreamCursor, StreamFilterKind, StreamSortMode, Subscription, SyncPullResponse,
-    SyncPushResponse, SyncRejectedEvent, TocEntry, ViewMode, VocabCard, VocabCardState,
-    WorkspaceSnapshot, PROTOCOL_VERSION,
+    AgentProvenance, Annotation, ApplyFilterRulesRequest, ApplyFilterRulesResponse, CitationAnchor,
+    CommitBatchResponse, DocumentChapterSummary, DocumentChapterView, DocumentCoordinates,
+    DocumentKind, DocumentState, DocumentStreamItem, DocumentStreamPage, DocumentStreamQuery,
+    DocumentView, DomainCommand, DomainEvent, EventActor, FilterRule, FsrsMemoryState,
+    KnowledgeEdge, KnowledgeEntity, KnowledgeEntityKind, KnowledgeRelation, LibraryDocumentMeta,
+    LibraryFormat, MediaAttachment, ReadingCursor, RebuildReport, RuleValidationState, SearchHit,
+    SiteCaptureRule, Source, SourceCaptureRuleRecord, SourceFetchStatus, SourceKind,
+    StoryClusterSummary, StreamCursor, StreamFilterKind, StreamSortMode, Subscription,
+    SyncPullResponse, SyncPushResponse, SyncRejectedEvent, SynthesisNote, SynthesisNoteKind,
+    TocEntry, ViewMode, VocabCard, VocabCardState, WorkspaceSnapshot, PROTOCOL_VERSION,
 };
 use crate::rules::{
     plan_ingest_rule_commands, plan_manual_rule_commands, validate_filter_rule_input,
@@ -31,7 +32,9 @@ use crate::rules::{
 
 const MAX_HLC_FUTURE_DRIFT_MS: i64 = 5 * 60 * 1_000;
 const MAX_SYNC_BATCH_BYTES: usize = 960 * 1024;
+const MAX_COMMAND_JSON_BYTES: usize = 256 * 1024;
 const MAX_CLOCK_JUMP_CLAMP_MS: i64 = 48 * 60 * 60 * 1_000;
+const PROJECTION_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct ScheduledFeedTarget {
@@ -117,6 +120,7 @@ impl UserStore {
             path: path_buf,
             conn: Mutex::new(conn),
         };
+        store.ensure_projection_schema_version()?;
         store.ensure_seed_onboarding()?;
         Ok(store)
     }
@@ -127,10 +131,12 @@ impl UserStore {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         ensure_schema_kind(&conn, "user")?;
         Self::migrate(&conn)?;
-        Ok(Self {
+        let store = Self {
             path: path_buf,
             conn: Mutex::new(conn),
-        })
+        };
+        store.ensure_projection_schema_version()?;
+        Ok(store)
     }
 
     pub fn path(&self) -> &Path {
@@ -702,7 +708,340 @@ impl UserStore {
                  remote_hmac_hex TEXT NOT NULL,
                  byte_length INTEGER NOT NULL,
                  synced_at INTEGER NOT NULL
-             );",
+             );
+
+             -- ==================== M4 METADATA TABLE ====================
+             CREATE TABLE IF NOT EXISTS lumi_meta (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value TEXT NOT NULL
+             );
+
+             -- ==================== M4 DOMAIN PROJECTION TABLES ====================
+             CREATE TABLE IF NOT EXISTS knowledge_entities (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 entity_kind TEXT NOT NULL,
+                 canonical_name TEXT NOT NULL,
+                 name_norm TEXT NOT NULL,
+                 aliases_json TEXT NOT NULL DEFAULT '[]',
+                 description TEXT NOT NULL DEFAULT '',
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT '',
+                 user_hlc INTEGER NOT NULL DEFAULT 0,
+                 user_event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_knowledge_entities_kind_norm
+                 ON knowledge_entities(entity_kind, name_norm);
+
+             CREATE TABLE IF NOT EXISTS knowledge_edges (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 triple_key TEXT NOT NULL UNIQUE,
+                 relation TEXT NOT NULL,
+                 from_entity_id TEXT NOT NULL,
+                 to_entity_id TEXT NOT NULL,
+                 strength_milli INTEGER NOT NULL DEFAULT 500,
+                 evidence_json TEXT NOT NULL DEFAULT '[]',
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_knowledge_edges_from
+                 ON knowledge_edges(from_entity_id);
+             CREATE INDEX IF NOT EXISTS idx_knowledge_edges_to
+                 ON knowledge_edges(to_entity_id);
+
+             CREATE TABLE IF NOT EXISTS synthesis_notes (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 title TEXT NOT NULL,
+                 note_kind TEXT NOT NULL,
+                 markdown TEXT NOT NULL,
+                 entity_ids_json TEXT NOT NULL DEFAULT '[]',
+                 provenance_json TEXT,
+                 updated_hlc INTEGER NOT NULL,
+                 updated_event_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_synthesis_notes_updated
+                 ON synthesis_notes(updated_hlc DESC, id ASC);
+
+             CREATE TABLE IF NOT EXISTS synthesis_note_anchors (
+                 note_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 block_index INTEGER NOT NULL,
+                 sentence_index INTEGER NOT NULL,
+                 char_start INTEGER NOT NULL,
+                 char_end INTEGER NOT NULL,
+                 quote_sha256 TEXT NOT NULL,
+                 quote_prefix TEXT NOT NULL,
+                 PRIMARY KEY (note_id, ordinal)
+             );
+             CREATE INDEX IF NOT EXISTS idx_synthesis_note_anchors_doc
+                 ON synthesis_note_anchors(document_id, chapter_index);
+
+             -- ==================== M4 OPERATIONAL / CACHE TABLES ====================
+             CREATE TABLE IF NOT EXISTS retrieval_spans (
+                 span_id TEXT PRIMARY KEY NOT NULL,
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 is_nonlinear INTEGER NOT NULL DEFAULT 0,
+                 granularity TEXT NOT NULL CHECK (granularity IN ('sentence', 'block')),
+                 block_index INTEGER NOT NULL,
+                 sentence_index INTEGER NOT NULL,
+                 char_start INTEGER NOT NULL,
+                 char_end INTEGER NOT NULL,
+                 chapter_title TEXT,
+                 text TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_retrieval_spans_doc_rev_ch
+                 ON retrieval_spans(document_id, revision_id, chapter_index, char_end);
+             CREATE INDEX IF NOT EXISTS idx_retrieval_spans_doc_coord
+                 ON retrieval_spans(document_id, revision_id, granularity, chapter_index, block_index, sentence_index);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS spans_fts USING fts5(
+                 span_id UNINDEXED,
+                 document_id UNINDEXED,
+                 revision_id UNINDEXED,
+                 text,
+                 tokenize = 'trigram'
+             );
+
+             CREATE TABLE IF NOT EXISTS chapter_anchor_refs (
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 anchor_chapter_index INTEGER NOT NULL,
+                 anchor_char_offset INTEGER NOT NULL,
+                 footnote_chapter_index INTEGER NOT NULL,
+                 PRIMARY KEY (document_id, revision_id, anchor_chapter_index, anchor_char_offset, footnote_chapter_index)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chapter_anchor_refs_lookup
+                 ON chapter_anchor_refs(document_id, revision_id, footnote_chapter_index, anchor_chapter_index, anchor_char_offset);
+
+             CREATE TABLE IF NOT EXISTS chapter_fragment_offsets (
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 fragment_id TEXT NOT NULL,
+                 char_offset INTEGER NOT NULL,
+                 PRIMARY KEY (document_id, revision_id, chapter_index, fragment_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS retrieval_index_state (
+                 document_id TEXT PRIMARY KEY NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapters_digest TEXT NOT NULL,
+                 index_algo_version INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS fence_settings (
+                 singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                 strictness TEXT NOT NULL DEFAULT 'sentence',
+                 anchor_policy TEXT NOT NULL DEFAULT 'follow_cursor',
+                 pinned_chapter INTEGER,
+                 pinned_block INTEGER,
+                 pinned_sentence INTEGER,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS fence_watermarks (
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 block_index INTEGER NOT NULL,
+                 sentence_index INTEGER NOT NULL,
+                 char_limit INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (document_id, revision_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS agent_threads (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 document_id TEXT,
+                 title TEXT NOT NULL,
+                 purpose TEXT NOT NULL,
+                 fence_fingerprint TEXT NOT NULL,
+                 provider_id TEXT,
+                 model_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_threads_doc
+                 ON agent_threads(document_id, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS agent_messages (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 thread_id TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 citations_json TEXT NOT NULL DEFAULT '[]',
+                 statements_json TEXT NOT NULL DEFAULT '[]',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_messages_thread
+                 ON agent_messages(thread_id, created_at ASC, id ASC);
+
+             CREATE TABLE IF NOT EXISTS agent_proposals (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 proposal_kind TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 fence_fingerprint TEXT NOT NULL,
+                 scan_scope TEXT NOT NULL DEFAULT 'full',
+                 state TEXT NOT NULL DEFAULT 'needs_confirmation',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_proposals_state
+                 ON agent_proposals(state, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS ai_providers (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 endpoint_url TEXT,
+                 model TEXT,
+                 allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 max_context_chars INTEGER NOT NULL DEFAULT 24000,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS ai_provider_runtime (
+                 provider_id TEXT PRIMARY KEY NOT NULL,
+                 consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                 backoff_until INTEGER,
+                 last_latency_ms INTEGER,
+                 last_error TEXT,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS ai_egress_grants (
+                 grant_id TEXT PRIMARY KEY NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 scope_kind TEXT NOT NULL,
+                 scope_id TEXT NOT NULL,
+                 allow_metadata INTEGER NOT NULL DEFAULT 0,
+                 allow_body INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 UNIQUE(provider_id, scope_kind, scope_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_egress_grants_lookup
+                 ON ai_egress_grants(provider_id, scope_kind, scope_id);
+
+             CREATE TABLE IF NOT EXISTS ai_egress_log (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 document_id TEXT,
+                 session_id TEXT,
+                 fence_fingerprint TEXT NOT NULL,
+                 grant_id TEXT,
+                 span_count INTEGER NOT NULL,
+                 prompt_chars INTEGER NOT NULL,
+                 prompt_sha256 TEXT NOT NULL,
+                 response_chars INTEGER NOT NULL,
+                 fence_scan TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_egress_log_created
+                 ON ai_egress_log(created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS daily_digests (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 digest_date TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 markdown TEXT NOT NULL,
+                 statements_json TEXT NOT NULL DEFAULT '[]',
+                 unread_stream_count INTEGER NOT NULL DEFAULT 0,
+                 fenced_book_count INTEGER NOT NULL DEFAULT 0,
+                 due_vocab_count INTEGER NOT NULL DEFAULT 0,
+                 generated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_daily_digests_date
+                 ON daily_digests(digest_date DESC);
+
+             CREATE TABLE IF NOT EXISTS cluster_runs (
+                 run_id TEXT PRIMARY KEY NOT NULL,
+                 method TEXT NOT NULL,
+                 params_hash TEXT NOT NULL,
+                 corpus_hash TEXT NOT NULL,
+                 entity_count INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_cluster_runs_created
+                 ON cluster_runs(created_at DESC, run_id DESC);
+
+             CREATE TABLE IF NOT EXISTS topic_clusters (
+                 run_id TEXT NOT NULL,
+                 cluster_id TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 entity_ids_json TEXT NOT NULL DEFAULT '[]',
+                 cohesion REAL NOT NULL DEFAULT 0.0,
+                 size INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (run_id, cluster_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS entity_mentions (
+                 entity_id TEXT NOT NULL,
+                 document_id TEXT NOT NULL,
+                 revision_id TEXT NOT NULL,
+                 chapter_index INTEGER NOT NULL,
+                 block_index INTEGER NOT NULL,
+                 sentence_index INTEGER NOT NULL,
+                 mention_count INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (entity_id, document_id, revision_id, chapter_index, block_index, sentence_index)
+             );
+
+             CREATE TABLE IF NOT EXISTS export_targets (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 kind TEXT NOT NULL,
+                 root_path TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS export_state (
+                 target_id TEXT NOT NULL,
+                 item_id TEXT NOT NULL,
+                 rel_path TEXT NOT NULL,
+                 content_sha256 TEXT NOT NULL,
+                 user_modified INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (target_id, item_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS plugin_manifests (
+                 plugin_id TEXT PRIMARY KEY NOT NULL,
+                 manifest_json TEXT NOT NULL,
+                 manifest_sha256 TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 installed_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS plugin_grants (
+                 plugin_id TEXT PRIMARY KEY NOT NULL,
+                 capabilities_json TEXT NOT NULL DEFAULT '[]',
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 expires_at INTEGER,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS plugin_capability_audit (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 plugin_id TEXT NOT NULL,
+                 capability TEXT NOT NULL,
+                 decision TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
+                 reason TEXT NOT NULL,
+                 payload_sha256 TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_plugin_audit_plugin_time
+                 ON plugin_capability_audit(plugin_id, created_at DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_plugin_audit_time
+                 ON plugin_capability_audit(created_at DESC, id DESC);",
         )?;
         ensure_column_exists(conn, "document_chapter_parts", "chapter_key", "TEXT")?;
         ensure_column_exists(
@@ -962,6 +1301,85 @@ impl UserStore {
         Ok((events, raw_commands, max_scanned_seq))
     }
 
+    fn ensure_projection_schema_version(&self) -> LumiResult<()> {
+        let needs_check = {
+            let conn = self.conn.lock();
+            let lumi_ver: Option<u32> = conn
+                .query_row(
+                    "SELECT value FROM lumi_meta WHERE key = 'projection_schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let schema_ver: Option<u32> = conn
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'projection_schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let current = match (lumi_ver, schema_ver) {
+                (Some(a), Some(b)) => a.min(b),
+                _ => 0,
+            };
+            if current >= PROJECTION_SCHEMA_VERSION {
+                return Ok(());
+            }
+            let has_m4_ops = {
+                let mut stmt = conn.prepare(
+                    "SELECT command_json FROM domain_events
+                     WHERE command_json LIKE '%\"upsert_knowledge_entity\"%'
+                        OR command_json LIKE '%\"delete_knowledge_entity\"%'
+                        OR command_json LIKE '%\"upsert_knowledge_edge\"%'
+                        OR command_json LIKE '%\"delete_knowledge_edge\"%'
+                        OR command_json LIKE '%\"save_synthesis_note\"%'
+                        OR command_json LIKE '%\"delete_synthesis_note\"%'",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(0)?;
+                    if let Ok(cmd) = serde_json::from_str::<DomainCommand>(&raw) {
+                        if matches!(
+                            cmd,
+                            DomainCommand::UpsertKnowledgeEntity { .. }
+                                | DomainCommand::DeleteKnowledgeEntity { .. }
+                                | DomainCommand::UpsertKnowledgeEdge { .. }
+                                | DomainCommand::DeleteKnowledgeEdge { .. }
+                                | DomainCommand::SaveSynthesisNote { .. }
+                                | DomainCommand::DeleteSynthesisNote { .. }
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            has_m4_ops
+        };
+
+        if needs_check {
+            self.rebuild_projections()?;
+        }
+
+        let ver_str = PROJECTION_SCHEMA_VERSION.to_string();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO lumi_meta (key, value) VALUES ('projection_schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&ver_str],
+        )?;
+        conn.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('projection_schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&ver_str],
+        )?;
+        Ok(())
+    }
+
     fn ensure_seed_onboarding(&self) -> LumiResult<()> {
         let head = self.head_seq()?;
         if head > 0 {
@@ -1021,147 +1439,9 @@ impl UserStore {
         actor: EventActor,
         commands: &[DomainCommand],
     ) -> LumiResult<CommitBatchResponse> {
-        if actor == EventActor::User {
-            for cmd in commands {
-                match cmd {
-                    DomainCommand::UpsertFilterRule {
-                        name,
-                        scope,
-                        conditions,
-                        actions,
-                        ..
-                    } => {
-                        validate_filter_rule_input(name, scope, conditions, actions)?;
-                    }
-                    DomainCommand::UpsertSourceCaptureRule { rule, .. } => {
-                        crate::capture::validate_capture_rule(rule)?;
-                    }
-                    DomainCommand::ImportLibraryDocument {
-                        document_id,
-                        title,
-                        total_chapters,
-                        linear_chapters,
-                        revision_id,
-                        ..
-                    } => {
-                        if document_id.trim().is_empty()
-                            || title.trim().is_empty()
-                            || revision_id.trim().is_empty()
-                            || *total_chapters == 0
-                            || *total_chapters > 10_000
-                            || *linear_chapters == 0
-                            || *linear_chapters > *total_chapters
-                        {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "Invalid ImportLibraryDocument metadata or chapter bounds",
-                            ));
-                        }
-                        if serde_json::to_string(cmd)?.len() > 256 * 1024 {
-                            return Err(LumiError::new(
-                                ErrorCode::QuotaExceeded,
-                                "Single ImportLibraryDocument event exceeds 256 KiB limit",
-                            ));
-                        }
-                    }
-                    DomainCommand::AttachLibraryChapter {
-                        document_id,
-                        revision_id,
-                        chapter_index,
-                        part_index,
-                        total_parts,
-                        ..
-                    } => {
-                        if document_id.trim().is_empty()
-                            || revision_id.trim().is_empty()
-                            || *chapter_index >= 10_000
-                            || *total_parts == 0
-                            || *total_parts > 1_024
-                            || *part_index >= *total_parts
-                        {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "Invalid AttachLibraryChapter part or chapter bounds",
-                            ));
-                        }
-                        if serde_json::to_string(cmd)?.len() > 256 * 1024 {
-                            return Err(LumiError::new(
-                                ErrorCode::QuotaExceeded,
-                                "Single AttachLibraryChapter event exceeds 256 KiB limit",
-                            ));
-                        }
-                    }
-                    DomainCommand::SetDocumentState {
-                        document_id,
-                        cursor: Some(c),
-                        ..
-                    } if c.chapter_index > 0 => {
-                        let conn_chk = self.conn.lock();
-                        if let Some(linear_cap) = conn_chk
-                            .query_row(
-                                "SELECT linear_chapters FROM library_document_meta WHERE document_id = ?1",
-                                [document_id.trim()],
-                                |r| r.get::<_, u32>(0),
-                            )
-                            .optional()?
-                        {
-                            if c.chapter_index >= linear_cap {
-                                return Err(LumiError::new(
-                                    ErrorCode::ValidationFailed,
-                                    "Nonlinear footnote or out-of-range chapter cannot overwrite primary reading cursor",
-                                ));
-                            }
-                        }
-                    }
-                    DomainCommand::UpsertVocabCard { id, word, fsrs, .. } => {
-                        if id.trim().is_empty() || word.trim().is_empty() {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "VocabCard id and word are required",
-                            ));
-                        }
-                        if !fsrs.stability.is_finite()
-                            || !fsrs.difficulty.is_finite()
-                            || !fsrs.elapsed_days.is_finite()
-                            || !fsrs.scheduled_days.is_finite()
-                        {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "VocabCard FSRS state must contain finite numbers",
-                            ));
-                        }
-                    }
-                    DomainCommand::RecordVocabReview {
-                        review_id,
-                        card_id,
-                        next_fsrs,
-                        ..
-                    } => {
-                        if review_id.trim().is_empty() || card_id.trim().is_empty() {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "VocabReview review_id and card_id are required",
-                            ));
-                        }
-                        if !next_fsrs.stability.is_finite()
-                            || !next_fsrs.difficulty.is_finite()
-                            || !next_fsrs.elapsed_days.is_finite()
-                            || !next_fsrs.scheduled_days.is_finite()
-                        {
-                            return Err(LumiError::new(
-                                ErrorCode::ValidationFailed,
-                                "VocabReview next_fsrs must contain finite numbers",
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let applied_events = append_commands_in_tx(&tx, actor, commands, false)?;
+        let applied_events = append_commands_in_tx(&tx, actor, commands, false, true)?;
         let head_seq: Option<i64> =
             tx.query_row("SELECT MAX(seq) FROM domain_events", [], |r| r.get(0))?;
         tx.commit()?;
@@ -1390,6 +1670,10 @@ impl UserStore {
         tx.execute_batch(
             "DELETE FROM documents_fts;
              DELETE FROM deleted_tombstones;
+             DELETE FROM synthesis_note_anchors;
+             DELETE FROM synthesis_notes;
+             DELETE FROM knowledge_edges;
+             DELETE FROM knowledge_entities;
              DELETE FROM vocab_reviews;
              DELETE FROM vocab_cards;
              DELETE FROM document_chapters;
@@ -1462,6 +1746,20 @@ impl UserStore {
             "DELETE FROM source_fetch_states
              WHERE source_id NOT IN (SELECT id FROM sources)",
             [],
+        )?;
+
+        // Prune orphaned M4 retrieval index rows while retaining all valid operational tables.
+        tx.execute_batch(
+            "DELETE FROM spans_fts
+              WHERE document_id NOT IN (SELECT id FROM documents);
+             DELETE FROM retrieval_spans
+              WHERE document_id NOT IN (SELECT id FROM documents);
+             DELETE FROM chapter_anchor_refs
+              WHERE document_id NOT IN (SELECT id FROM documents);
+             DELETE FROM chapter_fragment_offsets
+              WHERE document_id NOT IN (SELECT id FROM documents);
+             DELETE FROM retrieval_index_state
+              WHERE document_id NOT IN (SELECT id FROM documents);",
         )?;
 
         let docs_count: i64 = tx.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))?;
@@ -1746,6 +2044,9 @@ impl UserStore {
         let filter_rules = read_filter_rules_on_conn(&conn)?;
         let vocab_cards = read_vocab_cards_on_conn(&conn)?;
         let library_metas = read_all_library_metas_on_conn(&conn)?;
+        let knowledge_entities = read_knowledge_entities_on_conn(&conn)?;
+        let knowledge_edges = read_knowledge_edges_on_conn(&conn)?;
+        let synthesis_notes = read_synthesis_notes_on_conn(&conn)?;
 
         Ok(WorkspaceSnapshot {
             head_seq: head_seq.unwrap_or(0),
@@ -1757,6 +2058,9 @@ impl UserStore {
             filter_rules: Some(filter_rules),
             vocab_cards: Some(vocab_cards),
             library_metas: Some(library_metas),
+            knowledge_entities: Some(knowledge_entities),
+            knowledge_edges: Some(knowledge_edges),
+            synthesis_notes: Some(synthesis_notes),
         })
     }
 
@@ -2982,7 +3286,7 @@ impl UserStore {
 
         let mut ingested_count = 0usize;
         if !commands.is_empty() {
-            let applied = append_commands_in_tx(&tx, params.actor, &commands, false)?;
+            let applied = append_commands_in_tx(&tx, params.actor, &commands, false, false)?;
             ingested_count = applied
                 .iter()
                 .filter(|ev| matches!(ev.command, DomainCommand::IngestDocument { .. }))
@@ -3458,12 +3762,577 @@ pub fn deterministic_ingest_event_id(doc_id: &str, content_hash: &str) -> String
     Uuid::from_bytes(bytes).to_string()
 }
 
+pub(crate) fn normalize_entity_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) || (ch.is_control() && !ch.is_whitespace())
+        {
+            continue;
+        }
+        let folded = match ch as u32 {
+            0xFF01..=0xFF5E => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            0x3000 | 0x00A0 => ' ',
+            _ => ch,
+        };
+        if folded.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in folded.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+pub(crate) fn deterministic_knowledge_entity_id(
+    kind: KnowledgeEntityKind,
+    name_norm: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lumi:ke:v1:");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(b":");
+    hasher.update(name_norm.as_bytes());
+    let digest = hasher.finalize();
+    format!("ke_{}", hex::encode(&digest[..16]))
+}
+
+pub(crate) fn canonical_edge_endpoints<'a>(
+    relation: KnowledgeRelation,
+    from_id: &'a str,
+    to_id: &'a str,
+) -> (&'a str, &'a str) {
+    if relation.is_symmetric() && from_id > to_id {
+        (to_id, from_id)
+    } else {
+        (from_id, to_id)
+    }
+}
+
+pub(crate) fn canonical_edge_triple_key(
+    relation: KnowledgeRelation,
+    from_id: &str,
+    to_id: &str,
+) -> String {
+    let (cf, ct) = canonical_edge_endpoints(relation, from_id, to_id);
+    format!("{}:{cf}:{ct}", relation.as_str())
+}
+
+pub(crate) fn deterministic_knowledge_edge_id(
+    relation: KnowledgeRelation,
+    from_id: &str,
+    to_id: &str,
+) -> String {
+    let (cf, ct) = canonical_edge_endpoints(relation, from_id, to_id);
+    let mut hasher = Sha256::new();
+    hasher.update(b"lumi:ked:v1:");
+    hasher.update(relation.as_str().as_bytes());
+    hasher.update(b":");
+    hasher.update(cf.as_bytes());
+    hasher.update(b":");
+    hasher.update(ct.as_bytes());
+    let digest = hasher.finalize();
+    format!("ked_{}", hex::encode(&digest[..16]))
+}
+
+fn actor_allows(actor: EventActor, cmd: &DomainCommand) -> bool {
+    match actor {
+        EventActor::User | EventActor::Sync => true,
+        EventActor::Scheduler => matches!(
+            cmd,
+            DomainCommand::UpsertSource { .. }
+                | DomainCommand::UpsertSubscription { .. }
+                | DomainCommand::IngestDocument { .. }
+                | DomainCommand::AttachExtractedContent { .. }
+                | DomainCommand::ImportLibraryDocument { .. }
+                | DomainCommand::AttachLibraryChapter { .. }
+                | DomainCommand::SetDocumentViewMode { .. }
+                | DomainCommand::SetDocumentState {
+                    cursor: None,
+                    progress_observed_at: None,
+                    ..
+                }
+        ),
+        EventActor::Agent => matches!(
+            cmd,
+            DomainCommand::UpsertKnowledgeEntity { .. } | DomainCommand::UpsertKnowledgeEdge { .. }
+        ),
+        EventActor::Plugin | EventActor::Unknown => false,
+    }
+}
+
+fn validate_citation_anchor_shape(anchor: &CitationAnchor) -> LumiResult<()> {
+    if anchor.document_id.trim().is_empty() || anchor.char_start > anchor.char_end {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "CitationAnchor requires non-empty document_id and char_start <= char_end",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_fsrs_finite(fsrs: &FsrsMemoryState, label: &str) -> LumiResult<()> {
+    if !fsrs.stability.is_finite()
+        || !fsrs.difficulty.is_finite()
+        || !fsrs.elapsed_days.is_finite()
+        || !fsrs.scheduled_days.is_finite()
+    {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            format!("{label} FSRS state must contain finite numbers"),
+        ));
+    }
+    Ok(())
+}
+
+/// Tier 1 stateless & version-stable validation. Runs on all local writes AND all incoming
+/// remote sync events whose `actor` is known and whose `command` is not `DomainCommand::Unknown`.
+pub(crate) fn validate_command_stateless_and_actor(
+    actor: EventActor,
+    cmd: &DomainCommand,
+    cmd_json_len: usize,
+) -> LumiResult<()> {
+    if actor == EventActor::Unknown {
+        return Err(LumiError::new(
+            ErrorCode::Forbidden,
+            "Unknown event actor is not permitted",
+        ));
+    }
+    if matches!(cmd, DomainCommand::Unknown) {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Unknown domain command cannot be committed",
+        ));
+    }
+    if !actor_allows(actor, cmd) {
+        return Err(LumiError::new(
+            ErrorCode::Forbidden,
+            format!(
+                "Actor '{}' is not permitted to emit this command",
+                actor.as_str()
+            ),
+        ));
+    }
+    if cmd_json_len > MAX_COMMAND_JSON_BYTES {
+        return Err(LumiError::new(
+            ErrorCode::QuotaExceeded,
+            "Single domain command event exceeds 256 KiB limit",
+        ));
+    }
+    match cmd {
+        DomainCommand::UpsertSource { id, title, .. } => {
+            if id.trim().is_empty() || title.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Source id and title are required",
+                ));
+            }
+        }
+        DomainCommand::UpsertSourceCaptureRule { source_id, .. }
+        | DomainCommand::DeleteSourceCaptureRule { source_id } => {
+            if source_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Capture rule source_id is required",
+                ));
+            }
+        }
+        DomainCommand::UpsertSubscription { id, source_id, .. } => {
+            if id.trim().is_empty() || source_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Subscription id and source_id are required",
+                ));
+            }
+        }
+        DomainCommand::RemoveSubscription { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Subscription id is required",
+                ));
+            }
+        }
+        DomainCommand::IngestDocument { id, .. } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Document id is required",
+                ));
+            }
+        }
+        DomainCommand::AttachExtractedContent { document_id, .. }
+        | DomainCommand::SetDocumentViewMode { document_id, .. }
+        | DomainCommand::PromoteToLibrary { document_id } => {
+            if document_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "document_id is required",
+                ));
+            }
+        }
+        DomainCommand::SetDocumentState {
+            document_id,
+            cursor,
+            ..
+        } => {
+            if document_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "SetDocumentState document_id is required",
+                ));
+            }
+            if let Some(c) = cursor {
+                if !c.scroll_ratio.is_finite() {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "ReadingCursor scroll_ratio must be finite",
+                    ));
+                }
+            }
+        }
+        DomainCommand::UpsertFilterRule { id, .. } | DomainCommand::DeleteFilterRule { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "FilterRule id is required",
+                ));
+            }
+        }
+        DomainCommand::SaveAnnotation {
+            id, document_id, ..
+        } => {
+            if id.trim().is_empty() || document_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Annotation id and document_id are required",
+                ));
+            }
+        }
+        DomainCommand::DeleteAnnotation { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Annotation id is required",
+                ));
+            }
+        }
+        DomainCommand::ImportLibraryDocument {
+            document_id,
+            title,
+            total_chapters,
+            linear_chapters,
+            revision_id,
+            ..
+        } => {
+            if document_id.trim().is_empty()
+                || title.trim().is_empty()
+                || revision_id.trim().is_empty()
+                || *total_chapters == 0
+                || *total_chapters > 10_000
+                || *linear_chapters == 0
+                || *linear_chapters > *total_chapters
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Invalid ImportLibraryDocument metadata or chapter bounds",
+                ));
+            }
+        }
+        DomainCommand::AttachLibraryChapter {
+            document_id,
+            revision_id,
+            chapter_index,
+            part_index,
+            total_parts,
+            ..
+        } => {
+            if document_id.trim().is_empty()
+                || revision_id.trim().is_empty()
+                || *chapter_index >= 10_000
+                || *total_parts == 0
+                || *total_parts > 1_024
+                || *part_index >= *total_parts
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Invalid AttachLibraryChapter part or chapter bounds",
+                ));
+            }
+        }
+        DomainCommand::UpsertVocabCard { id, word, fsrs, .. } => {
+            if id.trim().is_empty() || word.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "VocabCard id and word are required",
+                ));
+            }
+            validate_fsrs_finite(fsrs, "VocabCard")?;
+        }
+        DomainCommand::DeleteVocabCard { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "VocabCard id is required",
+                ));
+            }
+        }
+        DomainCommand::RecordVocabReview {
+            review_id,
+            card_id,
+            next_fsrs,
+            ..
+        } => {
+            if review_id.trim().is_empty() || card_id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "VocabReview review_id and card_id are required",
+                ));
+            }
+            validate_fsrs_finite(next_fsrs, "VocabReview")?;
+        }
+        DomainCommand::UpsertKnowledgeEntity {
+            id,
+            entity_kind,
+            canonical_name,
+            name_norm,
+            ..
+        } => {
+            if id.trim().is_empty()
+                || canonical_name.trim().is_empty()
+                || name_norm.trim().is_empty()
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEntity id, canonical_name, and name_norm are required",
+                ));
+            }
+            let expected_id = deterministic_knowledge_entity_id(*entity_kind, name_norm);
+            if *id != expected_id {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEntity id does not match deterministic SHA-256 of (entity_kind, name_norm)",
+                ));
+            }
+        }
+        DomainCommand::DeleteKnowledgeEntity { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEntity id is required",
+                ));
+            }
+        }
+        DomainCommand::UpsertKnowledgeEdge {
+            id,
+            relation,
+            from_entity_id,
+            to_entity_id,
+            strength_milli,
+            evidence,
+        } => {
+            if id.trim().is_empty()
+                || from_entity_id.trim().is_empty()
+                || to_entity_id.trim().is_empty()
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEdge id, from_entity_id, and to_entity_id are required",
+                ));
+            }
+            if from_entity_id == to_entity_id {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEdge cannot reference the same entity for both endpoints",
+                ));
+            }
+            if *strength_milli > 1_000 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEdge strength_milli must be <= 1000",
+                ));
+            }
+            let (cf, ct) = canonical_edge_endpoints(*relation, from_entity_id, to_entity_id);
+            let expected_id = deterministic_knowledge_edge_id(*relation, cf, ct);
+            if *id != expected_id {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "KnowledgeEdge id does not match deterministic canonical edge id",
+                ));
+            }
+            for anchor in evidence {
+                validate_citation_anchor_shape(anchor)?;
+            }
+        }
+        DomainCommand::DeleteKnowledgeEdge {
+            id,
+            relation,
+            from_entity_id,
+            to_entity_id,
+        } => {
+            if id.trim().is_empty()
+                || from_entity_id.trim().is_empty()
+                || to_entity_id.trim().is_empty()
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "DeleteKnowledgeEdge id, from_entity_id, and to_entity_id are required",
+                ));
+            }
+            if from_entity_id == to_entity_id {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "DeleteKnowledgeEdge cannot reference the same entity for both endpoints",
+                ));
+            }
+            let (cf, ct) = canonical_edge_endpoints(*relation, from_entity_id, to_entity_id);
+            let expected_id = deterministic_knowledge_edge_id(*relation, cf, ct);
+            if *id != expected_id {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "DeleteKnowledgeEdge id does not match deterministic canonical edge id",
+                ));
+            }
+        }
+        DomainCommand::SaveSynthesisNote {
+            id, title, anchors, ..
+        } => {
+            if id.trim().is_empty() || title.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "SynthesisNote id and title are required",
+                ));
+            }
+            for anchor in anchors {
+                validate_citation_anchor_shape(anchor)?;
+            }
+        }
+        DomainCommand::DeleteSynthesisNote { id } => {
+            if id.trim().is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "SynthesisNote id is required",
+                ));
+            }
+        }
+        DomainCommand::Unknown => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+/// Tier 2 local-origination-only validation. Runs ONLY in `commit_events` (NEVER on remote
+/// sync / E2EE replay or `rebuild_projections()`).
+fn validate_command_local_origin(conn: &Connection, cmd: &DomainCommand) -> LumiResult<()> {
+    match cmd {
+        DomainCommand::UpsertFilterRule {
+            name,
+            scope,
+            conditions,
+            actions,
+            ..
+        } => {
+            validate_filter_rule_input(name, scope, conditions, actions)?;
+        }
+        DomainCommand::UpsertSourceCaptureRule { rule, .. } => {
+            crate::capture::validate_capture_rule(rule)?;
+        }
+        DomainCommand::SetDocumentState {
+            document_id,
+            cursor: Some(c),
+            ..
+        } => {
+            if let Some((meta_rev, linear_cap)) = conn
+                .query_row(
+                    "SELECT revision_id, linear_chapters FROM library_document_meta WHERE document_id = ?1",
+                    [document_id.trim()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+                )
+                .optional()?
+            {
+                // Server NEVER auto-populates `cursor.revision_id`. Clients must send it explicitly.
+                match c
+                    .revision_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => {
+                        return Err(LumiError::new(
+                            ErrorCode::ValidationFailed,
+                            "Reading cursor for multi-chapter library document requires explicit revision_id",
+                        ));
+                    }
+                    Some(rev) if rev != meta_rev => {
+                        return Err(LumiError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "Stale reading cursor revision_id '{rev}' does not match active revision '{meta_rev}'"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if c.chapter_index >= linear_cap {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "Nonlinear footnote or out-of-range chapter cannot overwrite primary reading cursor",
+                    ));
+                }
+            }
+        }
+        DomainCommand::UpsertKnowledgeEntity {
+            canonical_name,
+            name_norm,
+            ..
+        } => {
+            let expected_norm = normalize_entity_name(canonical_name);
+            if expected_norm.is_empty() || *name_norm != expected_norm {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "UpsertKnowledgeEntity name_norm must equal normalize_entity_name(canonical_name)",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn append_commands_in_tx(
     tx: &Transaction<'_>,
     actor: EventActor,
     commands: &[DomainCommand],
     use_deterministic_ingest_ids: bool,
+    validate_local_origin: bool,
 ) -> LumiResult<Vec<DomainEvent>> {
+    if actor == EventActor::Unknown {
+        return Err(LumiError::new(
+            ErrorCode::Forbidden,
+            "Unknown event actor is not permitted for local writes",
+        ));
+    }
     let last_hlc: Option<i64> =
         tx.query_row("SELECT MAX(hlc_ts) FROM domain_events", [], |r| r.get(0))?;
     let now = now_ms();
@@ -3476,6 +4345,12 @@ fn append_commands_in_tx(
     let mut applied_events = Vec::with_capacity(commands.len());
 
     for cmd in commands {
+        let cmd_json = serde_json::to_string(cmd)?;
+        validate_command_stateless_and_actor(actor, cmd, cmd_json.len())?;
+        if validate_local_origin {
+            validate_command_local_origin(tx, cmd)?;
+        }
+
         let event_id = if use_deterministic_ingest_ids {
             match cmd {
                 DomainCommand::IngestDocument {
@@ -3518,7 +4393,6 @@ fn append_commands_in_tx(
         }
 
         hlc += 1;
-        let cmd_json = serde_json::to_string(cmd)?;
         tx.execute(
             "INSERT INTO domain_events (event_id, hlc_ts, actor, command_json, origin_peer)
              VALUES (?1, ?2, ?3, ?4, NULL)",
@@ -3615,6 +4489,16 @@ fn apply_remote_batch_in_tx(
                 }
                 None => (serde_json::to_string(&ev.command)?, ev.command.clone()),
             };
+            // Forward-compatible sync (Note E): store unknown actors / unknown commands inertly
+            // without escalating to `User`; validate all known-actor, known-command events.
+            if ev.actor != EventActor::Unknown && !matches!(effective_cmd, DomainCommand::Unknown) {
+                validate_command_stateless_and_actor(ev.actor, &effective_cmd, cmd_json.len())?;
+            } else if cmd_json.len() > MAX_COMMAND_JSON_BYTES {
+                return Err(LumiError::new(
+                    ErrorCode::QuotaExceeded,
+                    "Remote domain command event exceeds 256 KiB limit",
+                ));
+            }
             tx.execute(
                 "INSERT INTO domain_events (event_id, hlc_ts, actor, command_json, origin_peer)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -4000,6 +4884,9 @@ fn hlc_wins(incoming_ts: i64, incoming_eid: &str, cur_ts: i64, cur_eid: &str) ->
 }
 
 fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
+    if ev.actor == EventActor::Unknown || matches!(ev.command, DomainCommand::Unknown) {
+        return Ok(());
+    }
     let ts = ev.hlc_ts;
     let eid = ev.event_id.as_str();
     match &ev.command {
@@ -4649,6 +5536,7 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     sentence_index: 0,
                     scroll_ratio: next_media_ratio.unwrap_or(0.0),
                     media_position_ms: Some(pos),
+                    revision_id: None,
                 })
             };
 
@@ -5475,6 +6363,473 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
 
             sync_card_fsrs_with_winning_review(tx, cid)?;
         }
+        DomainCommand::UpsertKnowledgeEntity {
+            id,
+            entity_kind,
+            canonical_name,
+            name_norm,
+            aliases,
+            description,
+        } => {
+            let ent_id = id.trim();
+            let clean_name = canonical_name.trim();
+            if ent_id.is_empty()
+                || clean_name.is_empty()
+                || name_norm.trim().is_empty()
+                || ent_id != deterministic_knowledge_entity_id(*entity_kind, name_norm)
+            {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "knowledge_entity", ent_id, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "knowledge_entity", ent_id, ts, eid)?;
+
+            let mut incoming_aliases: BTreeSet<String> = aliases
+                .iter()
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let clean_desc = description.trim();
+
+            type ExistingEntityRow = (
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                String,
+            );
+            let existing: Option<ExistingEntityRow> = tx
+                .query_row(
+                    "SELECT entity_kind, canonical_name, name_norm, aliases_json, description,
+                            updated_hlc, COALESCE(updated_event_id, ''),
+                            COALESCE(user_hlc, 0), COALESCE(user_event_id, '')
+                     FROM knowledge_entities WHERE id = ?1",
+                    [ent_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            match existing {
+                None => {
+                    let alias_vec: Vec<String> = incoming_aliases.into_iter().collect();
+                    let aliases_json = serde_json::to_string(&alias_vec)?;
+                    let (u_hlc, u_eid) = if ev.actor == EventActor::Agent {
+                        (0, "")
+                    } else {
+                        (ts, eid)
+                    };
+                    tx.execute(
+                        "INSERT INTO knowledge_entities
+                            (id, entity_kind, canonical_name, name_norm, aliases_json, description,
+                             updated_hlc, updated_event_id, user_hlc, user_event_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            ent_id,
+                            entity_kind.as_str(),
+                            clean_name,
+                            name_norm,
+                            aliases_json,
+                            clean_desc,
+                            ts,
+                            eid,
+                            u_hlc,
+                            u_eid,
+                        ],
+                    )?;
+                }
+                Some((
+                    _,
+                    cur_name,
+                    _,
+                    cur_aliases_json,
+                    cur_desc,
+                    cur_hlc,
+                    cur_eid,
+                    cur_user_hlc,
+                    cur_user_eid,
+                )) => {
+                    if ev.actor == EventActor::Agent {
+                        // Note H: Agent upserts merge aliases (sorted & deduplicated) and ONLY set
+                        // description when the existing description is empty (never clobbering user curation).
+                        let cur_aliases: Vec<String> =
+                            serde_json::from_str(&cur_aliases_json).unwrap_or_default();
+                        for a in cur_aliases {
+                            let t = a.trim();
+                            if !t.is_empty() {
+                                incoming_aliases.insert(t.to_string());
+                            }
+                        }
+                        let merged_aliases: Vec<String> = incoming_aliases.into_iter().collect();
+                        let aliases_json = serde_json::to_string(&merged_aliases)?;
+                        let next_desc = if cur_desc.trim().is_empty() && !clean_desc.is_empty() {
+                            clean_desc
+                        } else {
+                            cur_desc.as_str()
+                        };
+                        let next_name = if cur_name.trim().is_empty() {
+                            clean_name
+                        } else {
+                            cur_name.as_str()
+                        };
+                        let (next_hlc, next_eid) = if hlc_wins(ts, eid, cur_hlc, &cur_eid) {
+                            (ts, eid)
+                        } else {
+                            (cur_hlc, cur_eid.as_str())
+                        };
+                        tx.execute(
+                            "UPDATE knowledge_entities
+                             SET canonical_name = ?2,
+                                 aliases_json = ?3,
+                                 description = ?4,
+                                 updated_hlc = ?5,
+                                 updated_event_id = ?6
+                             WHERE id = ?1",
+                            params![
+                                ent_id,
+                                next_name,
+                                aliases_json,
+                                next_desc,
+                                next_hlc,
+                                next_eid,
+                            ],
+                        )?;
+                    } else if hlc_wins(ts, eid, cur_user_hlc, &cur_user_eid) {
+                        // If a newer Agent event already landed out-of-order, preserve its merged aliases
+                        // while applying the user's curated canonical_name and description.
+                        let user_beats_all = hlc_wins(ts, eid, cur_hlc, &cur_eid);
+                        if !user_beats_all {
+                            let cur_aliases: Vec<String> =
+                                serde_json::from_str(&cur_aliases_json).unwrap_or_default();
+                            for a in cur_aliases {
+                                let t = a.trim();
+                                if !t.is_empty() {
+                                    incoming_aliases.insert(t.to_string());
+                                }
+                            }
+                        }
+                        let alias_vec: Vec<String> = incoming_aliases.into_iter().collect();
+                        let aliases_json = serde_json::to_string(&alias_vec)?;
+                        let (next_hlc, next_eid) = if user_beats_all {
+                            (ts, eid)
+                        } else {
+                            (cur_hlc, cur_eid.as_str())
+                        };
+                        tx.execute(
+                            "UPDATE knowledge_entities
+                             SET entity_kind = ?2,
+                                 canonical_name = ?3,
+                                 name_norm = ?4,
+                                 aliases_json = ?5,
+                                 description = ?6,
+                                 updated_hlc = ?7,
+                                 updated_event_id = ?8,
+                                 user_hlc = ?9,
+                                 user_event_id = ?10
+                             WHERE id = ?1",
+                            params![
+                                ent_id,
+                                entity_kind.as_str(),
+                                clean_name,
+                                name_norm,
+                                aliases_json,
+                                clean_desc,
+                                next_hlc,
+                                next_eid,
+                                ts,
+                                eid,
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+        DomainCommand::DeleteKnowledgeEntity { id } => {
+            let ent_id = id.trim();
+            if ent_id.is_empty() {
+                return Ok(());
+            }
+            record_tombstone(tx, "knowledge_entity", ent_id, ts, eid)?;
+            tx.execute(
+                "DELETE FROM knowledge_entities
+                 WHERE id = ?1
+                   AND (updated_hlc < ?2 OR (updated_hlc = ?2 AND updated_event_id <= ?3))",
+                params![ent_id, ts, eid],
+            )?;
+        }
+        DomainCommand::UpsertKnowledgeEdge {
+            id,
+            relation,
+            from_entity_id,
+            to_entity_id,
+            strength_milli,
+            evidence,
+        } => {
+            let edge_id = id.trim();
+            if edge_id.is_empty()
+                || from_entity_id.trim().is_empty()
+                || to_entity_id.trim().is_empty()
+                || from_entity_id == to_entity_id
+                || *strength_milli > 1_000
+            {
+                return Ok(());
+            }
+            let (cf, ct) = canonical_edge_endpoints(*relation, from_entity_id, to_entity_id);
+            if edge_id != deterministic_knowledge_edge_id(*relation, cf, ct) {
+                return Ok(());
+            }
+            let triple_key = canonical_edge_triple_key(*relation, cf, ct);
+            if is_tombstoned_after(tx, "knowledge_edge", &triple_key, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "knowledge_edge", &triple_key, ts, eid)?;
+
+            let mut sorted_evidence = evidence.clone();
+            sorted_evidence.sort();
+            sorted_evidence.dedup();
+
+            let existing: Option<(u32, String, i64, String)> = tx
+                .query_row(
+                    "SELECT strength_milli, evidence_json, updated_hlc, COALESCE(updated_event_id, '')
+                     FROM knowledge_edges WHERE triple_key = ?1",
+                    [&triple_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            match existing {
+                None => {
+                    let ev_json = serde_json::to_string(&sorted_evidence)?;
+                    tx.execute(
+                        "INSERT INTO knowledge_edges
+                            (id, triple_key, relation, from_entity_id, to_entity_id,
+                             strength_milli, evidence_json, updated_hlc, updated_event_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            edge_id,
+                            triple_key,
+                            relation.as_str(),
+                            cf,
+                            ct,
+                            strength_milli,
+                            ev_json,
+                            ts,
+                            eid,
+                        ],
+                    )?;
+                }
+                Some((cur_strength, cur_ev_json, cur_hlc, cur_eid)) => {
+                    if ev.actor == EventActor::Agent {
+                        let mut merged_ev: Vec<CitationAnchor> =
+                            serde_json::from_str(&cur_ev_json).unwrap_or_default();
+                        merged_ev.extend(sorted_evidence);
+                        merged_ev.sort();
+                        merged_ev.dedup();
+                        let ev_json = serde_json::to_string(&merged_ev)?;
+                        let next_strength = if cur_strength == 0 {
+                            *strength_milli
+                        } else {
+                            cur_strength
+                        };
+                        let (next_hlc, next_eid) = if hlc_wins(ts, eid, cur_hlc, &cur_eid) {
+                            (ts, eid)
+                        } else {
+                            (cur_hlc, cur_eid.as_str())
+                        };
+                        tx.execute(
+                            "UPDATE knowledge_edges
+                             SET strength_milli = ?2,
+                                 evidence_json = ?3,
+                                 updated_hlc = ?4,
+                                 updated_event_id = ?5
+                             WHERE triple_key = ?1",
+                            params![triple_key, next_strength, ev_json, next_hlc, next_eid],
+                        )?;
+                    } else if hlc_wins(ts, eid, cur_hlc, &cur_eid) {
+                        let ev_json = serde_json::to_string(&sorted_evidence)?;
+                        tx.execute(
+                            "UPDATE knowledge_edges
+                             SET id = ?2,
+                                 relation = ?3,
+                                 from_entity_id = ?4,
+                                 to_entity_id = ?5,
+                                 strength_milli = ?6,
+                                 evidence_json = ?7,
+                                 updated_hlc = ?8,
+                                 updated_event_id = ?9
+                             WHERE triple_key = ?1",
+                            params![
+                                triple_key,
+                                edge_id,
+                                relation.as_str(),
+                                cf,
+                                ct,
+                                strength_milli,
+                                ev_json,
+                                ts,
+                                eid,
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+        DomainCommand::DeleteKnowledgeEdge {
+            id,
+            relation,
+            from_entity_id,
+            to_entity_id,
+        } => {
+            let edge_id = id.trim();
+            if edge_id.is_empty()
+                || from_entity_id.trim().is_empty()
+                || to_entity_id.trim().is_empty()
+            {
+                return Ok(());
+            }
+            let (cf, ct) = canonical_edge_endpoints(*relation, from_entity_id, to_entity_id);
+            let triple_key = canonical_edge_triple_key(*relation, cf, ct);
+            record_tombstone(tx, "knowledge_edge", &triple_key, ts, eid)?;
+            tx.execute(
+                "DELETE FROM knowledge_edges
+                 WHERE (triple_key = ?1 OR id = ?2)
+                   AND (updated_hlc < ?3 OR (updated_hlc = ?3 AND updated_event_id <= ?4))",
+                params![triple_key, edge_id, ts, eid],
+            )?;
+        }
+        DomainCommand::SaveSynthesisNote {
+            id,
+            title,
+            note_kind,
+            markdown,
+            entity_ids,
+            anchors,
+            provenance,
+        } => {
+            let note_id = id.trim();
+            let clean_title = title.trim();
+            if note_id.is_empty() || clean_title.is_empty() {
+                return Ok(());
+            }
+            if is_tombstoned_after(tx, "synthesis_note", note_id, ts, eid)? {
+                return Ok(());
+            }
+            clear_tombstone_if_older_or_equal(tx, "synthesis_note", note_id, ts, eid)?;
+
+            let existing: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT updated_hlc, COALESCE(updated_event_id, '')
+                     FROM synthesis_notes WHERE id = ?1",
+                    [note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((cur_hlc, cur_eid)) = existing {
+                if !hlc_wins(ts, eid, cur_hlc, &cur_eid) {
+                    return Ok(());
+                }
+            }
+
+            let entity_id_set: BTreeSet<String> = entity_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let entity_ids_vec: Vec<String> = entity_id_set.into_iter().collect();
+            let entity_ids_json = serde_json::to_string(&entity_ids_vec)?;
+            let provenance_json = provenance.as_ref().map(serde_json::to_string).transpose()?;
+
+            tx.execute(
+                "INSERT INTO synthesis_notes
+                    (id, title, note_kind, markdown, entity_ids_json, provenance_json,
+                     updated_hlc, updated_event_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    note_kind = excluded.note_kind,
+                    markdown = excluded.markdown,
+                    entity_ids_json = excluded.entity_ids_json,
+                    provenance_json = excluded.provenance_json,
+                    updated_hlc = excluded.updated_hlc,
+                    updated_event_id = excluded.updated_event_id",
+                params![
+                    note_id,
+                    clean_title,
+                    note_kind.as_str(),
+                    markdown,
+                    entity_ids_json,
+                    provenance_json,
+                    ts,
+                    eid,
+                ],
+            )?;
+
+            tx.execute(
+                "DELETE FROM synthesis_note_anchors WHERE note_id = ?1",
+                [note_id],
+            )?;
+            let mut sorted_anchors = anchors.clone();
+            sorted_anchors.sort();
+            sorted_anchors.dedup();
+            for (ordinal, anchor) in sorted_anchors.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO synthesis_note_anchors
+                        (note_id, ordinal, document_id, revision_id, chapter_index, block_index,
+                         sentence_index, char_start, char_end, quote_sha256, quote_prefix)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        note_id,
+                        ordinal as i64,
+                        anchor.document_id,
+                        anchor.revision_id,
+                        anchor.chapter_index,
+                        anchor.block_index,
+                        anchor.sentence_index,
+                        anchor.char_start,
+                        anchor.char_end,
+                        anchor.quote_sha256,
+                        anchor.quote_prefix,
+                    ],
+                )?;
+            }
+        }
+        DomainCommand::DeleteSynthesisNote { id } => {
+            let note_id = id.trim();
+            if note_id.is_empty() {
+                return Ok(());
+            }
+            record_tombstone(tx, "synthesis_note", note_id, ts, eid)?;
+            let deleted = tx.execute(
+                "DELETE FROM synthesis_notes
+                 WHERE id = ?1
+                   AND (updated_hlc < ?2 OR (updated_hlc = ?2 AND updated_event_id <= ?3))",
+                params![note_id, ts, eid],
+            )?;
+            if deleted > 0 {
+                tx.execute(
+                    "DELETE FROM synthesis_note_anchors WHERE note_id = ?1",
+                    [note_id],
+                )?;
+            }
+        }
         DomainCommand::Unknown => {}
     }
     Ok(())
@@ -5714,6 +7069,128 @@ fn read_vocab_cards_on_conn(conn: &Connection) -> LumiResult<Vec<VocabCard>> {
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn read_knowledge_entities_on_conn(
+    conn: &Connection,
+) -> LumiResult<Vec<KnowledgeEntity>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, entity_kind, canonical_name, name_norm, aliases_json, description, updated_hlc
+         FROM knowledge_entities
+         ORDER BY entity_kind ASC, name_norm ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let kind_str: String = r.get(1)?;
+        let aliases_raw: String = r.get(4)?;
+        let aliases: Vec<String> = serde_json::from_str(&aliases_raw).unwrap_or_default();
+        Ok(KnowledgeEntity {
+            id: r.get(0)?,
+            entity_kind: KnowledgeEntityKind::parse(&kind_str),
+            canonical_name: r.get(2)?,
+            name_norm: r.get(3)?,
+            aliases,
+            description: r.get(5)?,
+            updated_hlc: r.get(6)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn read_knowledge_edges_on_conn(conn: &Connection) -> LumiResult<Vec<KnowledgeEdge>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, relation, from_entity_id, to_entity_id, strength_milli, evidence_json, updated_hlc
+         FROM knowledge_edges
+         WHERE from_entity_id IN (SELECT id FROM knowledge_entities)
+           AND to_entity_id IN (SELECT id FROM knowledge_entities)
+         ORDER BY relation ASC, from_entity_id ASC, to_entity_id ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let rel_str: String = r.get(1)?;
+        let ev_raw: String = r.get(5)?;
+        let evidence: Vec<CitationAnchor> = serde_json::from_str(&ev_raw).unwrap_or_default();
+        Ok(KnowledgeEdge {
+            id: r.get(0)?,
+            relation: KnowledgeRelation::parse(&rel_str),
+            from_entity_id: r.get(2)?,
+            to_entity_id: r.get(3)?,
+            strength_milli: r.get(4)?,
+            evidence,
+            updated_hlc: r.get(6)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn read_synthesis_notes_on_conn(conn: &Connection) -> LumiResult<Vec<SynthesisNote>> {
+    let mut anchors_by_note: HashMap<String, Vec<CitationAnchor>> = HashMap::new();
+    {
+        let mut a_stmt = conn.prepare(
+            "SELECT note_id, document_id, revision_id, chapter_index, block_index, sentence_index,
+                    char_start, char_end, quote_sha256, quote_prefix
+             FROM synthesis_note_anchors
+             ORDER BY note_id ASC, ordinal ASC",
+        )?;
+        let a_rows = a_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CitationAnchor {
+                    document_id: r.get(1)?,
+                    revision_id: r.get(2)?,
+                    chapter_index: r.get(3)?,
+                    block_index: r.get(4)?,
+                    sentence_index: r.get(5)?,
+                    char_start: r.get(6)?,
+                    char_end: r.get(7)?,
+                    quote_sha256: r.get(8)?,
+                    quote_prefix: r.get(9)?,
+                },
+            ))
+        })?;
+        for row in a_rows {
+            let (note_id, anchor) = row?;
+            anchors_by_note.entry(note_id).or_default().push(anchor);
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, title, note_kind, markdown, entity_ids_json, provenance_json, updated_hlc
+         FROM synthesis_notes
+         ORDER BY updated_hlc DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let kind_str: String = r.get(2)?;
+        let eids_raw: String = r.get(4)?;
+        let entity_ids: Vec<String> = serde_json::from_str(&eids_raw).unwrap_or_default();
+        let prov_raw: Option<String> = r.get(5)?;
+        let provenance: Option<AgentProvenance> =
+            prov_raw.and_then(|raw| serde_json::from_str(&raw).ok());
+        Ok((
+            id,
+            r.get::<_, String>(1)?,
+            SynthesisNoteKind::parse(&kind_str),
+            r.get::<_, String>(3)?,
+            entity_ids,
+            provenance,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut notes = Vec::new();
+    for row in rows {
+        let (id, title, note_kind, markdown, entity_ids, provenance, updated_hlc) = row?;
+        let anchors = anchors_by_note.remove(&id).unwrap_or_default();
+        notes.push(SynthesisNote {
+            id,
+            title,
+            note_kind,
+            markdown,
+            entity_ids,
+            anchors,
+            provenance,
+            updated_hlc,
+        });
+    }
+    Ok(notes)
 }
 
 fn sync_card_fsrs_with_winning_review(tx: &Transaction<'_>, card_id: &str) -> LumiResult<()> {
@@ -6171,6 +7648,7 @@ mod tests {
                     sentence_index: 1,
                     scroll_ratio: 0.5,
                     media_position_ms: None,
+                    revision_id: None,
                 }),
                 rule_id: None,
             },
@@ -6187,6 +7665,7 @@ mod tests {
                     sentence_index: 0,
                     scroll_ratio: 0.1,
                     media_position_ms: None,
+                    revision_id: None,
                 }),
                 rule_id: None,
             },
@@ -6470,6 +7949,7 @@ mod tests {
                     sentence_index: 0,
                     scroll_ratio: 0.0,
                     media_position_ms: None,
+                    revision_id: None,
                 }),
                 rule_id: None,
             }],
