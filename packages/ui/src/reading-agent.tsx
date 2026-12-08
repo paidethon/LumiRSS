@@ -124,6 +124,8 @@ export function SpoilerFenceBadge({
   strictnessFallback = "sentence",
   compact = false,
 }: SpoilerFenceBadgeProps): React.ReactElement {
+  const [detailsOpen, setDetailsOpen] = React.useState(false);
+  const detailsId = React.useId();
   const anchorState: AnchorStateLike = manifest?.anchor_state ?? "no_cursor";
   const strictness: FenceStrictnessLike = manifest?.strictness ?? strictnessFallback;
   const stateMeta = ANCHOR_STATE_META[anchorState];
@@ -255,6 +257,118 @@ export function SpoilerFenceBadge({
           已拦截 {droppedCount} 越界片段
         </span>
       ) : null}
+
+      <button
+        type="button"
+        className="lumi-focusable lumi-touch-target lumi-fence-details-toggle"
+        aria-expanded={detailsOpen}
+        aria-controls={detailsId}
+        aria-label={detailsOpen ? "收起防剧透围栏详情" : "展开防剧透围栏详情"}
+        onClick={() => setDetailsOpen((prev) => !prev)}
+        style={{
+          marginLeft: "auto",
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          minHeight: 32,
+          padding: "4px 10px",
+          borderRadius: "999px",
+          border: "1px solid var(--lumi-border)",
+          background: "var(--lumi-bg-surface)",
+          color: "var(--lumi-fg-secondary)",
+          fontSize: 11,
+          fontWeight: 600,
+          cursor: "pointer",
+          touchAction: "manipulation",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {detailsOpen ? "收起" : "详情"}
+      </button>
+
+      {detailsOpen ? (
+        <dl
+          id={detailsId}
+          style={{
+            flexBasis: "100%",
+            margin: "4px 0 0",
+            padding: "8px 10px",
+            borderRadius: "var(--lumi-radius-sm)",
+            border: "1px solid var(--lumi-border)",
+            background: "var(--lumi-bg-surface)",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+            gap: "6px 12px",
+            fontSize: 11,
+            lineHeight: 1.45,
+          }}
+        >
+          <div>
+            <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>严格度</dt>
+            <dd style={{ margin: 0, color: "var(--lumi-fg-primary)" }}>
+              {strictnessLabel}（{strictnessZh}）
+            </dd>
+          </div>
+          <div>
+            <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>
+              上限坐标 (chapter:block:sentence)
+            </dt>
+            <dd
+              style={{
+                margin: 0,
+                color: "var(--lumi-fg-primary)",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+              }}
+            >
+              {ceiling}
+            </dd>
+          </div>
+          <div>
+            <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>脚注章节索引</dt>
+            <dd style={{ margin: 0, color: "var(--lumi-fg-primary)" }}>
+              {footnoteCount > 0 && manifest
+                ? manifest.footnote_chapters_included.join(", ")
+                : "未纳入非线性脚注章节"}
+            </dd>
+          </div>
+          {manifest ? (
+            <>
+              <div>
+                <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>可见章节</dt>
+                <dd style={{ margin: 0, color: "var(--lumi-fg-primary)" }}>
+                  {manifest.visible_chapters} / {manifest.total_chapters}
+                </dd>
+              </div>
+              <div>
+                <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>修订版本</dt>
+                <dd
+                  style={{
+                    margin: 0,
+                    color: "var(--lumi-fg-primary)",
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {manifest.revision_id}
+                </dd>
+              </div>
+              <div>
+                <dt style={{ color: "var(--lumi-fg-muted)", fontWeight: 600 }}>围栏指纹</dt>
+                <dd
+                  style={{
+                    margin: 0,
+                    color: "var(--lumi-fg-primary)",
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {manifest.cursor_fingerprint}
+                </dd>
+              </div>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
     </div>
   );
 }
@@ -265,6 +379,7 @@ export interface CitationChipProps {
   onSelect?: (anchor: CitationAnchorLike) => void;
   disabled?: boolean;
   docLabel?: string;
+  showQuotePreview?: boolean;
 }
 
 export function CitationChip({
@@ -273,7 +388,10 @@ export function CitationChip({
   onSelect,
   disabled = false,
   docLabel,
+  showQuotePreview = false,
 }: CitationChipProps): React.ReactElement {
+  const [focused, setFocused] = React.useState(false);
+  const previewId = React.useId();
   const labelDoc = (docLabel?.trim() || anchor.document_id).trim();
   const tag = `[${labelDoc}#${anchor.chapter_index}:${anchor.block_index}:${anchor.sentence_index}]`;
   const palette = CITATION_STATE_PALETTES[state];
@@ -283,50 +401,89 @@ export function CitationChip({
     ? `跳转引用 ${tag}（第 ${anchor.chapter_index + 1} 章第 ${anchor.block_index + 1} 段第 ${anchor.sentence_index + 1} 句）：${quoteTip}`
     : `跳转引用 ${tag}（第 ${anchor.chapter_index + 1} 章第 ${anchor.block_index + 1} 段第 ${anchor.sentence_index + 1} 句）`;
   const isDisabled = disabled || state === "out_of_fence" || state === "unresolvable" || !onSelect;
+  const previewOpen = Boolean(quoteTip) && (showQuotePreview || focused);
 
   return (
-    <button
-      type="button"
-      className="lumi-focusable"
-      disabled={isDisabled}
-      title={tooltip}
-      aria-label={ariaLabel}
-      data-citation-tag={tag}
-      data-citation-doc={anchor.document_id}
-      data-citation-chapter={anchor.chapter_index}
-      data-citation-block={anchor.block_index}
-      data-citation-sentence={anchor.sentence_index}
-      data-citation-state={state}
-      onClick={() => {
-        if (!isDisabled) {
-          onSelect(anchor);
-        }
-      }}
+    <span
       style={{
         display: "inline-flex",
+        flexWrap: "wrap",
         alignItems: "center",
-        gap: 4,
-        minHeight: 28,
-        padding: "2px 8px",
-        borderRadius: "999px",
-        background: palette.background,
-        color: palette.color,
-        border: palette.border,
-        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-        fontSize: 11,
-        fontWeight: 600,
-        lineHeight: 1.25,
-        cursor: isDisabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.55 : 1,
+        gap: 6,
         verticalAlign: "middle",
-        whiteSpace: "nowrap",
+        maxWidth: "100%",
       }}
     >
-      <span>
-        {tag}
-        {palette.suffix}
-      </span>
-    </button>
+      <button
+        type="button"
+        className="lumi-focusable lumi-citation-chip"
+        disabled={isDisabled}
+        title={tooltip}
+        aria-label={ariaLabel}
+        aria-describedby={previewOpen ? previewId : undefined}
+        data-citation-tag={tag}
+        data-citation-doc={anchor.document_id}
+        data-citation-chapter={anchor.chapter_index}
+        data-citation-block={anchor.block_index}
+        data-citation-sentence={anchor.sentence_index}
+        data-citation-state={state}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onClick={() => {
+          if (!isDisabled) {
+            onSelect(anchor);
+          }
+        }}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 4,
+          minHeight: 36,
+          padding: "6px 12px",
+          borderRadius: "999px",
+          background: palette.background,
+          color: palette.color,
+          border: palette.border,
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+          fontSize: 12,
+          fontWeight: 600,
+          lineHeight: 1.25,
+          cursor: isDisabled ? "not-allowed" : "pointer",
+          opacity: disabled ? 0.55 : 1,
+          touchAction: "manipulation",
+          verticalAlign: "middle",
+          whiteSpace: "nowrap",
+          maxWidth: "100%",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        }}
+      >
+        <span>
+          {tag}
+          {palette.suffix}
+        </span>
+      </button>
+      {previewOpen ? (
+        <span
+          id={previewId}
+          role="note"
+          data-citation-preview="true"
+          style={{
+            fontSize: 11,
+            lineHeight: 1.4,
+            color: "var(--lumi-fg-secondary)",
+            background: "var(--lumi-bg-subtle)",
+            border: "1px solid var(--lumi-border)",
+            borderRadius: "var(--lumi-radius-sm)",
+            padding: "2px 8px",
+            maxWidth: "100%",
+            wordBreak: "break-word",
+          }}
+        >
+          “{quoteTip}”
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -365,12 +522,17 @@ export function DrawerDialog({
             right: 0,
             bottom: 0,
             width: `min(${width}px, 100vw)`,
+            height: "100dvh",
+            maxHeight: "100dvh",
             display: "flex",
             flexDirection: "column",
             background: "var(--lumi-bg-elevated)",
             color: "var(--lumi-fg-primary)",
             borderLeft: "1px solid var(--lumi-border)",
-            padding: "20px",
+            paddingTop: "calc(20px + var(--lumi-safe-top, 0px))",
+            paddingRight: "calc(20px + var(--lumi-safe-right, 0px))",
+            paddingBottom: "calc(20px + var(--lumi-safe-bottom, 0px))",
+            paddingLeft: "calc(20px + var(--lumi-safe-left, 0px))",
             overflowY: "auto",
             zIndex: 51,
           }}

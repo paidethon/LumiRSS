@@ -2,11 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{
+        rand_core::OsRng as ArgonOsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+    },
     Argon2,
 };
+use ed25519_dalek::VerifyingKey;
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -14,12 +17,19 @@ use uuid::Uuid;
 use crate::db::{ensure_schema_kind, now_ms, open_wal_connection};
 use crate::error::{ErrorCode, LumiError, LumiResult};
 use crate::models::{
-    ActivateInviteRequest, AuthSuccessResponse, BootstrapStatus, CreateInviteRequest,
-    InviteCreatedResponse, InviteSummary, LoginRequest, RuntimeHabitat, SetupRequest, UserRole,
-    UserSummary, APP_VERSION, PROTOCOL_VERSION,
+    ActivateInviteRequest, AddPluginTrustRootRequest, AuthSuccessResponse, BootstrapStatus,
+    CreateInviteRequest, CreateMcpTokenRequest, CreateMcpTokenResponse, InviteCreatedResponse,
+    InviteSummary, LoginRequest, McpAccessScope, McpTokenSummary, PluginTrustRoot, RuntimeHabitat,
+    SetupRequest, UserRole, UserSummary, APP_VERSION, PROTOCOL_VERSION,
 };
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+const DEFAULT_MCP_TOKEN_TTL_DAYS: u32 = 90;
+const MIN_MCP_TOKEN_TTL_DAYS: u32 = 1;
+const MAX_MCP_TOKEN_TTL_DAYS: u32 = 365;
+const MCP_TOKEN_PREFIX: &str = "lumi_mcp_";
+const MCP_TOKEN_HEX_LEN: usize = 48;
+const MCP_LAST_USED_THROTTLE_MS: i64 = 60_000;
 
 /// Control-plane database (`control.sqlite`, `schema_kind = "control"`).
 /// Owns accounts, Argon2id credentials, SHA-256 session & one-time invite hashes,
@@ -89,6 +99,29 @@ impl ControlStore {
                 action TEXT NOT NULL,
                 detail_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_access_tokens (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_sha256 TEXT NOT NULL UNIQUE,
+                scope TEXT NOT NULL CHECK (scope IN ('read_fenced_only', 'read_and_propose')),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                last_used_at INTEGER,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_access_tokens_user_id ON mcp_access_tokens(user_id);
+
+            CREATE TABLE IF NOT EXISTS server_plugin_trust_roots (
+                key_id TEXT PRIMARY KEY NOT NULL,
+                label TEXT NOT NULL,
+                pubkey_hex TEXT NOT NULL UNIQUE,
+                fingerprint_sha256 TEXT NOT NULL UNIQUE,
+                added_at INTEGER NOT NULL,
+                revoked_at INTEGER
             );",
         )?;
         Ok(())
@@ -652,6 +685,14 @@ impl ControlStore {
             "UPDATE users SET role = ?1 WHERE id = ?2",
             params![new_role, id],
         )?;
+        if previous_role != new_role {
+            tx.execute(
+                "UPDATE mcp_access_tokens
+                 SET revoked_at = COALESCE(revoked_at, ?1)
+                 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![now, id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
              VALUES (?1, 'set_user_role', ?2, ?3)",
@@ -711,6 +752,432 @@ impl ControlStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn create_mcp_token(
+        &self,
+        user_id: &str,
+        req: &CreateMcpTokenRequest,
+    ) -> LumiResult<CreateMcpTokenResponse> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "User ID is required",
+            ));
+        }
+        let label = req.label.trim();
+        let label_chars = label.chars().count();
+        if label_chars == 0 || label_chars > 64 || label.chars().any(char::is_control) {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "MCP token label must be 1 to 64 printable characters",
+            ));
+        }
+        let expires_in_days = req.expires_in_days.unwrap_or(DEFAULT_MCP_TOKEN_TTL_DAYS);
+        if !(MIN_MCP_TOKEN_TTL_DAYS..=MAX_MCP_TOKEN_TTL_DAYS).contains(&expires_in_days) {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "MCP token expires_in_days must be between {MIN_MCP_TOKEN_TTL_DAYS} and {MAX_MCP_TOKEN_TTL_DAYS}"
+                ),
+            ));
+        }
+
+        let mut entropy = [0u8; 24];
+        OsRng.try_fill_bytes(&mut entropy).map_err(|_| {
+            LumiError::new(
+                ErrorCode::CryptoFailed,
+                "OS randomness unavailable for MCP token generation",
+            )
+        })?;
+        let hex_suffix = hex::encode(entropy);
+        let plaintext_token = format!("{MCP_TOKEN_PREFIX}{hex_suffix}");
+        let token_prefix = format!("{MCP_TOKEN_PREFIX}{}", &hex_suffix[..8]);
+        let token_sha256 = sha256_hex(&plaintext_token);
+
+        let now = now_ms();
+        let ttl_ms = i64::from(expires_in_days) * 24 * 60 * 60 * 1_000;
+        let expires_at = now.saturating_add(ttl_ms);
+        let token_id = Uuid::now_v7().to_string();
+        let scope_str = req.scope.as_str();
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let user_exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM users WHERE id = ?1", [uid], |r| r.get(0))
+            .optional()?;
+        if user_exists.is_none() {
+            return Err(LumiError::new(
+                ErrorCode::NotFound,
+                format!("User '{uid}' not found"),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO mcp_access_tokens
+                (id, user_id, label, token_prefix, token_sha256, scope, created_at, expires_at, last_used_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+            params![
+                token_id,
+                uid,
+                label,
+                token_prefix,
+                token_sha256,
+                scope_str,
+                now,
+                expires_at
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+             VALUES (?1, 'create_mcp_token', ?2, ?3)",
+            params![
+                uid,
+                serde_json::json!({
+                    "token_id": token_id,
+                    "scope": scope_str,
+                    "expires_at": expires_at,
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(CreateMcpTokenResponse {
+            token: McpTokenSummary {
+                id: token_id,
+                user_id: uid.to_string(),
+                label: label.to_string(),
+                token_prefix,
+                scope: req.scope,
+                created_at: now,
+                expires_at,
+                last_used_at: None,
+                revoked_at: None,
+            },
+            plaintext_token,
+        })
+    }
+
+    pub fn list_mcp_tokens(&self, user_id: &str) -> LumiResult<Vec<McpTokenSummary>> {
+        let uid = user_id.trim();
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, label, token_prefix, scope, created_at, expires_at, last_used_at, revoked_at
+             FROM mcp_access_tokens
+             WHERE user_id = ?1
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([uid], |r| {
+            let scope_raw: String = r.get(4)?;
+            Ok(McpTokenSummary {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                label: r.get(2)?,
+                token_prefix: r.get(3)?,
+                scope: McpAccessScope::parse(&scope_raw).unwrap_or(McpAccessScope::ReadFencedOnly),
+                created_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                last_used_at: r.get(7)?,
+                revoked_at: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn revoke_mcp_token(&self, user_id: &str, token_id: &str) -> LumiResult<bool> {
+        let uid = user_id.trim();
+        let tid = token_id.trim();
+        if uid.is_empty() || tid.is_empty() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE mcp_access_tokens
+             SET revoked_at = COALESCE(revoked_at, ?1)
+             WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+            params![now, tid, uid],
+        )?;
+        if updated > 0 {
+            tx.execute(
+                "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+                 VALUES (?1, 'revoke_mcp_token', ?2, ?3)",
+                params![uid, serde_json::json!({ "token_id": tid }).to_string(), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    pub fn revoke_all_mcp_tokens_for_user(&self, user_id: &str) -> LumiResult<usize> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE mcp_access_tokens
+             SET revoked_at = COALESCE(revoked_at, ?1)
+             WHERE user_id = ?2 AND revoked_at IS NULL",
+            params![now, uid],
+        )?;
+        if updated > 0 {
+            tx.execute(
+                "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+                 VALUES (?1, 'revoke_all_mcp_tokens', ?2, ?3)",
+                params![
+                    uid,
+                    serde_json::json!({ "revoked_count": updated }).to_string(),
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn authenticate_mcp_token(
+        &self,
+        raw_token: &str,
+    ) -> LumiResult<Option<(UserSummary, McpAccessScope, String)>> {
+        let trimmed = raw_token.trim();
+        let Some(suffix) = trimmed.strip_prefix(MCP_TOKEN_PREFIX) else {
+            return Ok(None);
+        };
+        if suffix.len() != MCP_TOKEN_HEX_LEN
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(None);
+        }
+        let token_hash = sha256_hex(trimmed);
+        let now = now_ms();
+        let conn = self.conn.lock();
+        type AuthRow = (
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<AuthRow> = conn
+            .query_row(
+                "SELECT u.id, u.username, u.role, u.created_at,
+                        t.id, t.scope, t.expires_at, t.revoked_at, t.last_used_at
+                 FROM mcp_access_tokens t
+                 JOIN users u ON u.id = t.user_id
+                 WHERE t.token_sha256 = ?1",
+                [&token_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            user_id,
+            username,
+            role_str,
+            created_at,
+            token_id,
+            scope_str,
+            expires_at,
+            revoked_at,
+            last_used_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        if revoked_at.is_some() || expires_at <= now {
+            return Ok(None);
+        }
+        let Some(scope) = McpAccessScope::parse(&scope_str) else {
+            return Ok(None);
+        };
+
+        let should_update_last_used = match last_used_at {
+            None => true,
+            Some(prev) => now.saturating_sub(prev) >= MCP_LAST_USED_THROTTLE_MS,
+        };
+        if should_update_last_used {
+            let cutoff = now.saturating_sub(MCP_LAST_USED_THROTTLE_MS);
+            let _ = conn.execute(
+                "UPDATE mcp_access_tokens
+                 SET last_used_at = ?1
+                 WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at <= ?3)",
+                params![now, token_id, cutoff],
+            );
+        }
+
+        Ok(Some((
+            UserSummary {
+                id: user_id,
+                username,
+                role: UserRole::parse(&role_str),
+                created_at,
+            },
+            scope,
+            token_id,
+        )))
+    }
+
+    pub fn list_plugin_trust_roots(&self) -> LumiResult<Vec<PluginTrustRoot>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT key_id, label, pubkey_hex, fingerprint_sha256, added_at, revoked_at
+             FROM server_plugin_trust_roots
+             ORDER BY added_at ASC, key_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PluginTrustRoot {
+                key_id: r.get(0)?,
+                label: r.get(1)?,
+                pubkey_hex: r.get(2)?,
+                fingerprint_sha256: r.get(3)?,
+                added_at: r.get(4)?,
+                revoked_at: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn add_plugin_trust_root(
+        &self,
+        req: &AddPluginTrustRootRequest,
+    ) -> LumiResult<PluginTrustRoot> {
+        let (key_id, label, pubkey_hex, fingerprint_sha256) =
+            validate_and_canonicalize_trust_root(req)?;
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let conflict: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT key_id, revoked_at
+                 FROM server_plugin_trust_roots
+                 WHERE key_id = ?1 OR fingerprint_sha256 = ?2 OR pubkey_hex = ?3
+                 LIMIT 1",
+                params![key_id, fingerprint_sha256, pubkey_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_key_id, revoked_at)) = conflict {
+            let reason = if revoked_at.is_some() {
+                format!(
+                    "Plugin trust root '{existing_key_id}' or its public key fingerprint was permanently revoked"
+                )
+            } else {
+                format!(
+                    "Plugin trust root '{existing_key_id}' or its public key fingerprint already exists"
+                )
+            };
+            return Err(LumiError::new(ErrorCode::Conflict, reason));
+        }
+
+        tx.execute(
+            "INSERT INTO server_plugin_trust_roots
+                (key_id, label, pubkey_hex, fingerprint_sha256, added_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![key_id, label, pubkey_hex, fingerprint_sha256, now],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+             VALUES (NULL, 'add_plugin_trust_root', ?1, ?2)",
+            params![
+                serde_json::json!({
+                    "key_id": key_id,
+                    "fingerprint_sha256": fingerprint_sha256,
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(PluginTrustRoot {
+            key_id,
+            label,
+            pubkey_hex,
+            fingerprint_sha256,
+            added_at: now,
+            revoked_at: None,
+        })
+    }
+
+    pub fn revoke_plugin_trust_root(&self, key_id: &str) -> LumiResult<PluginTrustRoot> {
+        let kid = key_id.trim();
+        if kid.is_empty() {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "Trust root key_id is required",
+            ));
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE server_plugin_trust_roots
+             SET revoked_at = COALESCE(revoked_at, ?2)
+             WHERE key_id = ?1",
+            params![kid, now],
+        )?;
+        if updated == 0 {
+            return Err(LumiError::new(
+                ErrorCode::NotFound,
+                format!("Plugin trust root '{kid}' not found"),
+            ));
+        }
+        let root = tx.query_row(
+            "SELECT key_id, label, pubkey_hex, fingerprint_sha256, added_at, revoked_at
+             FROM server_plugin_trust_roots
+             WHERE key_id = ?1",
+            [kid],
+            |r| {
+                Ok(PluginTrustRoot {
+                    key_id: r.get(0)?,
+                    label: r.get(1)?,
+                    pubkey_hex: r.get(2)?,
+                    fingerprint_sha256: r.get(3)?,
+                    added_at: r.get(4)?,
+                    revoked_at: r.get(5)?,
+                })
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO audit_log (actor_user_id, action, detail_json, created_at)
+             VALUES (NULL, 'revoke_plugin_trust_root', ?1, ?2)",
+            params![
+                serde_json::json!({
+                    "key_id": root.key_id,
+                    "fingerprint_sha256": root.fingerprint_sha256,
+                    "revoked_at": root.revoked_at,
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(root)
+    }
+
     fn read_allow_public_registration(&self, conn: &Connection) -> LumiResult<bool> {
         let raw: Option<String> = conn
             .query_row(
@@ -760,7 +1227,7 @@ fn precomputed_dummy_password_hash() -> LumiResult<String> {
 }
 
 fn hash_password(password: &str) -> LumiResult<String> {
-    let salt = SaltString::generate(&mut OsRng);
+    let salt = SaltString::generate(&mut ArgonOsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
@@ -794,6 +1261,78 @@ pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// Validates an `AddPluginTrustRootRequest` and returns canonical
+/// `(key_id, label, pubkey_hex_lowercase, fingerprint_sha256_of_canonical_bytes)`.
+pub(crate) fn validate_and_canonicalize_trust_root(
+    req: &AddPluginTrustRootRequest,
+) -> LumiResult<(String, String, String, String)> {
+    let key_id = req.key_id.trim();
+    let key_bytes = key_id.as_bytes();
+    if key_bytes.is_empty()
+        || key_bytes.len() > 64
+        || !key_bytes[0].is_ascii_alphanumeric()
+        || !key_bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
+    {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Trust root key_id must be 1 to 64 ASCII characters starting with alphanumeric ([A-Za-z0-9_.:-])",
+        ));
+    }
+
+    let label = req.label.trim();
+    let label_chars = label.chars().count();
+    if label_chars == 0 || label_chars > 128 || label.chars().any(char::is_control) {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Trust root label must be 1 to 128 printable characters",
+        ));
+    }
+
+    let raw_hex = req.pubkey_hex.trim();
+    if raw_hex.len() != 64 || !raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Ed25519 pubkey_hex must be exactly 64 hexadecimal characters",
+        ));
+    }
+    let mut raw_bytes = [0u8; 32];
+    hex::decode_to_slice(raw_hex, &mut raw_bytes).map_err(|_| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Invalid hexadecimal encoding in Ed25519 pubkey_hex",
+        )
+    })?;
+    let vk = VerifyingKey::from_bytes(&raw_bytes).map_err(|_| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Invalid Ed25519 verifying key bytes",
+        )
+    })?;
+    if vk.is_weak() {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Weak (small-order) Ed25519 verifying key is rejected",
+        ));
+    }
+    let canonical_bytes = vk.to_bytes();
+    if canonical_bytes != raw_bytes {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Non-canonical Ed25519 verifying key encoding is rejected",
+        ));
+    }
+    let canonical_pubkey_hex = hex::encode(canonical_bytes);
+    let fingerprint_sha256 = hex::encode(Sha256::digest(canonical_bytes));
+    Ok((
+        key_id.to_string(),
+        label.to_string(),
+        canonical_pubkey_hex,
+        fingerprint_sha256,
+    ))
 }
 
 #[cfg(test)]

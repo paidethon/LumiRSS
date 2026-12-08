@@ -6,7 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::coordinates::{build_coordinates, chapter_content_sha256, reanchor_quote_coordinates};
+use crate::coordinates::{
+    build_coordinates, chapter_content_sha256, reanchor_quote_nearest_exclusive,
+};
 use crate::db::{ensure_schema_kind, now_ms, open_wal_connection};
 use crate::error::{ErrorCode, LumiError, LumiResult, PUBLIC_SSRF_BLOCKED_MESSAGE};
 use crate::fetcher::{compute_backoff_until, compute_next_poll_at};
@@ -34,7 +36,7 @@ const MAX_HLC_FUTURE_DRIFT_MS: i64 = 5 * 60 * 1_000;
 const MAX_SYNC_BATCH_BYTES: usize = 960 * 1024;
 const MAX_COMMAND_JSON_BYTES: usize = 256 * 1024;
 const MAX_CLOCK_JUMP_CLAMP_MS: i64 = 48 * 60 * 60 * 1_000;
-const PROJECTION_SCHEMA_VERSION: u32 = 4;
+const PROJECTION_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone)]
 pub struct ScheduledFeedTarget {
@@ -233,6 +235,12 @@ impl UserStore {
                 quote_text TEXT NOT NULL,
                 note_text TEXT NOT NULL,
                 color TEXT NOT NULL,
+                revision_id TEXT,
+                origin_revision_id TEXT,
+                origin_start_block INTEGER,
+                origin_start_sentence INTEGER,
+                origin_end_block INTEGER,
+                origin_end_sentence INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -864,7 +872,8 @@ impl UserStore {
                  provider_id TEXT,
                  model_id TEXT,
                  created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
+                 updated_at INTEGER NOT NULL,
+                 owner_tag TEXT NOT NULL DEFAULT 'first_party'
              );
              CREATE INDEX IF NOT EXISTS idx_agent_threads_doc
                  ON agent_threads(document_id, updated_at DESC);
@@ -888,6 +897,9 @@ impl UserStore {
                  fence_fingerprint TEXT NOT NULL,
                  scan_scope TEXT NOT NULL DEFAULT 'full',
                  state TEXT NOT NULL DEFAULT 'needs_confirmation',
+                 proposer_kind TEXT NOT NULL DEFAULT 'synthesis',
+                 proposer_id TEXT NOT NULL DEFAULT 'lumi-synthesis',
+                 target_cas_sha256 TEXT,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
@@ -1016,9 +1028,32 @@ impl UserStore {
                  plugin_id TEXT PRIMARY KEY NOT NULL,
                  manifest_json TEXT NOT NULL,
                  manifest_sha256 TEXT NOT NULL,
+                 manifest_raw_json TEXT,
+                 wasm_bytecode BLOB,
+                 publisher_key_id TEXT,
+                 publisher_pubkey_fingerprint TEXT,
+                 signature_verified INTEGER NOT NULL DEFAULT 0,
+                 signed_at INTEGER,
                  enabled INTEGER NOT NULL DEFAULT 0,
                  installed_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS local_plugin_trust_roots (
+                 key_id TEXT PRIMARY KEY NOT NULL,
+                 label TEXT NOT NULL,
+                 pubkey_hex TEXT NOT NULL UNIQUE,
+                 fingerprint_sha256 TEXT NOT NULL UNIQUE,
+                 added_at INTEGER NOT NULL,
+                 revoked_at INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS plugin_registry_watermarks (
+                 registry_url TEXT NOT NULL,
+                 publisher_key_id TEXT NOT NULL,
+                 max_sequence INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (registry_url, publisher_key_id)
              );
 
              CREATE TABLE IF NOT EXISTS plugin_grants (
@@ -1041,7 +1076,17 @@ impl UserStore {
              CREATE INDEX IF NOT EXISTS idx_plugin_audit_plugin_time
                  ON plugin_capability_audit(plugin_id, created_at DESC, id DESC);
              CREATE INDEX IF NOT EXISTS idx_plugin_audit_time
-                 ON plugin_capability_audit(created_at DESC, id DESC);",
+                 ON plugin_capability_audit(created_at DESC, id DESC);
+
+             CREATE TABLE IF NOT EXISTS plugin_security_counters (
+                 plugin_id TEXT NOT NULL,
+                 counter_kind TEXT NOT NULL,
+                 bucket_id TEXT NOT NULL,
+                 event_ts INTEGER NOT NULL,
+                 PRIMARY KEY (plugin_id, counter_kind, bucket_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_plugin_security_counters_lookup
+                 ON plugin_security_counters(plugin_id, counter_kind, event_ts DESC);",
         )?;
         ensure_column_exists(conn, "document_chapter_parts", "chapter_key", "TEXT")?;
         ensure_column_exists(
@@ -1076,6 +1121,65 @@ impl UserStore {
             "vocab_reviews",
             "card_state",
             "TEXT NOT NULL DEFAULT 'review'",
+        )?;
+        ensure_column_exists(conn, "plugin_manifests", "manifest_raw_json", "TEXT")?;
+        ensure_column_exists(conn, "plugin_manifests", "wasm_bytecode", "BLOB")?;
+        ensure_column_exists(conn, "plugin_manifests", "publisher_key_id", "TEXT")?;
+        ensure_column_exists(
+            conn,
+            "plugin_manifests",
+            "publisher_pubkey_fingerprint",
+            "TEXT",
+        )?;
+        ensure_column_exists(
+            conn,
+            "plugin_manifests",
+            "signature_verified",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column_exists(conn, "plugin_manifests", "signed_at", "INTEGER")?;
+        ensure_column_exists(
+            conn,
+            "agent_threads",
+            "owner_tag",
+            "TEXT NOT NULL DEFAULT 'first_party'",
+        )?;
+        ensure_column_exists(
+            conn,
+            "agent_proposals",
+            "proposer_kind",
+            "TEXT NOT NULL DEFAULT 'synthesis'",
+        )?;
+        ensure_column_exists(
+            conn,
+            "agent_proposals",
+            "proposer_id",
+            "TEXT NOT NULL DEFAULT 'lumi-synthesis'",
+        )?;
+        ensure_column_exists(conn, "agent_proposals", "target_cas_sha256", "TEXT")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_proposals_proposer_state
+                 ON agent_proposals(proposer_kind, proposer_id, state)",
+            [],
+        )?;
+        ensure_column_exists(conn, "annotations", "revision_id", "TEXT")?;
+        ensure_column_exists(conn, "annotations", "origin_revision_id", "TEXT")?;
+        ensure_column_exists(conn, "annotations", "origin_start_block", "INTEGER")?;
+        ensure_column_exists(conn, "annotations", "origin_start_sentence", "INTEGER")?;
+        ensure_column_exists(conn, "annotations", "origin_end_block", "INTEGER")?;
+        ensure_column_exists(conn, "annotations", "origin_end_sentence", "INTEGER")?;
+        conn.execute(
+            "UPDATE annotations
+             SET origin_revision_id = COALESCE(origin_revision_id, revision_id),
+                 origin_start_block = COALESCE(origin_start_block, start_block),
+                 origin_start_sentence = COALESCE(origin_start_sentence, start_sentence),
+                 origin_end_block = COALESCE(origin_end_block, end_block),
+                 origin_end_sentence = COALESCE(origin_end_sentence, end_sentence)
+             WHERE origin_start_block IS NULL
+                OR origin_start_sentence IS NULL
+                OR origin_end_block IS NULL
+                OR origin_end_sentence IS NULL",
+            [],
         )?;
 
         let epoch: Option<String> = conn
@@ -1327,7 +1431,7 @@ impl UserStore {
             if current >= PROJECTION_SCHEMA_VERSION {
                 return Ok(());
             }
-            let has_m4_ops = {
+            let needs_rebuild_for_ops = {
                 let mut stmt = conn.prepare(
                     "SELECT command_json FROM domain_events
                      WHERE command_json LIKE '%\"upsert_knowledge_entity\"%'
@@ -1335,7 +1439,8 @@ impl UserStore {
                         OR command_json LIKE '%\"upsert_knowledge_edge\"%'
                         OR command_json LIKE '%\"delete_knowledge_edge\"%'
                         OR command_json LIKE '%\"save_synthesis_note\"%'
-                        OR command_json LIKE '%\"delete_synthesis_note\"%'",
+                        OR command_json LIKE '%\"delete_synthesis_note\"%'
+                        OR command_json LIKE '%\"save_annotation\"%'",
                 )?;
                 let mut rows = stmt.query([])?;
                 let mut found = false;
@@ -1350,6 +1455,7 @@ impl UserStore {
                                 | DomainCommand::DeleteKnowledgeEdge { .. }
                                 | DomainCommand::SaveSynthesisNote { .. }
                                 | DomainCommand::DeleteSynthesisNote { .. }
+                                | DomainCommand::SaveAnnotation { .. }
                         ) {
                             found = true;
                             break;
@@ -1358,7 +1464,7 @@ impl UserStore {
                 }
                 found
             };
-            has_m4_ops
+            needs_rebuild_for_ops
         };
 
         if needs_check {
@@ -1726,6 +1832,12 @@ impl UserStore {
                     actor: EventActor::parse(&actor_str),
                     command,
                 };
+                if !ev.actor.is_unknown()
+                    && !matches!(ev.command, DomainCommand::Unknown)
+                    && !actor_allows(&ev.actor, &ev.command)
+                {
+                    continue;
+                }
                 tx.execute_batch("SAVEPOINT sp_rebuild_event;")?;
                 match apply_event(&tx, &ev) {
                     Ok(()) => {
@@ -2018,7 +2130,8 @@ impl UserStore {
 
         let mut ann_stmt = conn.prepare(
             "SELECT id, document_id, chapter_index, start_block, start_sentence,
-                    end_block, end_sentence, quote_text, note_text, color, created_at, updated_at
+                    end_block, end_sentence, quote_text, note_text, color, revision_id,
+                    created_at, updated_at
              FROM annotations ORDER BY created_at DESC, id DESC",
         )?;
         let annotations = ann_stmt
@@ -2034,8 +2147,9 @@ impl UserStore {
                     quote_text: r.get(7)?,
                     note_text: r.get(8)?,
                     color: r.get(9)?,
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
+                    revision_id: r.get(10)?,
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3857,7 +3971,7 @@ pub(crate) fn deterministic_knowledge_edge_id(
     format!("ked_{}", hex::encode(&digest[..16]))
 }
 
-fn actor_allows(actor: EventActor, cmd: &DomainCommand) -> bool {
+fn actor_allows(actor: &EventActor, cmd: &DomainCommand) -> bool {
     match actor {
         EventActor::User | EventActor::Sync => true,
         EventActor::Scheduler => matches!(
@@ -3879,7 +3993,7 @@ fn actor_allows(actor: EventActor, cmd: &DomainCommand) -> bool {
             cmd,
             DomainCommand::UpsertKnowledgeEntity { .. } | DomainCommand::UpsertKnowledgeEdge { .. }
         ),
-        EventActor::Plugin | EventActor::Unknown => false,
+        EventActor::Plugin | EventActor::Unknown(_) => false,
     }
 }
 
@@ -3910,11 +4024,11 @@ fn validate_fsrs_finite(fsrs: &FsrsMemoryState, label: &str) -> LumiResult<()> {
 /// Tier 1 stateless & version-stable validation. Runs on all local writes AND all incoming
 /// remote sync events whose `actor` is known and whose `command` is not `DomainCommand::Unknown`.
 pub(crate) fn validate_command_stateless_and_actor(
-    actor: EventActor,
+    actor: &EventActor,
     cmd: &DomainCommand,
     cmd_json_len: usize,
 ) -> LumiResult<()> {
-    if actor == EventActor::Unknown {
+    if actor.is_unknown() {
         return Err(LumiError::new(
             ErrorCode::Forbidden,
             "Unknown event actor is not permitted",
@@ -4320,14 +4434,14 @@ fn validate_command_local_origin(conn: &Connection, cmd: &DomainCommand) -> Lumi
     Ok(())
 }
 
-fn append_commands_in_tx(
+pub(crate) fn append_commands_in_tx(
     tx: &Transaction<'_>,
     actor: EventActor,
     commands: &[DomainCommand],
     use_deterministic_ingest_ids: bool,
     validate_local_origin: bool,
 ) -> LumiResult<Vec<DomainEvent>> {
-    if actor == EventActor::Unknown {
+    if actor.is_unknown() {
         return Err(LumiError::new(
             ErrorCode::Forbidden,
             "Unknown event actor is not permitted for local writes",
@@ -4346,7 +4460,7 @@ fn append_commands_in_tx(
 
     for cmd in commands {
         let cmd_json = serde_json::to_string(cmd)?;
-        validate_command_stateless_and_actor(actor, cmd, cmd_json.len())?;
+        validate_command_stateless_and_actor(&actor, cmd, cmd_json.len())?;
         if validate_local_origin {
             validate_command_local_origin(tx, cmd)?;
         }
@@ -4403,7 +4517,7 @@ fn append_commands_in_tx(
             seq,
             event_id,
             hlc_ts: hlc,
-            actor,
+            actor: actor.clone(),
             command: cmd.clone(),
         };
         apply_event(tx, &event)?;
@@ -4491,8 +4605,13 @@ fn apply_remote_batch_in_tx(
             };
             // Forward-compatible sync (Note E): store unknown actors / unknown commands inertly
             // without escalating to `User`; validate all known-actor, known-command events.
-            if ev.actor != EventActor::Unknown && !matches!(effective_cmd, DomainCommand::Unknown) {
-                validate_command_stateless_and_actor(ev.actor, &effective_cmd, cmd_json.len())?;
+            let stored_actor = ev.actor.normalize_for_remote_storage();
+            if !stored_actor.is_unknown() && !matches!(effective_cmd, DomainCommand::Unknown) {
+                validate_command_stateless_and_actor(
+                    &stored_actor,
+                    &effective_cmd,
+                    cmd_json.len(),
+                )?;
             } else if cmd_json.len() > MAX_COMMAND_JSON_BYTES {
                 return Err(LumiError::new(
                     ErrorCode::QuotaExceeded,
@@ -4505,7 +4624,7 @@ fn apply_remote_batch_in_tx(
                 params![
                     ev_id,
                     verbatim_hlc,
-                    ev.actor.as_str(),
+                    stored_actor.as_str(),
                     cmd_json,
                     origin_peer
                 ],
@@ -4515,7 +4634,7 @@ fn apply_remote_batch_in_tx(
                 seq: local_seq,
                 event_id: ev_id.to_string(),
                 hlc_ts: verbatim_hlc,
-                actor: ev.actor,
+                actor: stored_actor,
                 command: effective_cmd,
             };
             apply_event(tx, &stored)?;
@@ -4884,7 +5003,10 @@ fn hlc_wins(incoming_ts: i64, incoming_eid: &str, cur_ts: i64, cur_eid: &str) ->
 }
 
 fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
-    if ev.actor == EventActor::Unknown || matches!(ev.command, DomainCommand::Unknown) {
+    if ev.actor.is_unknown() || matches!(ev.command, DomainCommand::Unknown) {
+        return Ok(());
+    }
+    if !actor_allows(&ev.actor, &ev.command) {
         return Ok(());
     }
     let ts = ev.hlc_ts;
@@ -5755,56 +5877,38 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
             quote_text,
             note_text,
             color,
+            revision_id,
         } => {
             if is_tombstoned_after(tx, "annotation", id, ts, eid)? {
                 return Ok(());
             }
             clear_tombstone_if_older_or_equal(tx, "annotation", id, ts, eid)?;
 
-            let mut eff_sb = *start_block;
-            let mut eff_ss = *start_sentence;
-            let mut eff_eb = *end_block;
-            let mut eff_es = *end_sentence;
-            let ch_plain_opt: Option<String> = tx
-                .query_row(
-                    "SELECT plain_text FROM document_chapters WHERE document_id = ?1 AND chapter_index = ?2",
-                    params![document_id, chapter_index],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let target_plain: Option<String> = if ch_plain_opt.is_some() {
-                ch_plain_opt
-            } else if *chapter_index == 0 {
-                tx.query_row(
-                    "SELECT plain_text FROM documents WHERE id = ?1",
-                    [document_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-            } else {
-                None
-            };
-            if let (Some(pt), Some(coords)) = (
-                target_plain,
-                read_coords_on_conn(tx, document_id, *chapter_index)?,
-            ) {
-                if let Some((sb, ss, eb, es)) = reanchor_quote_coordinates(&pt, &coords, quote_text)
-                {
-                    eff_sb = sb;
-                    eff_ss = ss;
-                    eff_eb = eb;
-                    eff_es = es;
-                }
-            }
+            let clean_origin_rev = revision_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             tx.execute(
                 "INSERT INTO annotations
-                    (id, document_id, chapter_index, start_block, start_sentence,
-                     end_block, end_sentence, quote_text, note_text, color,
+                    (id, document_id, chapter_index,
+                     start_block, start_sentence, end_block, end_sentence,
+                     quote_text, note_text, color,
+                     revision_id, origin_revision_id,
+                     origin_start_block, origin_start_sentence, origin_end_block, origin_end_sentence,
                      created_at, updated_at, updated_event_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?4, ?5, ?6, ?7, ?12, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                     created_at = MIN(annotations.created_at, excluded.created_at),
+                    document_id = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.document_id ELSE annotations.document_id END,
+                    chapter_index = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.chapter_index ELSE annotations.chapter_index END,
                     start_block = CASE
                         WHEN excluded.updated_at > annotations.updated_at
                           OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
@@ -5821,6 +5925,34 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                         WHEN excluded.updated_at > annotations.updated_at
                           OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
                         THEN excluded.end_sentence ELSE annotations.end_sentence END,
+                    revision_id = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.revision_id ELSE annotations.revision_id END,
+                    origin_revision_id = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.origin_revision_id ELSE annotations.origin_revision_id END,
+                    origin_start_block = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.origin_start_block ELSE annotations.origin_start_block END,
+                    origin_start_sentence = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.origin_start_sentence ELSE annotations.origin_start_sentence END,
+                    origin_end_block = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.origin_end_block ELSE annotations.origin_end_block END,
+                    origin_end_sentence = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.origin_end_sentence ELSE annotations.origin_end_sentence END,
+                    quote_text = CASE
+                        WHEN excluded.updated_at > annotations.updated_at
+                          OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
+                        THEN excluded.quote_text ELSE annotations.quote_text END,
                     note_text = CASE
                         WHEN excluded.updated_at > annotations.updated_at
                           OR (excluded.updated_at = annotations.updated_at AND excluded.updated_event_id >= annotations.updated_event_id)
@@ -5841,17 +5973,24 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                     id,
                     document_id,
                     chapter_index,
-                    eff_sb,
-                    eff_ss,
-                    eff_eb,
-                    eff_es,
+                    start_block,
+                    start_sentence,
+                    end_block,
+                    end_sentence,
                     quote_text,
                     note_text,
                     color,
+                    clean_origin_rev,
                     ts,
                     eid
                 ],
             )?;
+            let (win_doc_id, win_ch_idx): (String, u32) = tx.query_row(
+                "SELECT document_id, chapter_index FROM annotations WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            reproject_document_chapter_annotations(tx, &win_doc_id, win_ch_idx)?;
         }
         DomainCommand::DeleteAnnotation { id } => {
             record_tombstone(tx, "annotation", id, ts, eid)?;
@@ -6029,8 +6168,14 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 )?;
                 tx.execute(
                     "DELETE FROM document_coordinates
-                     WHERE document_id = ?1 AND chapter_index >= ?2",
-                    params![doc_id, win_total],
+                     WHERE document_id = ?1
+                       AND (chapter_index >= ?2
+                            OR chapter_index NOT IN (
+                                SELECT chapter_index
+                                FROM document_chapters
+                                WHERE document_id = ?1 AND revision_id = ?3
+                            ))",
+                    params![doc_id, win_total, win_rev],
                 )?;
 
                 let buffered_chapters: Vec<u32> = {
@@ -6047,6 +6192,21 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
                 for ch_idx in buffered_chapters {
                     try_materialize_library_chapter(tx, doc_id, &win_rev, ch_idx, false)?;
                 }
+
+                let annotated_chapters: Vec<u32> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT DISTINCT chapter_index
+                         FROM annotations
+                         WHERE document_id = ?1
+                         ORDER BY chapter_index ASC",
+                    )?;
+                    let rows = stmt.query_map([doc_id], |r| r.get::<_, u32>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for ch_idx in annotated_chapters {
+                    reproject_document_chapter_annotations(tx, doc_id, ch_idx)?;
+                }
+
                 refresh_library_document_fts_if_ready(tx, doc_id, true)?;
             }
         }
@@ -6835,6 +6995,141 @@ fn apply_event(tx: &Transaction<'_>, ev: &DomainEvent) -> LumiResult<()> {
     Ok(())
 }
 
+/// Purely functional, order-independent re-projection of all annotations on
+/// `(document_id, chapter_index)` from their immutable LWW `(origin_*, quote_text)` fields
+/// against the currently materialized chapter text & coordinates.
+///
+/// When `library_document_meta` exists for `document_id`, chapter 0 NEVER falls back to
+/// `documents.plain_text` (preventing unmaterialized multi-chapter books from matching `summary`).
+/// Whenever a chapter is unmaterialized, truncated past `total_chapters`, or `quote_text` is not
+/// found, the projected `(start_block, ..., revision_id)` resets to `(origin_start_block, ..., origin_revision_id)`.
+fn reproject_document_chapter_annotations(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    chapter_index: u32,
+) -> LumiResult<()> {
+    let lib_meta: Option<(String, u32)> = tx
+        .query_row(
+            "SELECT revision_id, total_chapters
+             FROM library_document_meta
+             WHERE document_id = ?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let active_target: Option<(String, DocumentCoordinates, Option<String>)> = match lib_meta {
+        Some((win_rev, win_total)) => {
+            if chapter_index >= win_total {
+                None
+            } else {
+                let ch_plain: Option<String> = tx
+                    .query_row(
+                        "SELECT plain_text
+                         FROM document_chapters
+                         WHERE document_id = ?1 AND chapter_index = ?2 AND revision_id = ?3",
+                        params![document_id, chapter_index, win_rev],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match ch_plain {
+                    Some(pt) => {
+                        let coords = read_coords_on_conn(tx, document_id, chapter_index)?
+                            .unwrap_or_else(|| build_coordinates(chapter_index, &pt));
+                        Some((pt, coords, Some(win_rev)))
+                    }
+                    None => None,
+                }
+            }
+        }
+        None => {
+            let ch_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT plain_text, revision_id
+                     FROM document_chapters
+                     WHERE document_id = ?1 AND chapter_index = ?2",
+                    params![document_id, chapter_index],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((pt, rev)) = ch_row {
+                let coords = read_coords_on_conn(tx, document_id, chapter_index)?
+                    .unwrap_or_else(|| build_coordinates(chapter_index, &pt));
+                Some((pt, coords, Some(rev)))
+            } else if chapter_index == 0 {
+                let doc_plain: Option<String> = tx
+                    .query_row(
+                        "SELECT plain_text FROM documents WHERE id = ?1",
+                        [document_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match (doc_plain, read_coords_on_conn(tx, document_id, 0)?) {
+                    (Some(pt), Some(coords)) => Some((pt, coords, None)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    type AnnOriginRow = (String, String, Option<String>, u32, u32, u32, u32);
+    let existing_anns: Vec<AnnOriginRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, quote_text, origin_revision_id,
+                    COALESCE(origin_start_block, start_block),
+                    COALESCE(origin_start_sentence, start_sentence),
+                    COALESCE(origin_end_block, end_block),
+                    COALESCE(origin_end_sentence, end_sentence)
+             FROM annotations
+             WHERE document_id = ?1 AND chapter_index = ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![document_id, chapter_index], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, u32>(6)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (ann_id, quote, origin_rev, origin_sb, origin_ss, origin_eb, origin_es) in existing_anns {
+        let (proj_sb, proj_ss, proj_eb, proj_es, proj_rev) =
+            if let Some((ref plain, ref coords, ref active_rev)) = active_target {
+                if let Some((sb, ss, eb, es, _, _)) =
+                    reanchor_quote_nearest_exclusive(plain, coords, &quote, origin_sb, origin_ss)
+                {
+                    let next_rev = active_rev.clone().or_else(|| origin_rev.clone());
+                    (sb, ss, eb, es, next_rev)
+                } else {
+                    (origin_sb, origin_ss, origin_eb, origin_es, origin_rev)
+                }
+            } else {
+                (origin_sb, origin_ss, origin_eb, origin_es, origin_rev)
+            };
+
+        tx.execute(
+            "UPDATE annotations
+             SET start_block = ?2,
+                 start_sentence = ?3,
+                 end_block = ?4,
+                 end_sentence = ?5,
+                 revision_id = ?6
+             WHERE id = ?1",
+            params![ann_id, proj_sb, proj_ss, proj_eb, proj_es, proj_rev],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn update_coordinates_and_reanchor_annotations(
     tx: &Transaction<'_>,
     document_id: &str,
@@ -6842,6 +7137,20 @@ fn update_coordinates_and_reanchor_annotations(
     summary: &str,
     plain_text: &str,
 ) -> LumiResult<()> {
+    let has_library_meta: bool = tx
+        .query_row(
+            "SELECT 1 FROM library_document_meta WHERE document_id = ?1 LIMIT 1",
+            [document_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+
+    if has_library_meta {
+        reproject_document_chapter_annotations(tx, document_id, 0)?;
+        return Ok(());
+    }
+
     let coords = build_coordinates(0, plain_text);
     tx.execute(
         "INSERT INTO document_coordinates (document_id, chapter_index, block_offsets_json, sentence_offsets_json)
@@ -6856,28 +7165,7 @@ fn update_coordinates_and_reanchor_annotations(
         ],
     )?;
 
-    // Deterministically re-anchor any existing chapter-0 annotations on this document by quote text
-    let existing_anns: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, quote_text FROM annotations
-             WHERE document_id = ?1 AND chapter_index = 0",
-        )?;
-        let rows = stmt.query_map([document_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    for (ann_id, quote) in existing_anns {
-        if let Some((sb, ss, eb, es)) = reanchor_quote_coordinates(plain_text, &coords, &quote) {
-            tx.execute(
-                "UPDATE annotations
-                 SET start_block = ?2, start_sentence = ?3, end_block = ?4, end_sentence = ?5
-                 WHERE id = ?1",
-                params![ann_id, sb, ss, eb, es],
-            )?;
-        }
-    }
+    reproject_document_chapter_annotations(tx, document_id, 0)?;
 
     tx.execute(
         "DELETE FROM documents_fts WHERE document_id = ?1",
@@ -7458,26 +7746,7 @@ fn try_materialize_library_chapter(
         ],
     )?;
 
-    let existing_anns: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, quote_text FROM annotations
-             WHERE document_id = ?1 AND chapter_index = ?2",
-        )?;
-        let rows = stmt.query_map(params![document_id, chapter_index], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    for (ann_id, quote) in existing_anns {
-        if let Some((sb, ss, eb, es)) = reanchor_quote_coordinates(&full_plain, &coords, &quote) {
-            tx.execute(
-                "UPDATE annotations
-                 SET start_block = ?2, start_sentence = ?3, end_block = ?4, end_sentence = ?5
-                 WHERE id = ?1",
-                params![ann_id, sb, ss, eb, es],
-            )?;
-        }
-    }
+    reproject_document_chapter_annotations(tx, document_id, chapter_index)?;
 
     if chapter_index == 0 {
         let doc_title: String = tx
@@ -7680,6 +7949,7 @@ mod tests {
                 quote_text: "第二句测试。".into(),
                 note_text: "关键坐标锚点".into(),
                 color: "amber".into(),
+                revision_id: None,
             },
         ];
 

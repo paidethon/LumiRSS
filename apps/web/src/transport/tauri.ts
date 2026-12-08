@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActivateInviteRequest,
+  AddPluginTrustRootRequest,
   AgentAskRequest,
   AgentAskResponse,
   AgentCardsRequest,
@@ -14,6 +15,8 @@ import type {
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
+  BackupManifestV1,
+  BackupVerifyReport,
   BlobObjectMeta,
   BlobUploadInitRequest,
   BlobUploadSession,
@@ -23,6 +26,8 @@ import type {
   ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  CreateMcpTokenRequest,
+  CreateMcpTokenResponse,
   DailyDigestRecord,
   DictionaryLookupResponse,
   DirectoryExportReport,
@@ -38,6 +43,7 @@ import type {
   ExtractKnowledgeRequest,
   ExtractKnowledgeResponse,
   FenceSettings,
+  FetchPluginRegistryRequest,
   FilterRule,
   GenerateDailyDigestRequest,
   GrantPluginCapabilitiesRequest,
@@ -47,20 +53,26 @@ import type {
   ImportDictionaryResponse,
   ImportLibraryFileRequest,
   ImportLibraryFileResponse,
+  InstallPluginFromRegistryRequest,
+  InstallPluginPackageRequest,
   InstallPluginRequest,
   InviteCreatedResponse,
   InviteSummary,
   KnowledgeGraphSnapshot,
   LoginRequest,
   LumiTransport,
+  McpTokenSummary,
   MergeKnowledgeEntityRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
   PluginCapabilityAuditEntry,
   PluginRecord,
+  PluginRegistryIndexV1,
+  PluginTrustRoot,
   PreviewCaptureRequest,
   PreviewCaptureResponse,
+  PutPluginSecretRequest,
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
@@ -533,5 +545,71 @@ export class TauriIpcTransport implements LumiTransport {
       pluginId: pluginId ?? null,
       limit: limit ?? null,
     });
+  }
+
+  // M5 (v3.0 GA): Signed WASM Plugins, Trust Roots, Registry, Scoped MCP PATs & Online Hot Backup
+
+  listPluginTrustRoots(): Promise<PluginTrustRoot[]> {
+    return invoke<PluginTrustRoot[]>("lumi_list_plugin_trust_roots");
+  }
+
+  addPluginTrustRoot(req: AddPluginTrustRootRequest): Promise<PluginTrustRoot> {
+    return invoke<PluginTrustRoot>("lumi_add_plugin_trust_root", { req });
+  }
+
+  revokePluginTrustRoot(keyId: string): Promise<PluginTrustRoot> {
+    return invoke<PluginTrustRoot>("lumi_revoke_plugin_trust_root", { keyId });
+  }
+
+  fetchPluginRegistry(req: FetchPluginRegistryRequest): Promise<PluginRegistryIndexV1> {
+    return invoke<PluginRegistryIndexV1>("lumi_fetch_plugin_registry", { req });
+  }
+
+  installPluginPackage(req: InstallPluginPackageRequest): Promise<PluginRecord> {
+    return invoke<PluginRecord>("lumi_install_plugin_package", { req });
+  }
+
+  installPluginFromRegistry(req: InstallPluginFromRegistryRequest): Promise<PluginRecord> {
+    return invoke<PluginRecord>("lumi_install_plugin_from_registry", { req });
+  }
+
+  putPluginSecret(pluginId: string, req: PutPluginSecretRequest): Promise<boolean> {
+    return invoke<boolean>("lumi_put_plugin_secret", { pluginId, req });
+  }
+
+  listMcpTokens(): Promise<McpTokenSummary[]> {
+    return Promise.resolve([]);
+  }
+
+  createMcpToken(_req: CreateMcpTokenRequest): Promise<CreateMcpTokenResponse> {
+    return Promise.reject(
+      new Error(
+        "Scoped MCP PATs are only available in lumid server mode; use `lumi mcp serve --db <path> --read-only` locally",
+      ),
+    );
+  }
+
+  revokeMcpToken(_tokenId: string): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  revokeAllMcpTokens(): Promise<number> {
+    return Promise.resolve(0);
+  }
+
+  getMcpSkillMarkdown(): Promise<string> {
+    return invoke<string>("lumi_get_mcp_skill", {});
+  }
+
+  runBackupSelfCheck(): Promise<BackupVerifyReport> {
+    return invoke<BackupVerifyReport>("lumi_backup_selfcheck", {});
+  }
+
+  createLocalBackup(backupName: string): Promise<BackupManifestV1> {
+    return invoke<BackupManifestV1>("lumi_create_local_backup", { backupName });
+  }
+
+  verifyLocalBackup(backupName: string): Promise<BackupVerifyReport> {
+    return invoke<BackupVerifyReport>("lumi_verify_local_backup", { backupName });
   }
 }

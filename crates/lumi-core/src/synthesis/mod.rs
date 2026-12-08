@@ -3,17 +3,21 @@
 mod cluster;
 mod digest;
 mod export;
-mod extract;
-mod summarize;
+pub mod extract;
+pub mod summarize;
 
 pub use cluster::{cluster_topics, get_knowledge_graph};
 pub use digest::generate_daily_digest;
 pub use export::{export_to_directory, render_export_bundle, render_export_zip};
 pub use extract::{
-    build_character_concept_cards, confirm_agent_proposal, discard_agent_proposal,
-    extract_knowledge, merge_knowledge_entity,
+    build_character_concept_cards, build_character_concept_cards_with_options,
+    confirm_agent_proposal, discard_agent_proposal, extract_knowledge, merge_knowledge_entity,
+    validate_and_compile_proposed_command,
 };
-pub use summarize::{ask_reading_agent, summarize_document, textrank_summary_statements};
+pub use summarize::{
+    ask_reading_agent, ask_reading_agent_with_options, summarize_document,
+    textrank_summary_statements,
+};
 
 use std::collections::BTreeMap;
 

@@ -12,8 +12,8 @@ use crate::models::{
 use crate::secrets::SecretVault;
 
 use super::summarize::{
-    external_provider, parse_cited_output, scan_or_block, scan_statements_or_block, uncited_text,
-    verify_statements, CITED_INSTRUCTIONS,
+    check_completion_authorization, external_provider, parse_cited_output, scan_or_block,
+    scan_statements_or_block, uncited_text, verify_statements, CompletionCheck, CITED_INSTRUCTIONS,
 };
 use super::{
     bounded_context, citation_link, cosine, evidence_bytes, markdown_inline,
@@ -33,6 +33,17 @@ pub async fn generate_daily_digest(
     vault: &SecretVault,
     caller_allows_private: bool,
     req: &GenerateDailyDigestRequest,
+) -> LumiResult<DailyDigestRecord> {
+    generate_daily_digest_with_check(view, ai, vault, caller_allows_private, req, None).await
+}
+
+pub(crate) async fn generate_daily_digest_with_check(
+    view: &FencedStoreView<'_>,
+    ai: &AiProviderService,
+    vault: &SecretVault,
+    caller_allows_private: bool,
+    req: &GenerateDailyDigestRequest,
+    post_await_check: Option<CompletionCheck<'_>>,
 ) -> LumiResult<DailyDigestRecord> {
     let now = Utc::now();
     let date = date_key(req.digest_date.as_deref(), now.date_naive())?;
@@ -115,7 +126,8 @@ pub async fn generate_daily_digest(
             textrank_summary_statements(view, bundle, limit)?
         } else {
             // Each completion receives a single permitted, immutable fenced bundle.
-            let raw = ai
+            check_completion_authorization(post_await_check)?;
+            let completion = ai
                 .complete_fenced(
                     view,
                     vault,
@@ -127,8 +139,11 @@ pub async fn generate_daily_digest(
                         "Select the key points for a daily reading digest, at most {limit} statements."
                     ),
                     None,
+                    None,
                 )
-                .await?;
+                .await;
+            check_completion_authorization(post_await_check)?;
+            let raw = completion?;
             scan_or_block(&guard, &raw)?;
             let mut statements = parse_cited_output(view, bundle, &raw);
             verify_statements(view, bundle, &mut statements)?;
@@ -149,7 +164,7 @@ pub async fn generate_daily_digest(
     let mut markdown = format!("# {title}\n");
     write_section(&mut markdown, "Unread stream", &stream_statements);
     write_section(&mut markdown, "Reading in progress", &book_statements);
-    let mut vocabulary = view.fenced_due_vocab(None, MAX_VOCAB)?;
+    let mut vocabulary = view.fenced_due_vocab(Some(now.timestamp_millis()), MAX_VOCAB)?;
     vocabulary.truncate(MAX_VOCAB);
     vocabulary.sort_by(|a, b| a.due_at.cmp(&b.due_at).then_with(|| a.id.cmp(&b.id)));
     let mut statements = stream_statements;
@@ -207,6 +222,7 @@ pub async fn generate_daily_digest(
             return Ok(existing);
         }
     }
+    check_completion_authorization(post_await_check)?;
     view.upsert_daily_digest(&record)?;
     Ok(record)
 }

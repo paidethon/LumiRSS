@@ -1,9 +1,12 @@
+use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use lumi_core::{
-    agent::{AiProviderService, FencedStoreView},
+    agent::{AiProviderService, FencedStoreView, ScopedFencedView},
+    backup,
     blobs::CasBlobStore,
     capture::list_site_catalog,
     dictionary,
@@ -12,17 +15,19 @@ use lumi_core::{
     fetcher::FetchConfig,
     ingest::IngestionCoordinator,
     library::{default_mime_for_format, detect_library_format, import_library_file},
+    mcp,
     models::{
-        AgentAskRequest, AgentCardsRequest, AgentSummaryRequest, ApplyFilterRulesRequest,
-        Capability, ConfigureE2eeRequest, CreateInviteRequest, E2eeBackendKind,
-        EvaluatePluginRequest, EventActor, ExportTargetKind, ExtractKnowledgeRequest,
-        FenceAnchorPolicy, FenceStrictness, GenerateDailyDigestRequest,
+        now_ms, AddPluginTrustRootRequest, AgentAskRequest, AgentCardsRequest, AgentSummaryRequest,
+        ApplyFilterRulesRequest, Capability, ConfigureE2eeRequest, CreateInviteRequest,
+        E2eeBackendKind, EvaluatePluginRequest, EventActor, ExportTargetKind,
+        ExtractKnowledgeRequest, FenceAnchorPolicy, FenceStrictness, GenerateDailyDigestRequest,
         GrantPluginCapabilitiesRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
-        InstallPluginRequest, OpmlImportRequest, PluginManifestV1, PreviewCaptureRequest,
-        RefreshSourcesRequest, ReviewVocabCardRequest, RotateE2eePassphraseRequest,
-        SiteCaptureRule, SiteDiscoverRequest, SubscribeSourceRequest, SynthesisExportRequest,
-        TranslateBlocksRequest, UnlockE2eeRequest, UpdateFenceSettingsRequest, UserRole,
-        VocabReviewRating,
+        InstallPluginFromRegistryRequest, InstallPluginPackageRequest, InstallPluginRequest,
+        McpAccessScope, OpmlImportRequest, PluginManifestV1, PluginPackageV1, PluginTrustRoot,
+        PreviewCaptureRequest, RefreshSourcesRequest, ReviewVocabCardRequest,
+        RotateE2eePassphraseRequest, RuntimeHabitat, SiteCaptureRule, SiteDiscoverRequest,
+        SubscribeSourceRequest, SynthesisExportRequest, TranslateBlocksRequest, UnlockE2eeRequest,
+        UpdateFenceSettingsRequest, UserRole, VocabReviewRating,
     },
     net::{AllowlistPolicy, SsrfGuard},
     plugin,
@@ -187,6 +192,16 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
+    },
+    /// Serve or inspect the spoiler-fenced Model Context Protocol interface
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Create and verify online library backups
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
     },
 }
 
@@ -479,6 +494,19 @@ enum PluginAction {
         manifest: PathBuf,
         #[arg(long, default_value = "./data/lumi.sqlite")]
         db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        /// Allow unsigned local development manifests (enabled by default)
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true, action = clap::ArgAction::Set)]
+        allow_unsigned_dev: bool,
+    },
+    /// Uninstall a plugin and remove its secrets
+    Uninstall {
+        plugin_id: String,
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
     },
     /// Grant explicit capabilities and enable/disable an installed plugin
     Grant {
@@ -511,6 +539,10 @@ enum PluginAction {
         /// Optional JSON-serialized Capability to invoke directly
         #[arg(long)]
         capability_json: Option<String>,
+        #[arg(long)]
+        user_input: Option<String>,
+        #[arg(long)]
+        fuel_limit: Option<u64>,
     },
     /// Inspect append-only plugin capability allow/deny audit entries
     Audit {
@@ -521,6 +553,135 @@ enum PluginAction {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Generate an Ed25519 publisher keypair without printing the secret key
+    Keygen {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        out_secret: PathBuf,
+        #[arg(long)]
+        out_public: PathBuf,
+    },
+    /// Sign the exact manifest bytes and optional WASM entry as a plugin package
+    Sign {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        wasm: Option<PathBuf>,
+        #[arg(long)]
+        key_id: String,
+        /// File containing the secret key JSON or hex
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a signed plugin package against a publisher key
+    Verify {
+        #[arg(long)]
+        package: PathBuf,
+        /// Public key hex or path to a public key JSON/hex file
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long, default_value = "CLI verification")]
+        label: String,
+    },
+    /// Add a local publisher trust root
+    TrustAdd {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        label: String,
+        /// Public key hex or path to a public key JSON/hex file
+        #[arg(long)]
+        pubkey: String,
+    },
+    /// List local publisher trust roots, including revoked roots
+    TrustList {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+    },
+    /// Permanently revoke a local publisher trust root and erase affected plugin secrets
+    TrustRevoke {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        key_id: String,
+    },
+    /// Install a signed plugin package (or explicitly opt into an unsigned dev package)
+    InstallPackage {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(long)]
+        allow_unsigned_dev: bool,
+        #[arg(long)]
+        allow_downgrade: bool,
+        #[arg(long)]
+        allow_publisher_change: bool,
+    },
+    /// Fetch and verify a publisher-signed registry index
+    RegistryFetch {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        url: String,
+    },
+    /// Install a plugin from a verified registry
+    RegistryInstall {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        allow_downgrade: bool,
+        #[arg(long)]
+        allow_publisher_change: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Serve newline-delimited MCP JSON-RPC on stdin/stdout
+    Serve {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Print the embedded MCP skill
+    Skill,
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupAction {
+    /// Snapshot a live reading database and its referenced local blobs
+    Create {
+        #[arg(long, default_value = "./data/lumi.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        blobs: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a snapshot and its blobs
+    Verify {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 fn default_sibling_path(db: &Path, child_name: &str) -> PathBuf {
@@ -528,6 +689,58 @@ fn default_sibling_path(db: &Path, child_name: &str) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(child_name)
+}
+
+fn local_vault(db: &Path, vault: Option<PathBuf>) -> SecretVault {
+    SecretVault::new(vault.unwrap_or_else(|| default_sibling_path(db, "secrets.json")))
+}
+
+fn write_plugin_secret_key(
+    path: &Path,
+    keypair: &plugin::GeneratedPluginKeypair,
+) -> anyhow::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let key_id = serde_json::to_string(&keypair.key_id)?;
+    writeln!(
+        file,
+        "{{\"key_id\":{key_id},\"secret_key_hex\":\"{}\"}}",
+        keypair.secret_key_hex.as_str()
+    )?;
+    Ok(())
+}
+
+fn parse_plugin_key(raw: &str, key_id: &str, field: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    if !raw.starts_with('{') {
+        return Ok(raw.to_owned());
+    }
+    // Don't include parser input or private key details in errors.
+    let key: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("Invalid plugin key JSON"))?;
+    if let Some(file_id) = key.get("key_id") {
+        anyhow::ensure!(
+            file_id.as_str() == Some(key_id),
+            "Plugin key ID does not match"
+        );
+    }
+    key.get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("Plugin key JSON is missing {field}"))
+}
+
+fn read_plugin_public_key(input: &str, key_id: &str) -> anyhow::Result<String> {
+    if input.len() == 64 && input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(input.to_owned());
+    }
+    parse_plugin_key(&fs::read_to_string(input)?, key_id, "pubkey_hex")
 }
 
 #[tokio::main]
@@ -1233,17 +1446,43 @@ async fn main() -> anyhow::Result<()> {
                 let plugins = FencedStoreView::new(&store).list_plugin_records()?;
                 println!("{}", serde_json::to_string_pretty(&plugins)?);
             }
-            PluginAction::Install { manifest, db } => {
-                let raw = std::fs::read_to_string(&manifest)?;
-                let parsed: PluginManifestV1 = serde_json::from_str(&raw)?;
+            PluginAction::Install {
+                manifest,
+                db,
+                vault,
+                allow_unsigned_dev,
+            } => {
+                let parsed: PluginManifestV1 = serde_json::from_slice(&fs::read(manifest)?)?;
+                let secret_vault = local_vault(&db, vault);
                 let store = UserStore::open(db)?;
                 let view = FencedStoreView::new(&store);
-                let record = plugin::install_plugin(
+                let record = plugin::install_plugin_with_policy(
                     &view,
+                    &secret_vault,
                     &SsrfGuard::default(),
-                    &InstallPluginRequest { manifest: parsed },
+                    RuntimeHabitat::DesktopLocal,
+                    UserRole::Admin,
+                    &view.list_local_plugin_trust_roots()?,
+                    &InstallPluginRequest {
+                        manifest: parsed,
+                        package: None,
+                        allow_unsigned_dev: Some(allow_unsigned_dev),
+                        allow_downgrade: None,
+                        allow_publisher_change: None,
+                    },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+            PluginAction::Uninstall {
+                plugin_id,
+                db,
+                vault,
+            } => {
+                let secret_vault = local_vault(&db, vault);
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let deleted = plugin::uninstall_plugin(&view, &secret_vault, &plugin_id)?;
+                println!("{}", serde_json::json!({ "deleted": deleted }));
             }
             PluginAction::Grant {
                 plugin_id,
@@ -1289,28 +1528,35 @@ async fn main() -> anyhow::Result<()> {
                 document_id,
                 contribution_id,
                 capability_json,
+                user_input,
+                fuel_limit,
             } => {
                 let invoke_capability = match capability_json {
                     Some(raw_json) => Some(serde_json::from_str::<Capability>(&raw_json)?),
                     None => None,
                 };
-                let vault_path = vault.unwrap_or_else(|| default_sibling_path(&db, "secrets.json"));
+                let secret_vault = local_vault(&db, vault);
                 let store = UserStore::open(db)?;
-                let secret_vault = SecretVault::new(vault_path);
                 let guard = SsrfGuard::default();
                 let ai = AiProviderService::new(guard.clone());
                 let view = FencedStoreView::new(&store);
-                let resp = plugin::evaluate_plugin(
+                let roots = view.list_local_plugin_trust_roots()?;
+                let resp = plugin::evaluate_plugin_with_policy(
                     &view,
                     &secret_vault,
                     &guard,
                     &ai,
-                    true,
+                    RuntimeHabitat::DesktopLocal,
+                    UserRole::Admin,
+                    &roots,
                     &plugin_id,
                     &EvaluatePluginRequest {
                         document_id,
                         contribution_id,
                         invoke_capability,
+                        user_input,
+                        fuel_limit,
+                        selection_text: None,
                     },
                 )
                 .await?;
@@ -1325,6 +1571,223 @@ async fn main() -> anyhow::Result<()> {
                 let entries = FencedStoreView::new(&store)
                     .list_plugin_audit(plugin_id.as_deref(), limit.clamp(1, 5000))?;
                 println!("{}", serde_json::to_string_pretty(&entries)?);
+            }
+            PluginAction::Keygen {
+                key_id,
+                out_secret,
+                out_public,
+            } => {
+                let keypair = plugin::generate_plugin_keypair(&key_id)?;
+                write_plugin_secret_key(&out_secret, &keypair)?;
+                let summary = serde_json::to_string_pretty(&serde_json::json!({
+                    "key_id": keypair.key_id,
+                    "pubkey_hex": keypair.pubkey_hex,
+                    "fingerprint_sha256": keypair.fingerprint_sha256,
+                }))?;
+                let mut public = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(out_public)?;
+                writeln!(public, "{summary}")?;
+                println!("{summary}");
+            }
+            PluginAction::Sign {
+                manifest,
+                wasm,
+                key_id,
+                secret_key,
+                out,
+            } => {
+                let manifest_raw_json = fs::read_to_string(manifest)?;
+                let wasm_bytes = wasm.map(fs::read).transpose()?;
+                let secret_key_hex =
+                    parse_plugin_key(&fs::read_to_string(secret_key)?, &key_id, "secret_key_hex")?;
+                let package = plugin::sign_plugin_package(
+                    &manifest_raw_json,
+                    wasm_bytes.as_deref(),
+                    &key_id,
+                    &secret_key_hex,
+                    now_ms(),
+                    &SsrfGuard::default(),
+                )?;
+                let output = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(out)?;
+                serde_json::to_writer_pretty(output, &package)?;
+            }
+            PluginAction::Verify {
+                package,
+                pubkey,
+                label,
+            } => {
+                let package: PluginPackageV1 = serde_json::from_slice(&fs::read(package)?)?;
+                let signature = package
+                    .signature
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("A signed plugin package is required"))?;
+                let key_id = &signature.publisher_key_id;
+                let pubkey = read_plugin_public_key(&pubkey, key_id)?;
+                let (pubkey_hex, fingerprint_sha256) =
+                    plugin::canonical_pubkey_and_fingerprint(&pubkey)?;
+                let roots = [PluginTrustRoot {
+                    key_id: key_id.clone(),
+                    label,
+                    pubkey_hex,
+                    fingerprint_sha256,
+                    added_at: now_ms(),
+                    revoked_at: None,
+                }];
+                let (manifest, _, root) = plugin::verify_plugin_package_against_roots(
+                    &package,
+                    &roots,
+                    &SsrfGuard::default(),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": true,
+                        "manifest": manifest,
+                        "trust_root": root,
+                    }))?
+                );
+            }
+            PluginAction::TrustAdd {
+                db,
+                key_id,
+                label,
+                pubkey,
+            } => {
+                let pubkey_hex = read_plugin_public_key(&pubkey, &key_id)?;
+                let store = UserStore::open(db)?;
+                let root = FencedStoreView::new(&store).add_local_plugin_trust_root(
+                    &AddPluginTrustRootRequest {
+                        key_id,
+                        label,
+                        pubkey_hex,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&root)?);
+            }
+            PluginAction::TrustList { db } => {
+                let store = UserStore::open(db)?;
+                let roots = FencedStoreView::new(&store).list_local_plugin_trust_roots()?;
+                println!("{}", serde_json::to_string_pretty(&roots)?);
+            }
+            PluginAction::TrustRevoke { db, vault, key_id } => {
+                let secret_vault = local_vault(&db, vault);
+                let store = UserStore::open(db)?;
+                let (revoked, disabled) =
+                    FencedStoreView::new(&store).revoke_local_plugin_trust_root(&key_id)?;
+                for plugin_id in disabled {
+                    secret_vault.remove_prefix(&format!("plugin/{plugin_id}/secret/"))?;
+                }
+                println!("{}", serde_json::to_string_pretty(&revoked)?);
+            }
+            PluginAction::InstallPackage {
+                db,
+                vault,
+                package,
+                allow_unsigned_dev,
+                allow_downgrade,
+                allow_publisher_change,
+            } => {
+                let package = serde_json::from_slice(&fs::read(package)?)?;
+                let secret_vault = local_vault(&db, vault);
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let record = plugin::install_plugin_package_with_policy(
+                    &view,
+                    &secret_vault,
+                    &SsrfGuard::default(),
+                    RuntimeHabitat::DesktopLocal,
+                    UserRole::Admin,
+                    &view.list_local_plugin_trust_roots()?,
+                    &InstallPluginPackageRequest {
+                        package,
+                        allow_unsigned_dev: Some(allow_unsigned_dev),
+                        allow_downgrade: Some(allow_downgrade),
+                        allow_publisher_change: Some(allow_publisher_change),
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+            PluginAction::RegistryFetch { db, url } => {
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let guard = SsrfGuard::default();
+                let roots = view.list_local_plugin_trust_roots()?;
+                let index =
+                    plugin::fetch_verified_plugin_registry(&view, &guard, &roots, &url).await?;
+                println!("{}", serde_json::to_string_pretty(&index)?);
+            }
+            PluginAction::RegistryInstall {
+                db,
+                vault,
+                url,
+                plugin_id,
+                allow_downgrade,
+                allow_publisher_change,
+            } => {
+                let secret_vault = local_vault(&db, vault);
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let guard = SsrfGuard::default();
+                let roots = view.list_local_plugin_trust_roots()?;
+                let record = plugin::install_plugin_from_registry_with_roots_loader(
+                    &view,
+                    &secret_vault,
+                    &guard,
+                    &roots,
+                    || view.list_local_plugin_trust_roots(),
+                    &InstallPluginFromRegistryRequest {
+                        registry_url: url,
+                        plugin_id,
+                        allow_downgrade: Some(allow_downgrade),
+                        allow_publisher_change: Some(allow_publisher_change),
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+        },
+        Commands::Mcp { action } => match action {
+            McpAction::Serve {
+                db,
+                vault,
+                read_only,
+            } => {
+                let vault = local_vault(&db, vault);
+                let store = UserStore::open(db)?;
+                let view = FencedStoreView::new(&store);
+                let ai = AiProviderService::new(SsrfGuard::default());
+                let scope = if read_only {
+                    McpAccessScope::ReadFencedOnly
+                } else {
+                    McpAccessScope::ReadAndPropose
+                };
+                let scoped =
+                    ScopedFencedView::new(&view, &vault, &ai, scope, true, "mcp:stdio".to_owned());
+                // stdout is exclusively reserved for JSON-RPC frames.
+                mcp::serve_mcp_stdio(
+                    &scoped,
+                    tokio::io::BufReader::new(tokio::io::stdin()),
+                    tokio::io::stdout(),
+                )
+                .await?;
+            }
+            McpAction::Skill => print!("{}", mcp::LUMI_MCP_SKILL_MD),
+        },
+        Commands::Backup { action } => match action {
+            BackupAction::Create { db, blobs, out } => {
+                let cas =
+                    CasBlobStore::new(blobs.unwrap_or_else(|| default_sibling_path(&db, "blobs")))?;
+                let manifest = backup::create_online_backup(&db, &cas, &out)?;
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            }
+            BackupAction::Verify { dir } => {
+                let report = backup::verify_backup(&dir)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
     }

@@ -577,6 +577,7 @@ fn server_progress_and_annotation() -> Vec<DomainCommand> {
             quote_text: CHILD_QUOTE.to_string(),
             note_text: "Synced highlight from lumid".to_string(),
             color: "amber".to_string(),
+            revision_id: None,
         },
     ]
 }

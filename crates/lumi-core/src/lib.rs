@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod backup;
 pub mod blobs;
 pub mod capture;
 pub mod coordinates;
@@ -13,6 +14,7 @@ pub mod ingest;
 pub mod intelligence;
 pub mod library;
 pub mod mailbox;
+pub mod mcp;
 pub mod models;
 pub mod net;
 pub mod object_store;
@@ -29,3 +31,4 @@ pub mod vocab;
 pub use db::control::ControlStore;
 pub use db::user::UserStore;
 pub use error::{ApiErrorPayload, ErrorCode, LumiError, LumiResult};
+pub use models::now_ms;

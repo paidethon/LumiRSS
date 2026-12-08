@@ -453,6 +453,8 @@ describe("KnowledgeSynthesisModal", () => {
           fence_fingerprint: "fp_abc123",
           scan_scope: "partial",
           state: "needs_confirmation",
+          proposer_kind: "synthesis",
+          proposer_id: "lumi-synthesis",
           created_at: 1_700_000_000,
           updated_at: 1_700_000_000,
         },
@@ -591,6 +593,7 @@ describe("PluginSandboxModal", () => {
       manifest_sha256: "e".repeat(64),
       enabled: false,
       granted_capabilities: [],
+      signature_verified: false,
       installed_at: 1_700_000_000,
       updated_at: 1_700_000_000,
     };

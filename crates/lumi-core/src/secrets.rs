@@ -115,6 +115,21 @@ impl SecretVault {
         Ok(existed)
     }
 
+    pub fn remove_prefix(&self, prefix: &str) -> LumiResult<usize> {
+        let _guard = self.lock.lock();
+        let (mut map, format) = self.read_map_unlocked()?;
+        if format == VaultFormat::Missing || prefix.is_empty() {
+            return Ok(0);
+        }
+        let before = map.len();
+        map.retain(|key, _| !key.starts_with(prefix));
+        let removed = before.saturating_sub(map.len());
+        if removed > 0 {
+            self.write_map_unlocked(&map, format != VaultFormat::V2)?;
+        }
+        Ok(removed)
+    }
+
     /// Returns true only for an authenticated v2 envelope, not merely a version tag.
     pub fn is_encrypted_v2(&self) -> LumiResult<bool> {
         let _guard = self.lock.lock();
@@ -585,5 +600,32 @@ mod tests {
         assert_eq!(*decode_master_key(encoded.as_bytes()).unwrap(), digest);
         let encoded = general_purpose::STANDARD.encode([0x5a; 31]);
         assert!(decode_master_key(encoded.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn remove_prefix_erases_only_matching_keys_and_skips_missing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets.json"));
+        assert_eq!(vault.remove_prefix("plugin/demo/secret/").unwrap(), 0);
+        assert!(!vault.path().exists());
+
+        vault.put("plugin/demo/secret/a", "s1").unwrap();
+        vault.put("plugin/demo/secret/b", "s2").unwrap();
+        vault.put("plugin/other/secret/a", "s3").unwrap();
+        vault.put("ai.provider.openai", "s4").unwrap();
+
+        assert_eq!(vault.remove_prefix("").unwrap(), 0);
+        assert_eq!(vault.remove_prefix("plugin/demo/secret/").unwrap(), 2);
+        assert!(!vault.has_key("plugin/demo/secret/a").unwrap());
+        assert!(!vault.has_key("plugin/demo/secret/b").unwrap());
+        assert_eq!(
+            vault.get("plugin/other/secret/a").unwrap().as_deref(),
+            Some("s3")
+        );
+        assert_eq!(
+            vault.get("ai.provider.openai").unwrap().as_deref(),
+            Some("s4")
+        );
+        assert_eq!(vault.remove_prefix("plugin/demo/secret/").unwrap(), 0);
     }
 }

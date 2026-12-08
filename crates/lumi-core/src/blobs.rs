@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -109,6 +109,7 @@ pub struct CasBlobStore {
     incoming_dir: PathBuf,
     active_writers: Mutex<HashSet<String>>,
     recent_completed: Mutex<VecDeque<(String, String)>>,
+    gc_lock: RwLock<()>,
 }
 
 impl fmt::Debug for CasBlobStore {
@@ -149,7 +150,13 @@ impl CasBlobStore {
             incoming_dir,
             active_writers: Mutex::new(HashSet::new()),
             recent_completed: Mutex::new(VecDeque::new()),
+            gc_lock: RwLock::new(()),
         })
+    }
+
+    /// Acquires a shared lock preventing concurrent blob garbage collection during online backups.
+    pub fn gc_shared_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.gc_lock.read()
     }
 
     /// Returns the root directory of this CAS blob store.
@@ -689,6 +696,7 @@ impl CasBlobStore {
     /// Garbage-collects stale `blob_upload_sessions` rows and orphan `.incoming/*.part` files
     /// older than `max_age_ms`. Active in-process writers and `ready` blobs are never touched.
     pub fn gc_orphan_staging(&self, store: &UserStore, max_age_ms: i64) -> LumiResult<usize> {
+        let _gc_write = self.gc_lock.write();
         let now = now_ms();
         let clamped_age_ms = max_age_ms.max(0);
         let cutoff_ms = now.saturating_sub(clamped_age_ms);

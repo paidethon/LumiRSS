@@ -3,16 +3,17 @@
 //! All storage access inside `agent`, `synthesis`, and `plugin` passes exclusively through
 //! [`FencedStoreView`] in [`raw_access`] (statically enforced by `scripts/check_agent_fence.mjs`).
 
-pub mod chat;
 pub mod citation;
 pub mod fence;
 pub mod guard;
 pub mod provider;
 pub mod raw_access;
+pub mod scoped_view;
+
+use serde::Serialize;
 
 use crate::models::{FenceManifest, FencedSpan};
 
-pub use chat::{ask_document, extract_character_concept_cards, summarize_document};
 pub use citation::{
     deterministic_knowledge_edge_id, deterministic_knowledge_entity_id, escape_untrusted_xml_attr,
     escape_untrusted_xml_text, normalize_entity_name, parse_lumi_citation_uri,
@@ -21,6 +22,7 @@ pub use fence::{chapter_visible_prefix, FenceAnchor};
 pub use guard::OutputFenceGuard;
 pub use provider::AiProviderService;
 pub use raw_access::FencedStoreView;
+pub use scoped_view::ScopedFencedView;
 
 /// Immutable fenced context bundle. Fields are private; intentionally does NOT derive
 /// `Deserialize` or `Default` so un-fenced context can never be constructed outside `raw_access`.
@@ -72,7 +74,7 @@ impl FencedContextBundle {
 }
 
 /// Safe spoiler-fenced view of a reader highlight / note item.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FencedHighlightItem {
     pub id: String,
     pub document_id: String,
@@ -89,7 +91,7 @@ pub struct FencedHighlightItem {
 }
 
 /// Safe spoiler-fenced view of a due vocabulary card (out-of-fence book cards are omitted).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FencedVocabItem {
     pub id: String,
     pub word: String,
@@ -106,7 +108,7 @@ pub struct FencedVocabItem {
 }
 
 /// Safe metadata view of an unread stream candidate for Daily Digest ranking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FencedStreamCandidate {
     pub document_id: String,
     pub source_id: Option<String>,

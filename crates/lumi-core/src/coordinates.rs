@@ -255,6 +255,92 @@ pub fn reanchor_quote_exclusive(
     ))
 }
 
+/// Deterministically re-anchors `quote_text` onto normalized `plain_text` and `DocumentCoordinates`,
+/// scanning up to 256 matches (including overlapping matches) and picking the occurrence minimizing
+/// `(|start_block - hint_start_block|, |start_sentence - hint_start_sentence|, char_start)`.
+/// Returns `(start_block, start_sentence, end_block, end_sentence, char_start, char_end_exclusive)`.
+pub fn reanchor_quote_nearest_exclusive(
+    plain_text: &str,
+    coords: &DocumentCoordinates,
+    quote_text: &str,
+    hint_start_block: u32,
+    hint_start_sentence: u32,
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    const MAX_MATCHES: usize = 256;
+
+    let normalized_quote = normalize_plain_text(quote_text);
+    let needle = normalized_quote.trim();
+    if needle.is_empty() || plain_text.is_empty() {
+        return None;
+    }
+
+    let quote_chars = u32::try_from(needle.chars().count()).ok()?;
+    if quote_chars == 0 {
+        return None;
+    }
+
+    let map_offset = |offsets: &[u32], target: u32| -> u32 {
+        if offsets.is_empty() {
+            return 0;
+        }
+        let pos = offsets.partition_point(|&off| off <= target);
+        pos.saturating_sub(1) as u32
+    };
+
+    let mut search_byte = 0usize;
+    let mut char_cursor = 0usize;
+    let mut match_count = 0usize;
+    type ReanchorScore = (u32, u32, u32);
+    type ReanchorCoords = (u32, u32, u32, u32, u32, u32);
+    let mut best: Option<(ReanchorScore, ReanchorCoords)> = None;
+
+    while search_byte < plain_text.len() && match_count < MAX_MATCHES {
+        let Some(rel_byte) = plain_text[search_byte..].find(needle) else {
+            break;
+        };
+        let abs_byte = search_byte + rel_byte;
+        char_cursor += plain_text[search_byte..abs_byte].chars().count();
+        let start_char = u32::try_from(char_cursor).ok()?;
+        let end_char_exclusive = start_char.checked_add(quote_chars)?;
+        let end_char_inclusive = end_char_exclusive.saturating_sub(1);
+
+        let start_block = map_offset(&coords.block_offsets, start_char);
+        let start_sentence = map_offset(&coords.sentence_offsets, start_char);
+        let end_block = map_offset(&coords.block_offsets, end_char_inclusive);
+        let end_sentence = map_offset(&coords.sentence_offsets, end_char_inclusive);
+
+        let score = (
+            start_block.abs_diff(hint_start_block),
+            start_sentence.abs_diff(hint_start_sentence),
+            start_char,
+        );
+        let candidate = (
+            start_block,
+            start_sentence,
+            end_block,
+            end_sentence,
+            start_char,
+            end_char_exclusive,
+        );
+        let is_better = match best {
+            None => true,
+            Some((best_score, _)) => score < best_score,
+        };
+        if is_better {
+            best = Some((score, candidate));
+        }
+
+        match_count += 1;
+        let Some(first_ch) = plain_text[abs_byte..].chars().next() else {
+            break;
+        };
+        search_byte = abs_byte + first_ch.len_utf8();
+        char_cursor += 1;
+    }
+
+    best.map(|(_, candidate)| candidate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +381,19 @@ mod tests {
         assert_eq!(b2, "第二段 不换行空格！");
         assert_eq!(chapter_content_sha256(&expanded).len(), 64);
         assert_ne!(block_sha256(&b0), block_sha256(&b2));
+    }
+
+    #[test]
+    fn reanchor_quote_nearest_exclusive_disambiguates_duplicate_quotes() {
+        let text = "Intro line.\n\nEcho.\n\nMiddle paragraph.\n\nEcho.\n\nEnding line.";
+        let coords = build_coordinates(0, text);
+        let first = reanchor_quote_nearest_exclusive(text, &coords, "Echo.", 0, 0).unwrap();
+        let second = reanchor_quote_nearest_exclusive(text, &coords, "Echo.", 3, 3).unwrap();
+        assert_eq!((first.0, first.1, first.2, first.3), (1, 1, 1, 1));
+        assert_eq!((second.0, second.1, second.2, second.3), (3, 3, 3, 3));
+        assert!(second.4 > first.4);
+        // Exact tie breaks by smallest char_start
+        let tie = reanchor_quote_nearest_exclusive(text, &coords, "Echo.", 2, 2).unwrap();
+        assert_eq!(tie, first);
     }
 }

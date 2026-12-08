@@ -78,9 +78,41 @@
 - [x] `pnpm check` green: docs allowlist (exactly 4 `.md` files), UI boundary lint, `pnpm lint:agent-fence`, `pnpm typegen:check` zero contract drift (including `ErrorCode::SpoilerFenceViolation`), TypeScript, Vitest, `cargo fmt --check`, Clippy and the full Cargo test suite
 - [x] Gate coverage in `crates/lumi-core` / `crates/lumid`: `m4_spoiler_fence_redteam.rs` (stale browser tab `revision_id` rejection, 70 → 35 chapter-merge protection, `mother-in-law` / `2024-01-01` non-canary specificity, EN/ZH false-positive sweep), `m4_synthesis_export_and_rebuild.rs`, `m4_plugin_sandbox_and_actors.rs`, concurrent `activate_invite` single-winner race, and the M3 carry-over regressions
 
-## M5 — Plugin Registry, WASM/QuickJS Bytecode Host, MCP Server & Mobile Builds (Next)
+## M5 — v3.0.0 GA: Signed Plugin Registry, `wasmi` Bytecode Host, MCP Server, Hot Backup & Hardening (Completed)
 
-- [ ] Signed plugin registry (manifest signing, verification and versioned distribution) layered on the M4 `PluginManifestV1` + `CapabilityBroker` + declarative `Domains / Contributions / Services` sandbox
-- [ ] QuickJS / WASM bytecode execution engine behind `PluginHost`, promoting M4's declarative contributions to sandboxed bytecode with fuel/memory limits while keeping the same `plugin_capability_audit` ledger and zero-privilege `403` default deny
-- [ ] Built-in MCP Server & Agent `SKILL.md`
-- [ ] Signed desktop bundles + Tauri Mobile (Android / iOS) release pipelines
+**Pillar 1 — Ed25519 signed plugin packages, tombstone trust roots & freshness-bound registry**
+
+- [x] Raw-byte `PluginPackageV1` signing and verification (`ed25519-dalek` `verify_strict`, weak/non-canonical point rejection, domain prefix `b"lumi:plugin-pkg:v1\0"`, exact `manifest_raw_json` ≤64 KiB + `entry_sha256` + `wasmi::Module::new` strict validation)
+- [x] Fingerprint-pinned publisher trust roots with permanent non-deletable revocation tombstones (`server_plugin_trust_roots` in `control.sqlite`, `local_plugin_trust_roots` in `lumi.sqlite`, `UNIQUE(key_id)` + `UNIQUE(fingerprint_sha256)` rejecting reuse/re-registration with `Conflict`), per-call trust verification disabling revoked plugins + clearing grants + erasing secrets, and boot/open `reconcile_revoked_trust_roots` sweep
+- [x] Reserved plugin ID rejection (`trust-roots`, `audit`, `registry`, `packages`), SemVer anti-downgrade (`Conflict` unless `allow_downgrade: Some(true)` which resets grants), cross-publisher change secret erasure (`allow_publisher_change: Some(true)`), and `DesktopLocal`/`Admin`-only `allow_unsigned_dev`
+- [x] Freshness-bound `PluginRegistryIndexV1` (`sequence`, `issued_at`, `expires_at`, monotonic `plugin_registry_watermarks` rollback rejection) fetched strictly over public `https://` (`AllowlistPolicy::PublicOnly`, zero redirects, `.no_proxy()`, `DnsIpPolicy::PublicOnly`, streaming byte caps)
+
+**Pillar 2 — `wasmi` zero-JIT fuel- & memory-bounded `wasm32` sandbox host**
+
+- [x] Off-worker `spawn_blocking` interpreted `wasmi 0.40.0` runtime bridged over bounded `(mpsc, oneshot)` channels to `CapabilityBroker<'_>`, with 32-entry `entry_sha256`-keyed `WasmModuleCache` and per-store (`2`) / global (`8`) semaphores
+- [x] Strict quotas (`DEFAULT_WASM_FUEL = 5_000_000` clamped `10_000..=25_000_000`, `16 MiB` linear memory cap with clean `-1` grow denial, `StackLimits(1024, 16384, 128)`, `5s` deadline, `32` host calls max), closed `lumi_host::{host_call, read_response}` ABI rejecting all WASI / foreign imports, and `checked_wasm_slice_range` across all 4 pointer boundaries (`wasm_memory_oob`)
+- [x] Taint-tracked network isolation (`TaintedContext` blocking post-read `network_fetch_allowlisted` with `tainted_egress_blocked` unless explicit `"plugin:<id>"` `ai_egress_grants` covers every tainted scope), fail-stop `OutputFenceGuard` (`trusted_user_query = None`), and per-plugin spoiler circuit breaker (`>= 3` violations within 10 minutes auto-disables plugin and clears grants)
+
+**Pillar 3 — Dual-transport spoiler-fenced MCP server & embedded `SKILL.md`**
+
+- [x] Scoped MCP PATs in `control.sqlite` (`lumi_mcp_<48hex>`, SHA-256 hash-only storage, `read_fenced_only` / `read_and_propose` scopes, `1..=365` day TTL, 60s `last_used_at` throttle, cross-user isolation, auto-revocation on role change/deletion, `revoke-all`)
+- [x] Shared JSON-RPC 2.0 engine (`POST /api/v1/mcp` PAT-only + `lumi mcp serve` bounded 1 MiB `stdio` loop recovering from oversized lines with `-32600`), batch `[...]` rejection, 9 fenced tools behind self-contained `ScopedFencedView<'a>` (zero `Deref`, zero `inner()`, zero `trusted_user_query` exemption, `"mcp_external"` per-document egress rules + `ai_egress_log`), resources (`lumi://skill`, `lumi://digest/latest`, `lumi://graph/snapshot`, `lumi://vocab/due`), prompts (`spoiler_safe_companion`, `daily_stream_synthesis`), and embedded `LUMI_MCP_SKILL_MD`
+- [x] Overwrite-safe `ProposedDomainCommand` (server-minted `Uuid::now_v7()` IDs for annotations/vocab/notes, zero FSRS override, `proposer_kind` / `proposer_id` attribution, `50` per-proposer / `200` global pending cap, single-transaction atomic CAS confirm on `POST /api/v1/synthesis/proposals/{id}/confirm`) and fail-closed Rust lexer enforcement in `scripts/check_agent_fence.mjs`
+
+**Pillar 4 — Mobile/touch UX, code splitting, online hot backup & multi-platform release pipelines**
+
+- [x] `React.lazy` + `<Suspense>` + Vite `manualChunks` (`< 500 kB` bundles), safe-area insets, `<= 900px` mobile bottom-nav 3-pane switcher, `>= 44px` touch targets, proposal diff preview UI, `PluginSandboxModal` signing/trust-root/registry/fuel UI, `McpSettingsModal` PAT + `SKILL.md` UI, and Tauri 2 mobile entry-point alignment (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`)
+- [x] Non-blocking online hot backup (`VACUUM INTO` on separate read-only SQLite connection + `CasBlobStore::gc_shared_guard()` + `backup-manifest.json`, excluding `SecretVault`) and defensive `verify_backup` (pre-open SHA-256, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema=OFF`, `query_only=ON`, zero triggers/views, `PRAGMA integrity_check`, canonical 64-hex blob path checks) across `lumi-cli`, `lumid` `/api/v1/maintenance/backup-selfcheck`, and Desktop IPC
+- [x] Least-privilege CI and multi-platform signed release workflows (`.github/workflows/{ci.yml,release.yml}`) separating read-only build jobs from `sign-and-publish`
+
+**Pillar 5 — M4 Gate 2 hardening closure**
+
+- [x] Lossless `EventActor::Unknown(String)` across sync and E2EE `LPK1` packs (`1..=64` safe ASCII stored verbatim; invalid strings normalized inertly to `"unknown"`; `rebuild_projections()` re-checks `actor_allows`)
+- [x] Synchronous `SecretVault::remove_prefix` erasing `plugin/<plugin_id>/secret/` on uninstall, publisher change, and trust-root revocation without affecting sibling prefixes
+- [x] Purely functional commutative `Annotation.revision_id` (`projection_schema_version = 5`, LWW `origin_*` columns, `reanchor_quote_nearest_exclusive`, universal `reproject_document_chapter_annotations` across chapter inserts/updates/deletes and `total_chapters` shrinks)
+- [x] Tri-mode connect-time `SsrfSafeDnsResolver` (`NonPublicOnly` for ungranted `Ollama`, `egress_grant_required` on public-IP `Ollama` literals), `X-Real-Ip` canonicalization behind `LUMID_TRUSTED_PROXIES`, hardened originless Cookie CSRF verification, and pure 8-char CJK cross-statement split-reassembly regression coverage
+
+**Verification gates (`v3.0.0` GA)**
+
+- [x] Adversarial red-team suites in `crates/lumi-core/tests/`: `m5_wasm_plugin_fuel_and_signing_redteam.rs`, `m5_mcp_spoiler_fence_and_pat_isolation.rs`, `m5_backup_and_actor_forward_compat.rs`, and Pillar 5.4 pure 8-char CJK cross-statement regression in `m4_spoiler_fence_redteam.rs`
+- [x] SSOT docs allowlist (`AGENTS.md`, `README.md`, `docs/architecture.md`, `docs/roadmap.md`) verified via `node scripts/check_docs_allowlist.mjs`

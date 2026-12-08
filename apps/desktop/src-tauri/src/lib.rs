@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use lumi_core::{
     agent::{AiProviderService, FencedStoreView},
+    backup,
     blobs::{CasBlobStore, DEFAULT_ORPHAN_STAGING_TTL_MS},
     capture::list_site_catalog,
     dictionary,
@@ -15,31 +19,34 @@ use lumi_core::{
     fetcher::FetchConfig,
     ingest::IngestionCoordinator,
     library::import_library_file,
-    mailbox,
+    mailbox, mcp,
     models::{
-        AgentAskRequest, AgentAskResponse, AgentCardsRequest, AgentCardsResponse,
-        AgentSummaryRequest, AgentSummaryResponse, AgentThreadDetail, AgentThreadSummary,
-        AiEgressGrant, AiProviderConfig, ApplyFilterRulesRequest, ApplyFilterRulesResponse,
-        BlobObjectMeta, BlobUploadInitRequest, BlobUploadSession, BootstrapStatus,
-        CommitBatchRequest, CommitBatchResponse, ConfigureE2eeRequest, ConfigureImapRequest,
-        ConfigureSyncRequest, DailyDigestRecord, DictionaryLookupResponse, DirectoryExportReport,
-        DocumentChapterView, DocumentStreamPage, DocumentStreamQuery, DocumentView,
-        E2eeStatusSnapshot, E2eeSyncReport, EvaluatePluginRequest, EvaluatePluginResponse,
-        EventActor, ExtractDocumentRequest, ExtractKnowledgeRequest, ExtractKnowledgeResponse,
-        FenceSettings, FilterRule, GenerateDailyDigestRequest, GrantPluginCapabilitiesRequest,
-        ImapMailboxConfig, ImapPullResponse, ImportDictionaryRequest, ImportDictionaryResponse,
-        ImportLibraryFileRequest, ImportLibraryFileResponse, InstallPluginRequest,
-        KnowledgeGraphSnapshot, MergeKnowledgeEntityRequest, OpmlExportResponse, OpmlImportRequest,
-        OpmlImportResponse, PluginCapabilityAuditEntry, PluginRecord, PreviewCaptureRequest,
-        PreviewCaptureResponse, RebuildReport, RefreshSourcesRequest, RefreshSourcesResponse,
-        ReviewVocabCardRequest, ReviewVocabCardResponse, RotateE2eePassphraseRequest,
-        RuntimeHabitat, SearchHit, SiteCatalogEntry, SiteDiscoverRequest, SiteDiscoverResponse,
-        SubscribeCaptureRequest, SubscribeSourceRequest, SubscribeSourceResponse,
-        SyncStatusSnapshot, SynthesisExportBundle, SynthesisExportRequest, TranslateBlocksRequest,
-        TranslateBlocksResponse, TranslationProviderConfig, UnlockE2eeRequest,
-        UpdateFenceSettingsRequest, UpsertAiEgressGrantRequest, UpsertAiProviderRequest,
-        UpsertTranslationProviderRequest, UserRole, UserSummary, VocabCard, VocabStatsSnapshot,
-        WorkspaceSnapshot, APP_VERSION, PROTOCOL_VERSION,
+        now_ms, AddPluginTrustRootRequest, AgentAskRequest, AgentAskResponse, AgentCardsRequest,
+        AgentCardsResponse, AgentSummaryRequest, AgentSummaryResponse, AgentThreadDetail,
+        AgentThreadSummary, AiEgressGrant, AiProviderConfig, ApplyFilterRulesRequest,
+        ApplyFilterRulesResponse, BackupManifestV1, BackupVerifyReport, BlobObjectMeta,
+        BlobUploadInitRequest, BlobUploadSession, BootstrapStatus, CommitBatchRequest,
+        CommitBatchResponse, ConfigureE2eeRequest, ConfigureImapRequest, ConfigureSyncRequest,
+        DailyDigestRecord, DictionaryLookupResponse, DirectoryExportReport, DocumentChapterView,
+        DocumentStreamPage, DocumentStreamQuery, DocumentView, E2eeStatusSnapshot, E2eeSyncReport,
+        EvaluatePluginRequest, EvaluatePluginResponse, EventActor, ExtractDocumentRequest,
+        ExtractKnowledgeRequest, ExtractKnowledgeResponse, FenceSettings,
+        FetchPluginRegistryRequest, FilterRule, GenerateDailyDigestRequest,
+        GrantPluginCapabilitiesRequest, ImapMailboxConfig, ImapPullResponse,
+        ImportDictionaryRequest, ImportDictionaryResponse, ImportLibraryFileRequest,
+        ImportLibraryFileResponse, InstallPluginFromRegistryRequest, InstallPluginPackageRequest,
+        InstallPluginRequest, KnowledgeGraphSnapshot, MergeKnowledgeEntityRequest,
+        OpmlExportResponse, OpmlImportRequest, OpmlImportResponse, PluginCapabilityAuditEntry,
+        PluginRecord, PluginRegistryIndexV1, PluginTrustRoot, PreviewCaptureRequest,
+        PreviewCaptureResponse, PutPluginSecretRequest, RebuildReport, RefreshSourcesRequest,
+        RefreshSourcesResponse, ReviewVocabCardRequest, ReviewVocabCardResponse,
+        RotateE2eePassphraseRequest, RuntimeHabitat, SearchHit, SiteCatalogEntry,
+        SiteDiscoverRequest, SiteDiscoverResponse, SubscribeCaptureRequest, SubscribeSourceRequest,
+        SubscribeSourceResponse, SyncStatusSnapshot, SynthesisExportBundle, SynthesisExportRequest,
+        TranslateBlocksRequest, TranslateBlocksResponse, TranslationProviderConfig,
+        UnlockE2eeRequest, UpdateFenceSettingsRequest, UpsertAiEgressGrantRequest,
+        UpsertAiProviderRequest, UpsertTranslationProviderRequest, UserRole, UserSummary,
+        VocabCard, VocabStatsSnapshot, WorkspaceSnapshot, APP_VERSION, PROTOCOL_VERSION,
     },
     net::{AllowlistPolicy, SsrfGuard},
     plugin,
@@ -61,6 +68,7 @@ pub struct BlobReadPayload {
 }
 
 pub struct DesktopStoreState {
+    data_dir: PathBuf,
     pub store: Arc<UserStore>,
     pub cas: Arc<CasBlobStore>,
     pub vault: Arc<SecretVault>,
@@ -85,7 +93,7 @@ impl DesktopStoreState {
         on_applied: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     ) -> LumiResult<Self> {
         let root = data_dir.as_ref();
-        std::fs::create_dir_all(root)?;
+        fs::create_dir_all(root)?;
         let store = Arc::new(UserStore::open(root.join("lumi.sqlite"))?);
         let cas = Arc::new(CasBlobStore::new(root.join("blobs"))?);
         let _ = cas.gc_orphan_staging(&store, DEFAULT_ORPHAN_STAGING_TTL_MS);
@@ -99,6 +107,7 @@ impl DesktopStoreState {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
         Ok(Self {
+            data_dir: root.to_path_buf(),
             store,
             cas,
             vault,
@@ -1160,7 +1169,60 @@ async fn lumi_export_synthesis_directory(
     .map_err(ipc_err)
 }
 
-// ==================== M4 Pillar 3: Zero-Privilege Plugin Sandbox ====================
+// ==================== Plugin Sandbox ====================
+
+async fn local_plugin_trust_roots(
+    store: &Arc<UserStore>,
+) -> Result<Vec<PluginTrustRoot>, ApiErrorPayload> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).list_local_plugin_trust_roots()
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_list_plugin_trust_roots(
+    state: State<'_, DesktopStoreState>,
+) -> Result<Vec<PluginTrustRoot>, ApiErrorPayload> {
+    local_plugin_trust_roots(&state.store).await
+}
+
+#[tauri::command]
+async fn lumi_add_plugin_trust_root(
+    state: State<'_, DesktopStoreState>,
+    req: AddPluginTrustRootRequest,
+) -> Result<PluginTrustRoot, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        FencedStoreView::new(&store).add_local_plugin_trust_root(&req)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_revoke_plugin_trust_root(
+    state: State<'_, DesktopStoreState>,
+    key_id: String,
+) -> Result<PluginTrustRoot, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    tokio::task::spawn_blocking(move || -> LumiResult<PluginTrustRoot> {
+        let (revoked, disabled) =
+            FencedStoreView::new(&store).revoke_local_plugin_trust_root(&key_id)?;
+        for plugin_id in disabled {
+            vault.remove_prefix(&format!("plugin/{plugin_id}/secret/"))?;
+        }
+        Ok(revoked)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
 
 #[tauri::command]
 async fn lumi_list_plugins(
@@ -1179,14 +1241,96 @@ async fn lumi_install_plugin(
     req: InstallPluginRequest,
 ) -> Result<PluginRecord, ApiErrorPayload> {
     let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
     let guard = state.ssrf_guard.clone();
     tokio::task::spawn_blocking(move || {
         let view = FencedStoreView::new(&store);
-        plugin::install_plugin(&view, &guard, &req)
+        plugin::install_plugin_with_policy(
+            &view,
+            &vault,
+            &guard,
+            RuntimeHabitat::DesktopLocal,
+            UserRole::Admin,
+            &view.list_local_plugin_trust_roots()?,
+            &req,
+        )
     })
     .await
     .map_err(join_err)?
     .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_install_plugin_package(
+    state: State<'_, DesktopStoreState>,
+    req: InstallPluginPackageRequest,
+) -> Result<PluginRecord, ApiErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
+    let guard = state.ssrf_guard.clone();
+    tokio::task::spawn_blocking(move || {
+        let view = FencedStoreView::new(&store);
+        plugin::install_plugin_package_with_policy(
+            &view,
+            &vault,
+            &guard,
+            RuntimeHabitat::DesktopLocal,
+            UserRole::Admin,
+            &view.list_local_plugin_trust_roots()?,
+            &req,
+        )
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_fetch_plugin_registry(
+    state: State<'_, DesktopStoreState>,
+    req: FetchPluginRegistryRequest,
+) -> Result<PluginRegistryIndexV1, ApiErrorPayload> {
+    let roots = local_plugin_trust_roots(&state.store).await?;
+    let view = FencedStoreView::new(&state.store);
+    plugin::fetch_verified_plugin_registry(&view, &state.ssrf_guard, &roots, &req.registry_url)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_install_plugin_from_registry(
+    state: State<'_, DesktopStoreState>,
+    req: InstallPluginFromRegistryRequest,
+) -> Result<PluginRecord, ApiErrorPayload> {
+    let roots = local_plugin_trust_roots(&state.store).await?;
+    let view = FencedStoreView::new(&state.store);
+    let reload_store = Arc::clone(&state.store);
+    plugin::install_plugin_from_registry_with_roots_loader(
+        &view,
+        &state.vault,
+        &state.ssrf_guard,
+        &roots,
+        move || FencedStoreView::new(&reload_store).list_local_plugin_trust_roots(),
+        &req,
+    )
+    .await
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_put_plugin_secret(
+    state: State<'_, DesktopStoreState>,
+    plugin_id: String,
+    req: PutPluginSecretRequest,
+) -> Result<bool, ApiErrorPayload> {
+    let vault = Arc::clone(&state.vault);
+    tokio::task::spawn_blocking(move || {
+        plugin::put_plugin_secret(&vault, &plugin_id, &req.secret_key, &req.secret_value)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1211,9 +1355,10 @@ async fn lumi_uninstall_plugin(
     plugin_id: String,
 ) -> Result<bool, ApiErrorPayload> {
     let store = Arc::clone(&state.store);
+    let vault = Arc::clone(&state.vault);
     tokio::task::spawn_blocking(move || {
         let view = FencedStoreView::new(&store);
-        plugin::uninstall_plugin(&view, &plugin_id)
+        plugin::uninstall_plugin(&view, &vault, &plugin_id)
     })
     .await
     .map_err(join_err)?
@@ -1226,15 +1371,21 @@ async fn lumi_evaluate_plugin(
     plugin_id: String,
     req: Option<EvaluatePluginRequest>,
 ) -> Result<EvaluatePluginResponse, ApiErrorPayload> {
-    let store = Arc::clone(&state.store);
-    let vault = Arc::clone(&state.vault);
-    let guard = state.ssrf_guard.clone();
-    let ai = Arc::clone(&state.ai);
-    let request = req.unwrap_or_default();
-    let view = FencedStoreView::new(&store);
-    plugin::evaluate_plugin(&view, &vault, &guard, &ai, true, &plugin_id, &request)
-        .await
-        .map_err(ipc_err)
+    let roots = local_plugin_trust_roots(&state.store).await?;
+    let view = FencedStoreView::new(&state.store);
+    plugin::evaluate_plugin_with_policy(
+        &view,
+        &state.vault,
+        &state.ssrf_guard,
+        &state.ai,
+        RuntimeHabitat::DesktopLocal,
+        UserRole::Admin,
+        &roots,
+        &plugin_id,
+        &req.unwrap_or_default(),
+    )
+    .await
+    .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -1256,10 +1407,164 @@ async fn lumi_list_plugin_audit(
     .map_err(ipc_err)
 }
 
+#[tauri::command]
+fn lumi_get_mcp_skill() -> &'static str {
+    mcp::LUMI_MCP_SKILL_MD
+}
+
+fn desktop_backup_root(data_dir: &Path) -> LumiResult<PathBuf> {
+    let root = data_dir.join("backups");
+    fs::create_dir_all(&root)?;
+    let meta = fs::symlink_metadata(&root)?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || fs::canonicalize(&root)? != fs::canonicalize(data_dir)?.join("backups")
+    {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Backups directory must not redirect outside its expected path",
+        ));
+    }
+    Ok(root)
+}
+
+fn desktop_backup_path(data_dir: &Path, backup_name: &str) -> LumiResult<PathBuf> {
+    if !(1..=64).contains(&backup_name.len())
+        || !backup_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Backup name must be 1–64 ASCII letters, digits, underscores, or hyphens",
+        ));
+    }
+    Ok(desktop_backup_root(data_dir)?.join(backup_name))
+}
+
+fn create_backup_directory(path: &Path) -> LumiResult<()> {
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(path);
+    match created {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(LumiError::new(
+            ErrorCode::Conflict,
+            "Backup destination already exists",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_backup_directory(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path) {
+        tracing::warn!(%error, path = %path.display(), "Could not remove incomplete backup directory");
+    }
+}
+
+struct BackupSelfcheckDir(PathBuf);
+
+impl Drop for BackupSelfcheckDir {
+    fn drop(&mut self) {
+        remove_backup_directory(&self.0);
+    }
+}
+
+#[tauri::command]
+async fn lumi_backup_selfcheck(
+    state: State<'_, DesktopStoreState>,
+) -> Result<BackupVerifyReport, ApiErrorPayload> {
+    static SELF_CHECK_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let data_dir = state.data_dir.clone();
+    let cas = Arc::clone(&state.cas);
+    tokio::task::spawn_blocking(move || {
+        let dest = desktop_backup_root(&data_dir)?.join(format!(
+            ".selfcheck-{}-{}-{}",
+            std::process::id(),
+            now_ms(),
+            SELF_CHECK_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        create_backup_directory(&dest)?;
+        let snapshot = BackupSelfcheckDir(dest);
+        backup::create_online_backup(&data_dir.join("lumi.sqlite"), &cas, &snapshot.0)?;
+        backup::verify_backup(&snapshot.0)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_create_local_backup(
+    state: State<'_, DesktopStoreState>,
+    backup_name: String,
+) -> Result<BackupManifestV1, ApiErrorPayload> {
+    let data_dir = state.data_dir.clone();
+    let cas = Arc::clone(&state.cas);
+    tokio::task::spawn_blocking(move || {
+        let dest = desktop_backup_path(&data_dir, &backup_name)?;
+        // Require a fresh directory so pre-existing files or links cannot redirect writes.
+        create_backup_directory(&dest)?;
+        let result = backup::create_online_backup(&data_dir.join("lumi.sqlite"), &cas, &dest);
+        if result.is_err() {
+            remove_backup_directory(&dest);
+        }
+        result
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
+async fn lumi_verify_local_backup(
+    state: State<'_, DesktopStoreState>,
+    backup_name: String,
+) -> Result<BackupVerifyReport, ApiErrorPayload> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let dest = desktop_backup_path(&data_dir, &backup_name)?;
+        let metadata = match fs::symlink_metadata(&dest) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(LumiError::new(
+                    ErrorCode::NotFound,
+                    "Backup directory does not exist",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.file_type().is_dir()
+            || fs::canonicalize(&dest)?
+                != fs::canonicalize(data_dir.join("backups"))?.join(&backup_name)
+        {
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "Backup path must be a directory inside the local backups directory",
+            ));
+        }
+        backup::verify_backup(&dest)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(ipc_err)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            let data_dir = match std::env::var_os("LUMIRSS_DESKTOP_DATA_DIR")
+                .filter(|path| !path.is_empty())
+            {
+                Some(path) => PathBuf::from(path),
+                None => app.path().app_data_dir()?,
+            };
             let app_handle = app.handle().clone();
             let on_applied: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |accepted: usize| {
                 let _ = app_handle.emit(WORKSPACE_UPDATED_EVENT, accepted);
@@ -1393,7 +1698,53 @@ pub fn run() {
             lumi_uninstall_plugin,
             lumi_evaluate_plugin,
             lumi_list_plugin_audit,
+            lumi_list_plugin_trust_roots,
+            lumi_add_plugin_trust_root,
+            lumi_revoke_plugin_trust_root,
+            lumi_fetch_plugin_registry,
+            lumi_install_plugin_package,
+            lumi_install_plugin_from_registry,
+            lumi_put_plugin_secret,
+            lumi_get_mcp_skill,
+            lumi_backup_selfcheck,
+            lumi_create_local_backup,
+            lumi_verify_local_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LumiRSS Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_names_are_single_safe_ascii_components() {
+        let data_dir = tempfile::tempdir().unwrap();
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            r"foo\bar",
+            "a/b",
+            "a.b",
+            "x:y",
+            "你好",
+            "leading space",
+        ] {
+            assert_eq!(
+                desktop_backup_path(data_dir.path(), invalid)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::ValidationFailed
+            );
+        }
+        assert!(desktop_backup_path(data_dir.path(), &"a".repeat(64)).is_ok());
+        assert!(desktop_backup_path(data_dir.path(), &"a".repeat(65)).is_err());
+        assert_eq!(
+            desktop_backup_path(data_dir.path(), "Ga_2026-01").unwrap(),
+            data_dir.path().join("backups").join("Ga_2026-01")
+        );
+    }
 }

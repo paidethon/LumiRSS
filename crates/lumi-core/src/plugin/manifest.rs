@@ -7,7 +7,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, LumiError, LumiResult};
-use crate::models::{Capability, CapabilityRequest, PluginContribution, PluginManifestV1};
+use crate::models::{
+    Capability, CapabilityRequest, PluginContribution, PluginManifestV1, PluginRuntime,
+};
 use crate::net::{normalize_host_str, AllowlistPolicy, SsrfGuard};
 use crate::rules::validate_filter_rule_input;
 
@@ -23,8 +25,14 @@ const PLUGIN_LABEL_MAX_CHARS: usize = 128;
 const PLUGIN_DESC_MAX_CHARS: usize = 512;
 const PLUGIN_HOST_MAX_BYTES: usize = 253;
 
-/// Validates a dot-free plugin identifier matching `^[a-z0-9]([a-z0-9_-]{0,62})$`.
+/// Validates a dot-free plugin identifier, excluding reserved API route segments.
 pub fn validate_plugin_id(id: &str) -> LumiResult<()> {
+    if matches!(id, "trust-roots" | "audit" | "registry" | "packages") {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Plugin id is reserved",
+        ));
+    }
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > PLUGIN_ID_MAX_BYTES {
         return Err(LumiError::new(
@@ -180,18 +188,13 @@ pub fn validate_plugin_manifest(
         PLUGIN_VERSION_MAX_CHARS,
     )?;
 
-    if let Some(ref digest) = manifest.entry_sha256 {
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(LumiError::new(
-                ErrorCode::ValidationFailed,
-                "Plugin entry_sha256 must be a 64-character lowercase hex SHA-256 digest",
-            ));
-        }
-    }
+    semver::Version::parse(&manifest.version).map_err(|_| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Plugin version must be valid SemVer",
+        )
+    })?;
+    validate_entry_digest(manifest.runtime, manifest.entry_sha256.as_deref())?;
 
     for cap_req in &manifest.capabilities {
         validate_bounded_text(
@@ -233,6 +236,31 @@ pub fn validate_plugin_manifest(
     }
 
     Ok(hex::encode(Sha256::digest(&serialized)))
+}
+
+pub(super) fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn validate_entry_digest(
+    runtime: PluginRuntime,
+    digest: Option<&str>,
+) -> LumiResult<()> {
+    match (runtime, digest) {
+        (PluginRuntime::Declarative, None) => Ok(()),
+        (PluginRuntime::Wasm32, Some(digest)) if is_sha256_hex(digest) => Ok(()),
+        (PluginRuntime::Declarative, Some(_)) => Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Declarative plugins must not have an entry_sha256",
+        )),
+        (PluginRuntime::Wasm32, _) => Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Wasm32 entry_sha256 must be a 64-character lowercase hex SHA-256 digest",
+        )),
+    }
 }
 
 fn validate_declared_capability(cap: &Capability, ssrf_guard: &SsrfGuard) -> LumiResult<()> {
@@ -552,7 +580,7 @@ mod tests {
     use super::*;
     use crate::models::{
         FilterCondition, FilterField, FilterMatchMode, FilterOperator, FilterRule,
-        FilterRuleActions, FilterScope, PluginDomain, PluginRuntime, RuleValidationState,
+        FilterRuleActions, FilterScope, PluginDomain, RuleValidationState,
     };
 
     fn base_manifest() -> PluginManifestV1 {
@@ -582,6 +610,9 @@ mod tests {
         assert!(validate_plugin_id("..").is_err());
         assert!(validate_plugin_id("-leading").is_err());
         assert!(validate_plugin_id("Upper").is_err());
+        for reserved in ["trust-roots", "audit", "registry", "packages"] {
+            assert!(validate_plugin_id(reserved).is_err());
+        }
 
         assert!(validate_secret_key("api_Key-01").is_ok());
         assert!(validate_secret_key("").is_err());
@@ -636,6 +667,23 @@ mod tests {
                 "expected ValidationFailed for {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn enforces_semver_and_runtime_entry_coupling() {
+        let guard = SsrfGuard::default();
+        let mut manifest = base_manifest();
+        manifest.version = "v1.2.3".into();
+        assert!(validate_plugin_manifest(&manifest, &guard).is_err());
+        manifest.version = "1.2.3-rc.1".into();
+        manifest.entry_sha256 = Some("a".repeat(64));
+        assert!(validate_plugin_manifest(&manifest, &guard).is_err());
+        manifest.runtime = PluginRuntime::Wasm32;
+        assert!(validate_plugin_manifest(&manifest, &guard).is_ok());
+        manifest.entry_sha256 = Some("A".repeat(64));
+        assert!(validate_plugin_manifest(&manifest, &guard).is_err());
+        manifest.entry_sha256 = None;
+        assert!(validate_plugin_manifest(&manifest, &guard).is_err());
     }
 
     #[test]

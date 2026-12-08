@@ -2,7 +2,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::Utc;
 use rusqlite::Connection;
 
 use crate::error::{ErrorCode, LumiError, LumiResult};
@@ -10,9 +9,7 @@ use crate::error::{ErrorCode, LumiError, LumiResult};
 pub mod control;
 pub mod user;
 
-pub fn now_ms() -> i64 {
-    Utc::now().timestamp_millis()
-}
+pub use crate::models::now_ms;
 
 pub fn open_wal_connection(path: &Path) -> LumiResult<Connection> {
     if let Some(parent) = path.parent() {

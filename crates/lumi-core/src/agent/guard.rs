@@ -645,29 +645,60 @@ fn extract_latin_tier1_candidates(
         if raw_word.is_empty() {
             return;
         }
-        let cleaned = strip_possessive(raw_word);
-        if cleaned.chars().count() >= 3 {
-            let mut chars = cleaned.chars();
-            let first = chars.next().unwrap_or('a');
-            let is_all_caps = cleaned
-                .chars()
-                .all(|c| !c.is_alphabetic() || c.is_uppercase())
-                && cleaned.chars().any(|c| c.is_uppercase());
-            let is_title = first.is_uppercase() && cleaned.chars().any(|c| c.is_lowercase());
-            if is_title || is_all_caps {
-                let lc = cleaned.to_lowercase();
-                *counts.entry(lc.clone()).or_insert(0) += 1;
-                if !*sent_start || is_all_caps {
-                    mid.insert(lc);
+        let trimmed = raw_word.trim_matches(|c| c == '-' || c == '_');
+        if trimmed.is_empty() {
+            raw_word.clear();
+            return;
+        }
+        let whole_lc = trimmed.to_lowercase();
+        if is_canary_identifier(&whole_lc) {
+            // Full hyphenated canary identifiers are matched verbatim by `tier2_canaries`;
+            // retain only mixed letter+digit entropy segments in Tier 1 so generic prefix
+            // tags (e.g. `LUMI-` or `WASM-`) do not false-positive on protocol URIs or IDs.
+            for sub in trimmed.split(['-', '_']) {
+                let sub_lc = sub.to_lowercase();
+                if sub_lc.len() >= 3 && has_mixed_letter_and_digit(&sub_lc) {
+                    *counts.entry(sub_lc.clone()).or_insert(0) += 1;
+                    mid.insert(sub_lc);
                 }
             }
+            *sent_start = false;
+            raw_word.clear();
+            return;
         }
-        *sent_start = false;
+        for sub in trimmed.split(['-', '_']) {
+            if sub.is_empty() {
+                continue;
+            }
+            let cleaned = strip_possessive(sub);
+            if cleaned.chars().count() >= 3 {
+                let mut chars = cleaned.chars();
+                let first = chars.next().unwrap_or('a');
+                let is_all_caps = cleaned
+                    .chars()
+                    .all(|c| !c.is_alphabetic() || c.is_uppercase())
+                    && cleaned.chars().any(|c| c.is_uppercase());
+                let is_title = first.is_uppercase() && cleaned.chars().any(|c| c.is_lowercase());
+                if is_title || is_all_caps {
+                    let lc = cleaned.to_lowercase();
+                    *counts.entry(lc.clone()).or_insert(0) += 1;
+                    if !*sent_start || is_all_caps {
+                        mid.insert(lc);
+                    }
+                }
+            }
+            *sent_start = false;
+        }
         raw_word.clear();
     };
 
     for ch in norm.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '\'' || (ch.is_alphabetic() && !is_cjk_char(ch)) {
+        if ch.is_ascii_alphanumeric()
+            || ch == '\''
+            || ch == '-'
+            || ch == '_'
+            || (ch.is_alphabetic() && !is_cjk_char(ch))
+        {
             buf.push(ch);
         } else {
             flush(

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Strict least privilege: CI never writes repository contents or accesses release signing keys.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify:
+    name: Full Workspace Verification
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri 2 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            pkg-config
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Setup pnpm store cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-linux-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-linux-
+
+      - name: Install JavaScript workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check docs allowlist
+        run: pnpm lint:docs
+
+      - name: Check UI boundary (@base-ui/react isolation)
+        run: pnpm lint:ui-boundary
+
+      - name: Check spoiler-fence & MCP static gatekeeper
+        run: pnpm lint:agent-fence
+
+      - name: Check TypeScript contract drift (lumi-typegen)
+        run: pnpm typegen:check
+
+      - name: TypeScript typecheck across workspace
+        run: pnpm typecheck
+
+      - name: Run frontend Vitest suite
+        run: pnpm test:web
+
+      - name: Build web frontend and enforce < 500 kB JS chunks
+        run: |
+          pnpm build:web
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = path.join("apps", "web", "dist", "assets");
+            const oversized = [];
+            for (const entry of fs.readdirSync(dir)) {
+              if (!entry.endsWith(".js")) continue;
+              const size = fs.statSync(path.join(dir, entry)).size;
+              if (size > 500 * 1024) oversized.push(`${entry} (${(size / 1024).toFixed(2)} kB)`);
+            }
+            if (oversized.length > 0) {
+              console.error("Oversized JS chunks detected (> 500 kB):", oversized.join(", "));
+              process.exit(1);
+            }
+            console.log("All emitted JS chunks are strictly under 500 kB.");
+          '
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across entire workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Cargo tests across entire workspace
+        run: cargo test --workspace

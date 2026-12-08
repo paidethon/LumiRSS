@@ -375,7 +375,7 @@ describe("m1 ingestion, refresh, OPML, and desktop sync", () => {
     await screen.findByRole("button", { name: "OPML 导入/导出" });
     fireEvent.click(screen.getByRole("button", { name: "OPML 导入/导出" }));
 
-    expect(screen.getByLabelText("选择 OPML 文件")).toHaveAttribute(
+    expect(await screen.findByLabelText("选择 OPML 文件")).toHaveAttribute(
       "accept",
       ".opml,.xml,text/xml,application/xml",
     );

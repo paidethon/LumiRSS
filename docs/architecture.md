@@ -1,6 +1,6 @@
-# Architecture (LumiRSS v3)
+# Architecture (LumiRSS v3.0.0 GA)
 
-> Authoritative SSOT for how LumiRSS v3 works today. Future milestones live in [roadmap.md](roadmap.md).
+> Authoritative SSOT for how LumiRSS `v3.0.0` (GA) works today. Milestone history and completion gates live in [roadmap.md](roadmap.md).
 
 ## 1. Dual-Habitat Core Topology
 
@@ -48,15 +48,21 @@
                          │  • Synthesis (entities · edges ·    │
                          │    notes · digests · ObsidianExport)│
                          │  • PluginSandbox (ManifestV1 ·      │
-                         │    CapabilityBroker · declarative)  │
+                         │    Ed25519 Pkg/Registry · wasmi     │
+                         │    wasm32 Host · Taint/Breaker)     │
+                         │  • McpServer (ScopedFencedView ·    │
+                         │    JSON-RPC 2.0 · 9 tools · SKILL)  │
+                         │  • OnlineHotBackup (VACUUM INTO +   │
+                         │    CAS guard · defensive verify)    │
                          └─────────────────────────────────────┘
                                            ▲
                          ┌─────────────────┴───────────────────┐
                          │      crates/lumi-cli (headless)      │
                          │  discover · preview-capture · rules  │
                          │  library · dictionary · vocab · e2ee │
-                         │  agent ask · synthesis export        │
-                         │  plugins list · plugin invoke        │
+                         │  agent · synthesis · plugin sign/    │
+                         │  trust/registry · mcp serve/skill    │
+                         │  backup create/verify                │
                          └─────────────────────────────────────┘
 ```
 
@@ -74,15 +80,17 @@
 | Translation | `GET/POST …/translation/providers`, `DELETE …/translation/providers/{id}`, `POST …/translation/blocks` | matching invokes | `translate` |
 | Dictionary & Vocab | `GET …/dictionary/lookup`, `POST …/dictionary/import`, `GET …/vocab/cards`, `GET …/vocab/stats`, `POST …/vocab/review` | matching invokes | `dictionary lookup`, `dictionary import`, `vocab stats`, `vocab list`, `vocab add`, `vocab review` |
 | E2EE sync | `GET …/e2ee/status`, `POST …/e2ee/configure`, `…/e2ee/unlock`, `…/e2ee/rotate-passphrase`, `…/e2ee/sync` | matching invokes | `e2ee status`, `e2ee init`, `e2ee unlock`, `e2ee rotate-passphrase`, `e2ee sync` |
-| Reading Agent | `GET …/agent/context`, `POST …/agent/threads`, `GET …/agent/threads/{thread_id}`, `POST …/agent/threads/{thread_id}/messages`, `POST …/agent/proposals/{proposal_id}/confirm`, `GET/POST …/ai/providers`, `DELETE …/ai/providers/{provider_id}`, `GET/POST …/ai/egress-grants` | matching invokes | `agent ask` |
-| Synthesis & digests | `GET …/synthesis/entities`, `…/synthesis/graph`, `…/synthesis/notes`, `POST …/synthesis/notes/merge-entity`, `GET …/synthesis/digests`, `POST …/synthesis/digests/run`, `POST …/synthesis/export`, `POST …/synthesis/export-zip` | matching invokes | `synthesis export` |
-| Plugin sandbox | `GET …/plugins`, `POST …/plugins/install`, `POST …/plugins/{plugin_id}/grants`, `POST …/plugins/{plugin_id}/invoke`, `GET …/plugins/{plugin_id}/audit` | matching invokes | `plugins list`, `plugin invoke` |
+| Reading Agent | `GET/PUT …/agent/fence-settings`, `POST …/agent/context`, `…/agent/summarize`, `…/agent/cards`, `…/agent/ask`, `GET …/agent/threads`, `…/agent/threads/{id}`, `GET/POST …/ai/providers`, `DELETE …/ai/providers/{id}`, `GET/POST …/ai/egress-grants`, `DELETE …/ai/egress-grants/{id}` | matching invokes | `agent` |
+| Synthesis & digests | `GET …/synthesis/graph`, `POST …/synthesis/extract`, `…/synthesis/proposals/{id}/confirm`, `…/synthesis/proposals/{id}/discard`, `…/synthesis/entities/merge`, `GET …/synthesis/digests`, `POST …/synthesis/digests/generate`, `…/synthesis/export`, `…/synthesis/export-zip` | matching invokes | `synthesis` |
+| Plugin sandbox & registry | `GET/POST …/plugins`, `POST …/plugins/package`, `DELETE …/plugins/{id}`, `POST …/plugins/{id}/grants`, `…/plugins/{id}/evaluate`, `…/plugins/{id}/secrets`, `GET …/plugins/audit`, `GET/POST …/plugins/trust-roots`, `DELETE …/plugins/trust-roots/{key_id}`, `POST …/plugins/registry/fetch`, `…/plugins/registry/install` | matching invokes | `plugin` (`keygen`, `sign`, `verify`, `trust-*`, `install-package`, `registry-*`, `grant`, `eval`, `uninstall`, `audit`) |
+| MCP server | `POST …/mcp` (scoped `lumi_mcp_` PAT only), `GET …/mcp/skill`, `GET/POST …/auth/mcp-tokens`, `DELETE …/auth/mcp-tokens/{id}`, `POST …/auth/mcp-tokens/revoke-all` | `lumi_get_mcp_skill` (Desktop uses offline `stdio`) | `mcp serve`, `mcp skill` |
+| Hot backup | `POST …/maintenance/backup-selfcheck` | `lumi_backup_selfcheck`, `lumi_create_local_backup`, `lumi_verify_local_backup` | `backup create`, `backup verify` |
 
 ## 2. Data & Isolation Model
 
 | Store | Schema Kind | Ownership |
 | :--- | :--- | :--- |
-| `<data_dir>/control.sqlite` (`lumid` only) | `"control"` | `users` (Argon2id), `sessions` (SHA-256), `invites` (one-time SHA-256), `instance_settings`, `audit_log` |
+| `<data_dir>/control.sqlite` (`lumid` only) | `"control"` | `users` (Argon2id), `sessions` (SHA-256), `invites` (one-time SHA-256), `mcp_access_tokens` (scoped MCP PAT SHA-256 hashes), `server_plugin_trust_roots` (admin publisher roots + permanent revocation tombstones), `instance_settings`, `audit_log` |
 | `<data_dir>/users/<uid>/lumi.sqlite` (`lumid`) or `<app_data>/lumi.sqlite` (Desktop) | `"user"` | See projection vs operational tables below |
 | `<data_dir>/users/<uid>/blobs/<sha256[0..2]>/<sha256>` (`lumid`) or `<app_data>/blobs/…` (Desktop) | Per-tenant CAS (`CasBlobStore`) | Content-addressed EPUB/PDF/Markdown/`.eml` originals; `0600` on Unix, staged in `<blobs_root>/.incoming/<upload_id>.part` before atomic rename |
 | `secrets.json` (`0600`) | File vault (`SecretVault`) | Desktop Bearer `session_token` for remote `lumid`; upstream/AI secrets — **strictly excluded** from SQLite & `domain_events` |
@@ -112,7 +120,7 @@
 | `ai_providers`, `ai_provider_runtime`, `ai_egress_grants`, `ai_egress_log` | BYOK provider config (never the key), per-provider failure/backoff/latency, explicit per-purpose egress grants, and the append-only egress ledger |
 | `daily_digests`, `cluster_runs`, `topic_clusters`, `entity_mentions` | Scheduled digest snapshots, clustering run cursors, cluster membership and mention offsets — regenerable, never authoritative over `knowledge_*` projections |
 | `export_targets`, `export_state` | Obsidian/Markdown export destinations plus the managed-block `sha256` ledger that makes re-export idempotent |
-| `plugin_manifests`, `plugin_grants`, `plugin_capability_audit` | Installed `PluginManifestV1` rows, granted capability sets, and the FIFO-capped (`≤5,000`/plugin) `allow`/`deny` audit ledger |
+| `plugin_manifests`, `plugin_grants`, `plugin_capability_audit`, `local_plugin_trust_roots`, `plugin_registry_watermarks` | Installed `PluginManifestV1` rows (with `manifest_raw_json`, `wasm_bytecode`, `publisher_key_id`, `publisher_pubkey_fingerprint`, `signature_verified`, `signed_at`), granted capability sets, FIFO-capped (`≤5,000`/plugin) `allow`/`deny` audit ledger, DesktopLocal permanent tombstone trust roots, and monotonic per-`(registry_url, publisher_key_id)` registry sequence watermarks |
 
 `sources` (feed/site metadata) and `subscriptions` (folder, `view_mode`, mute/pause) remain strictly decoupled.
 
@@ -267,9 +275,9 @@ The file vault is now an authenticated envelope, not a JSON map: `XChaCha20-Poly
 | `document_extracted_contents`, `document_library_promotions` | `e2ee_config`, `e2ee_peers`, `e2ee_processed_packs`, `e2ee_outbox`, `e2ee_synced_blobs` |
 | `knowledge_entities`, `knowledge_edges` | `retrieval_spans`, `spans_fts`, `chapter_anchor_refs`, `chapter_fragment_offsets`, `retrieval_index_state`, `fence_settings`, `fence_watermarks` |
 | `synthesis_notes`, `synthesis_note_anchors` | `agent_threads`, `agent_messages`, `agent_proposals`, `ai_providers`, `ai_provider_runtime`, `ai_egress_grants`, `ai_egress_log` |
-| (no projection counterpart) | `daily_digests`, `cluster_runs`, `topic_clusters`, `entity_mentions`, `export_targets`, `export_state`, `plugin_manifests`, `plugin_grants`, `plugin_capability_audit` |
+| (no projection counterpart) | `daily_digests`, `cluster_runs`, `topic_clusters`, `entity_mentions`, `export_targets`, `export_state`, `plugin_manifests`, `plugin_grants`, `plugin_capability_audit`, `local_plugin_trust_roots`, `plugin_registry_watermarks` |
 
-Rationale: CAS bytes, HTTP validators, upload cursors, provider credentials/backoff, the translation cache, the E2EE vault/outbox, the retrieval/fence index, agent conversations, egress grants, digests, export ledgers and plugin capability audit are **not** functions of the event log — replaying them would either be impossible (sealed outbox bytes, nonce discipline, materialized spans) or would silently discard state the network already observed. Everything the user can observe as reading state, chapter text, vocabulary progress, knowledge-graph curation or a synthesis note *is* a function of the event log and stays 100% deterministically rebuildable (`projection_schema_version = 4` auto-rebuilds M3 stores that contain M4 events).
+Rationale: CAS bytes, HTTP validators, upload cursors, provider credentials/backoff, the translation cache, the E2EE vault/outbox, the retrieval/fence index, agent conversations, egress grants, digests, export ledgers, plugin capability audit, local trust-root tombstones and registry sequence watermarks are **not** functions of the event log — replaying them would either be impossible (sealed outbox bytes, nonce discipline, materialized spans) or would silently discard state the network already observed. Everything the user can observe as reading state, chapter text, annotations (`origin_*` + `revision_id`), vocabulary progress, knowledge-graph curation or a synthesis note *is* a function of the event log and stays 100% deterministically rebuildable (`projection_schema_version = 5` auto-rebuilds upgraded stores with M5 commutative annotation columns).
 
 ## 9. M4 Pillar 1 — Hard Spoiler-Fence Reading Agent
 
@@ -340,3 +348,43 @@ Everything the agent may *read* comes from one revision-bound window; everything
 | Auth rate limiting | `into_make_service_with_connect_info::<SocketAddr>()` plus `LUMID_TRUSTED_PROXIES`-gated `X-Forwarded-For`, IPv4 `/32` & IPv6 `/64` `client_bucket_key`, a fixed `[Mutex<TokenBucket>; 4096]` striped array hashed with a per-boot secret applied before `argon2_semaphore` on **all four** unauthenticated routes (`setup`, `login`, `activate`, `register`), and an authenticated `[Mutex<TokenBucket>; 1024]` per-user bucket on the three passphrase routes |
 | Invite / registration TOCTOU | `activate_invite` and `register_public` keep the pre-Argon2 read check purely as a DoS fast-reject and re-verify inside the post-hash `BEGIN IMMEDIATE` write transaction (`UPDATE … WHERE used_by IS NULL AND expires_at > ?2` requiring `rows_affected == 1`), so a concurrent redeem during hashing cannot double-spend an invite |
 | Privilege regression | a real-`build_router` test (no `backend_override`) asserts Admin → Member demotion returns `403 Forbidden` on `/e2ee/unlock`, `/e2ee/rotate-passphrase` and `/e2ee/sync` |
+
+## 12. M5 (v3.0.0 GA) — Signed Plugin Ecosystem, `wasmi` Sandbox, MCP Server, Hot Backup & Hardening
+
+### 12.1 Pillar 1 — Ed25519 Signed Plugin Packages, Tombstone Trust Roots & Freshness-Bound Registry
+
+- **Raw-byte manifest & bytecode signing (`PluginPackageV1`)**: `crates/lumi-core/src/plugin/signing.rs` authenticates exact `manifest_raw_json` (`≤64 KiB`), `manifest_sha256`, optional `entry_sha256` (`Some(64-hex)` for `Wasm32`, `None` for `Declarative`; Base64 decoded strictly within `≤4 MiB` and validated via `wasmi::Module::new` under `EnforcedLimits::strict()`), and envelope metadata over domain-separated big-endian preimage `b"lumi:plugin-pkg:v1\0" ‖ …` using `ed25519-dalek` `VerifyingKey::verify_strict` (rejecting weak or non-canonical curve encodings with `y >= 2^255 - 19`).
+- **Reserved IDs & SemVer governance**: `validate_plugin_id` rejects reserved HTTP route tokens `"trust-roots"`, `"audit"`, `"registry"`, and `"packages"`. `manifest.version` must parse via `semver::Version::parse`; downgrades fail with `ErrorCode::Conflict` unless `allow_downgrade = true` (which resets `enabled = false` and clears all grants), and cross-publisher changes fail with `ErrorCode::Conflict` unless `allow_publisher_change = true` (which synchronously erases `plugin/<id>/secret/` from `SecretVault`).
+- **Unsigned developer opt-in boundary**: `allow_unsigned_dev = true` is restricted strictly to `RuntimeHabitat::DesktopLocal` or `UserRole::Admin`; `Server` + `Member` requests without a trusted Ed25519 signature return `ErrorCode::Forbidden`.
+- **Fingerprint-pinned trust roots & permanent revocation tombstones**: Both `server_plugin_trust_roots` (`control.sqlite`, Admin-managed on `lumid`) and `local_plugin_trust_roots` (`lumi.sqlite`, `DesktopLocal`) enforce `UNIQUE(key_id)` and `UNIQUE(fingerprint_sha256)`. Revocation stamps `revoked_at = COALESCE(revoked_at, now_ms())` and **never deletes** the tombstone row; re-registering an existing `key_id` or a previously revoked `fingerprint_sha256` under a new `key_id` fails with `ErrorCode::Conflict`. Every `evaluate_plugin_with_policy` call verifies an active matching `(publisher_key_id, publisher_pubkey_fingerprint)` pair; mismatch immediately disables the plugin, clears `plugin_grants`, wipes `plugin/<id>/secret/`, appends `publisher_trust_root_revoked` to `plugin_capability_audit`, and returns `ErrorCode::Forbidden` (supplemented by `reconcile_revoked_trust_roots` on tenant open).
+- **Freshness-bound signed registry (`PluginRegistryIndexV1`)**: Signed over `b"lumi:plugin-registry:v1\0" ‖ sequence ‖ issued_at ‖ expires_at ‖ …`. `fetch_verified_plugin_registry` and `install_plugin_from_registry` enforce public `https://` only under `AllowlistPolicy::PublicOnly`, `.no_proxy()`, `redirect::Policy::none()`, `DnsIpPolicy::PublicOnly`, streaming byte caps (`≤2 MiB` index, `≤6 MiB` package JSON, `≤4 MiB` `.wasm`), `now_ms() <= expires_at`, and monotonic `plugin_registry_watermarks` per `(registry_url, publisher_key_id)` (rejecting sequence rollbacks with `ErrorCode::Conflict`).
+
+### 12.2 Pillar 2 — `wasmi` Zero-JIT Fuel- & Memory-Bounded `wasm32` Sandbox Host
+
+- **Interpreted, off-worker execution (`crates/lumi-core/src/plugin/wasm_host.rs`)**: `wasmi 0.40.0` runs zero-JIT eager interpretation with `consume_fuel(true)`, `ignore_custom_sections(true)`, `StackLimits::new(1024, 16 * 1024, 128)`, and `EnforcedLimits::strict()`. A 32-entry `WasmModuleCache` is keyed by `entry_sha256` (re-verified against stored bytecode before run), behind per-store (`2`) and global (`8`) concurrency semaphores (`5s` acquire timeout → `RateLimited`). `TypedFunc::call` executes on `tokio::task::spawn_blocking`, communicating host calls over a bounded `(mpsc::Sender, oneshot::Receiver)` channel to the outer async `CapabilityBroker<'_>` so Tokio workers never block.
+- **Closed ABI & strict resource quotas**: Modules may import **only** `lumi_host::host_call(i32, i32) -> i32` and `lumi_host::read_response(i32, i32) -> i32` (all WASI / foreign imports fail validation) and must export `memory`, `lumi_alloc(i32) -> i32`, and `lumi_eval(i32, i32) -> i64` (`(ptr << 32) | len`). Per-call caps: `16 MiB` linear memory (`trap_on_grow_failure(false)` returns `-1` cleanly), `DEFAULT_WASM_FUEL = 5_000_000` (clamped `10_000..=25_000_000`), `5_000 ms` wall-clock deadline, and `MAX_HOST_CALLS_PER_INVOCATION = 32`. All four pointer boundaries (`host_call`, `read_response`, `lumi_alloc` return, `lumi_eval` return) pass `checked_wasm_slice_range` (`ErrorCode::ValidationFailed` + `wasm_memory_oob` audit).
+- **Taint-tracked egress isolation & per-plugin spoiler circuit breaker**: Calling `read_fenced_context`, `read_annotations`, `read_vocab_cards` (which also sets `tainted_requires_all_scope` when reading unscoped due cards), or `llm_invoke` taints the invocation (`TaintedContext`). Any subsequent `network_fetch_allowlisted` is denied (`ErrorCode::Forbidden`, `tainted_egress_blocked`, logged to `ai_egress_log`) unless `ai_egress_grants` authorizes `provider_id = "plugin:<plugin_id>"` for every tainted scope. Both host calls and final rendered output scan through `OutputFenceGuard` with `trusted_user_query = None` (fail-stop channel close on spoiler hit). Recording `>= 3` `spoiler_fence_violation` denials within 10 minutes automatically trips the circuit breaker (`enabled = false`, grants cleared, audit `spoiler_circuit_breaker_tripped`).
+- **Residual risk note**: An untainted pre-read `network_fetch_allowlisted` cannot leak fenced data, and post-read network calls require explicit `"plugin:<id>"` egress consent while caller-visible abort observations are capped at 3 attempts by the circuit breaker before human review is required to re-enable the plugin.
+
+### 12.3 Pillar 3 — Dual-Transport Spoiler-Fenced MCP Server & Embedded `SKILL.md`
+
+- **Single engine, two transports (`crates/lumi-core/src/mcp/`)**: `POST /api/v1/mcp` (`≤512 KiB` body, authenticated **exclusively** via `Authorization: Bearer lumi_mcp_<48hex>` with zero Cookie acceptance and per-token rate limiting) and `lumi mcp serve --db <path> [--vault <path>] [--read-only]` (bounded `1 MiB` newline-delimited `stdio` reader draining oversized lines to `-32600` without OOM; pure JSON-RPC on stdout). JSON-RPC batch arrays `[...]` are rejected with `-32600`; notifications (e.g. `notifications/initialized`) emit no frame.
+- **Scoped MCP PATs (`control.sqlite::mcp_access_tokens`)**: CSPRNG `lumi_mcp_<48hex>`, SHA-256 hash stored only (plaintext never written to DB or audit logs), `scope ∈ {read_fenced_only, read_and_propose}`, mandatory `1..=365` day TTL (default `90`), `60s` `last_used_at` write throttling, owner-scoped revocation, `/api/v1/auth/mcp-tokens/revoke-all`, and automatic revocation on user role change or deletion.
+- **Self-contained `ScopedFencedView<'a>` & 9 fenced tools**: `crates/lumi-core/src/agent/scoped_view.rs` exposes high-level methods with strictly private fields (zero `Deref`, zero `inner()`). Under `ReadFencedOnly`, providers are checked by `provider.kind == AiProviderKind::LocalDeterministic` (never ID string alone), zero DB writes occur (`agent_threads`, `agent_proposals`, and digest generation blocked), and `lumi_submit_proposal` returns `Forbidden`. Every MCP tool passes `trusted_user_query = None` (zero prompt-stuffing exemption), enforces `"mcp_external"` `ai_egress_grants` (`Document > Source > Folder > All`), and logs to `ai_egress_log`. The 9 tools are `lumi_query_stream`, `lumi_get_fenced_context`, `lumi_summarize_fenced`, `lumi_build_cards_fenced`, `lumi_ask_fenced`, `lumi_get_knowledge_graph`, `lumi_submit_proposal`, `lumi_get_daily_digest`, and `lumi_list_due_vocab`.
+- **Overwrite-safe proposals & atomic CAS confirm**: `ProposedDomainCommand` omits client-chosen primary keys on `ProposeAnnotation`, `ProposeVocabCard` (always initialized as `VocabCardState::New` with zero FSRS override), and `ProposeSynthesisNote`; server mints fresh `Uuid::now_v7()` IDs on confirmation. Proposals record `proposer_kind` (`synthesis | plugin | mcp`) and `proposer_id` (capped at `50` pending per proposer and `200` global) and confirm atomically inside one `BEGIN IMMEDIATE` transaction via compare-and-set on `POST /api/v1/synthesis/proposals/{id}/confirm`.
+- **Resources, prompts & static fence lint**: Exposes `lumi://skill` (embedded `LUMI_MCP_SKILL_MD`, zero extra `.md` file on disk), `lumi://digest/latest`, `lumi://graph/snapshot`, `lumi://vocab/due`, plus prompts `spoiler_safe_companion` and `daily_stream_synthesis`. `scripts/check_agent_fence.mjs` uses a fail-closed Rust lexer across `agent/**`, `synthesis/**`, `plugin/**`, and `mcp/**` to enforce zero raw SQL/store access and block `FencedStoreView`, `AiProviderService`, `synthesis::`, and write mutators inside `mcp/**`.
+
+### 12.4 Pillar 4 — Mobile/Touch UX, Code Splitting, Online Hot Backup & Release Pipelines
+
+- **Web & Tauri 2 delivery**: Dynamic `React.lazy` + `<Suspense>` + Vite `manualChunks` keep all emitted Web bundles `< 500 kB`. Responsive styling adds safe-area insets, a `<= 900px` mobile bottom-nav 3-pane switcher, `>= 44px` touch targets, proposal diff/command preview UI, WASM/trust-root/registry/fuel controls in `PluginSandboxModal`, and scoped MCP PAT + `SKILL.md` export in `McpSettingsModal`. `apps/desktop/src-tauri` exposes `#[cfg_attr(mobile, tauri::mobile_entry_point)] pub fn run()`.
+- **Non-blocking online hot backup (`crates/lumi-core/src/backup.rs`)**: Holds `CasBlobStore::gc_shared_guard()` across a separate read-only SQLite connection's `VACUUM INTO` snapshot and streaming CAS blob copies (`blobs/<aa>/<sha256>`), writing `backup-manifest.json` (`format_version = 1`, `SecretVault` intentionally excluded). `verify_backup` validates manifest bounds and streams `lumi.sqlite` SHA-256 **before** opening SQLite read-only with `SQLITE_DBCONFIG_DEFENSIVE`, `SQLITE_DBCONFIG_TRUSTED_SCHEMA = false`, `PRAGMA trusted_schema = OFF`, `PRAGMA query_only = ON`, asserts zero triggers and zero views in `sqlite_schema`, runs `PRAGMA integrity_check`, cross-checks metadata & blob references, and validates canonical 64-hex digests against symlink/path-traversal attacks.
+- **Least-privilege CI & multi-platform signed releases**: `.github/workflows/{ci.yml,release.yml}` isolate read-only build jobs from signing secrets and restrict publishing credentials (`contents: write`, `id-token: write`, `attestations: write`) to the dedicated `sign-and-publish` job.
+
+### 12.5 Pillar 5 — M4 Gate 2 Hardening Closure
+
+| Item | Architecture Guarantee |
+| :--- | :--- |
+| **5.1 Lossless unknown `EventActor`** | `EventActor::Unknown(String)` serializes/deserializes seamlessly across sync and E2EE `LPK1` packs (`(string & {})` TS union). Valid `1..=64` ASCII `[A-Za-z0-9_.:-]` unknown actor strings persist verbatim in `domain_events.actor`; oversized/control-char actors normalize safely to inert `"unknown"` without aborting sync batches. `rebuild_projections()` re-checks `actor_allows` for known restricted actors |
+| **5.2 Vault prefix erasure** | `SecretVault::remove_prefix` synchronously wipes `plugin/<plugin_id>/secret/` on `uninstall_plugin`, publisher change, and trust-root revocation without disturbing sibling prefixes (`plugin/<plugin_id>_ext/secret/`) or `ai.provider.*` |
+| **5.3 Commutative `Annotation.revision_id`** | `annotations` persists LWW `origin_*` columns (`origin_revision_id`, `origin_start_*`, `origin_end_*`). `reproject_document_chapter_annotations` recomputes projected `(start_block, start_sentence, end_block, end_sentence, revision_id)` purely via `reanchor_quote_nearest_exclusive` on every chapter insert/update/delete, including `ImportLibraryDocument` revision switches and `total_chapters` shrinks (reverting unmatched/shrunk annotations strictly to origin across all event arrival permutations and `rebuild_projections()`) |
+| **5.4 Tri-mode DNS, proxy IP & CJK split-reassembly** | `SsrfSafeDnsResolver` supports `DnsIpPolicy::{PublicOnly, NonPublicOnly, PermitPrivateAndPublicNonMetadata}` — ungranted `Ollama` connects under `NonPublicOnly` (blocking public IPs and DNS rebinding without an egress grant), and `CapabilityBroker::invoke_llm` rejects public-IP `Ollama` literals with `ErrorCode::Forbidden` (`egress_grant_required`). `lumid` canonicalizes `X-Real-Ip` behind `LUMID_TRUSTED_PROXIES`, hardens Cookie CSRF when `Origin` is absent, and `OutputFenceGuard::scan_cjk` catches pure 8-character CJK shingles split across adjacent cited statements even with zero Tier-1 hits |

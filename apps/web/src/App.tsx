@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   BilingualDisplayMode,
@@ -10,8 +10,6 @@ import type {
   LibraryDocumentMeta,
   LumiTransport,
   MediaAttachment,
-  OpmlExportResponse,
-  OpmlImportResponse,
   ReadingCursor,
   RefreshSourcesRequest,
   StreamCursor,
@@ -35,16 +33,9 @@ import { lumiCoordinateToCfi, shouldPersistReadingProgress } from "./lib/foliate
 import { resolveBlockIndexForSentence, sanitizeArticleHtml, sliceCoordinateSentences } from "./lib/sanitize";
 import { useUiStore, type StreamFilter, type ThemeScheme } from "./store/ui-store";
 import { isTauriRuntime } from "./transport";
-import { BilingualReaderControls } from "./views/BilingualReaderControls";
-import { BookshelfModal } from "./views/BookshelfModal";
-import { DiscoveryCaptureModal, type AddSourceTab } from "./views/DiscoveryCaptureModal";
-import { E2eeVaultModal } from "./views/E2eeVaultModal";
-import { FilterRulesModal } from "./views/FilterRulesModal";
-import { KnowledgeSynthesisModal } from "./views/KnowledgeSynthesisModal";
+import type { AddSourceTab } from "./views/DiscoveryCaptureModal";
 import { MultiModalStreamPane, ReaderMediaActions } from "./views/MultiModalStreamPane";
-import { PluginSandboxModal } from "./views/PluginSandboxModal";
-import { ReadingAgentDrawer } from "./views/ReadingAgentDrawer";
-import { VocabDeckModal, type VocabJumpTarget } from "./views/VocabDeckModal";
+import type { VocabJumpTarget } from "./views/VocabDeckModal";
 import {
   STREAM_PAGE_LIMIT,
   dedupeStreamRows,
@@ -57,6 +48,70 @@ import {
   toStreamFilterKind,
   type StreamRow,
 } from "./views/stream-model";
+
+const BilingualReaderControls = lazy(() =>
+  import("./views/BilingualReaderControls").then((m) => ({ default: m.BilingualReaderControls })),
+);
+const BookshelfModal = lazy(() =>
+  import("./views/BookshelfModal").then((m) => ({ default: m.BookshelfModal })),
+);
+const DiscoveryCaptureModal = lazy(() =>
+  import("./views/DiscoveryCaptureModal").then((m) => ({ default: m.DiscoveryCaptureModal })),
+);
+const E2eeVaultModal = lazy(() =>
+  import("./views/E2eeVaultModal").then((m) => ({ default: m.E2eeVaultModal })),
+);
+const FilterRulesModal = lazy(() =>
+  import("./views/FilterRulesModal").then((m) => ({ default: m.FilterRulesModal })),
+);
+const KnowledgeSynthesisModal = lazy(() =>
+  import("./views/KnowledgeSynthesisModal").then((m) => ({ default: m.KnowledgeSynthesisModal })),
+);
+const PluginSandboxModal = lazy(() =>
+  import("./views/PluginSandboxModal").then((m) => ({ default: m.PluginSandboxModal })),
+);
+const ReadingAgentDrawer = lazy(() =>
+  import("./views/ReadingAgentDrawer").then((m) => ({ default: m.ReadingAgentDrawer })),
+);
+const VocabDeckModal = lazy(() =>
+  import("./views/VocabDeckModal").then((m) => ({ default: m.VocabDeckModal })),
+);
+const McpSettingsModal = lazy(() =>
+  import("./views/McpSettingsModal").then((m) => ({ default: m.McpSettingsModal })),
+);
+const OpmlModal = lazy(() =>
+  import("./views/OpmlModal").then((m) => ({ default: m.OpmlModal })),
+);
+const SyncSettingsModal = lazy(() =>
+  import("./views/SyncSettingsModal").then((m) => ({ default: m.SyncSettingsModal })),
+);
+const AdminConsoleModal = lazy(() =>
+  import("./views/AdminConsoleModal").then((m) => ({ default: m.AdminConsoleModal })),
+);
+
+function LazyModalFallback(): React.ReactElement {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      style={{
+        position: "fixed",
+        right: 16,
+        bottom: "calc(16px + var(--lumi-safe-bottom, 0px))",
+        zIndex: 60,
+        padding: "8px 14px",
+        borderRadius: "var(--lumi-radius-md)",
+        border: "1px solid var(--lumi-border)",
+        background: "var(--lumi-bg-elevated)",
+        color: "var(--lumi-fg-secondary)",
+        fontSize: 12,
+        fontWeight: 600,
+      }}
+    >
+      正在加载模块…
+    </div>
+  );
+}
 
 export interface AppProps {
   transport: LumiTransport;
@@ -280,6 +335,7 @@ function WorkspaceShell({
     collapseStories,
     viewModeFilter,
     activeMedia,
+    mobilePane,
     setFilter,
     setSelectedSubscriptionId,
     selectDocument,
@@ -291,6 +347,7 @@ function WorkspaceShell({
     setCollapseStories,
     setViewModeFilter,
     setActiveMedia,
+    setMobilePane,
   } = useUiStore();
 
   const [searchOpen, setSearchOpen] = useState(false);
@@ -308,6 +365,7 @@ function WorkspaceShell({
   const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
   const [synthesisOpen, setSynthesisOpen] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [activeChapterIndex, setActiveChapterIndex] = useState(0);
   const [focusedBlockIndex, setFocusedBlockIndex] = useState<number | null>(null);
   const [jumpIndicator, setJumpIndicator] = useState<VocabJumpTarget | null>(null);
@@ -954,6 +1012,7 @@ function WorkspaceShell({
   };
 
   const handleJumpToVocabContext = (target: VocabJumpTarget): void => {
+    setMobilePane("reader");
     if (activeDoc && activeDoc.id === target.document_id) {
       const targetSummary = activeChapters.find(
         (ch) => ch.chapter_index === target.chapter_index,
@@ -1035,29 +1094,29 @@ function WorkspaceShell({
     });
   };
 
+  const handleSelectDocument = (documentId: string): void => {
+    // Opening an article NEVER auto-marks it read; on narrow screens also brings reader pane into view.
+    selectDocument(documentId);
+    setMobilePane("reader");
+  };
+
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100vh",
-        minHeight: 0,
-        background: "var(--lumi-bg-canvas)",
-      }}
-    >
-    <div className="lumi-shell" style={{ flex: "1 1 auto", minHeight: 0, height: "auto" }}>
-      <aside
-        aria-label="订阅导航栏"
-        style={{
-          background: "var(--lumi-bg-subtle)",
-          borderRight: "1px solid var(--lumi-border)",
-          padding: 14,
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          overflowY: "auto",
-        }}
-      >
+    <div className="lumi-app-root">
+      <div className="lumi-shell" data-mobile-pane={mobilePane}>
+        <aside
+          aria-label="订阅导航栏"
+          className="lumi-pane-nav"
+          data-active-mobile-pane={mobilePane === "feeds" ? "true" : "false"}
+          style={{
+            background: "var(--lumi-bg-subtle)",
+            borderRight: "1px solid var(--lumi-border)",
+            padding: 14,
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+            overflowY: "auto",
+          }}
+        >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div>
             <div style={{ fontWeight: 700, fontSize: 15 }}>LumiRSS</div>
@@ -1095,6 +1154,7 @@ function WorkspaceShell({
               onClick={() => {
                 setSelectedSubscriptionId(null);
                 setFilter(key);
+                setMobilePane("stream");
               }}
             >
               {text}
@@ -1149,6 +1209,9 @@ function WorkspaceShell({
           <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setPluginsOpen(true)}>
             插件沙箱
           </Button>
+          <Button size="sm" style={{ width: "100%", marginBottom: 8 }} onClick={() => setMcpOpen(true)}>
+            MCP / 备份设置
+          </Button>
           {snapshot.subscriptions.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)" }}>暂无订阅源</div>
           ) : (
@@ -1162,7 +1225,10 @@ function WorkspaceShell({
                     size="sm"
                     variant={selectedSubscriptionId === sub.id ? "primary" : "ghost"}
                     style={{ justifyContent: "space-between", gap: 6 }}
-                    onClick={() => setSelectedSubscriptionId(sub.id)}
+                    onClick={() => {
+                      setSelectedSubscriptionId(sub.id);
+                      setMobilePane("stream");
+                    }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -1293,7 +1359,7 @@ function WorkspaceShell({
         onSortMode={setSortMode}
         onCollapseStories={setCollapseStories}
         onViewMode={setViewModeFilter}
-        onSelect={selectDocument}
+        onSelect={handleSelectDocument}
         onLoadMore={() => {
           void streamQuery.fetchNextPage();
         }}
@@ -1306,12 +1372,39 @@ function WorkspaceShell({
 
       <main
         aria-label="精读阅读器"
+        className="lumi-pane-reader"
+        data-active-mobile-pane={mobilePane === "reader" ? "true" : "false"}
         style={{
           background: "var(--lumi-bg-canvas)",
           overflowY: "auto",
-          padding: "24px clamp(18px, 4vw, 56px)",
+          padding: "24px clamp(16px, 4vw, 56px)",
         }}
       >
+        <div className="lumi-mobile-reader-header">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="返回信息流列表"
+            onClick={() => setMobilePane("stream")}
+          >
+            ← 返回列表
+          </Button>
+          <span
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: 12,
+              fontWeight: 600,
+              color: "var(--lumi-fg-muted)",
+              textAlign: "right",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {activeDoc ? activeDoc.title : "精读阅读器"}
+          </span>
+        </div>
         {!activeDoc ? (
           canStream && (streamLoading || fullDocQuery.isFetching) ? (
             <div role="status" style={{ color: "var(--lumi-fg-muted)", fontSize: 14 }}>
@@ -1740,27 +1833,29 @@ function WorkspaceShell({
               </aside>
             ) : null}
 
-            <BilingualReaderControls
-              transport={transport}
-              documentId={activeDoc.id}
-              documentTitle={activeDoc.title}
-              documentLanguage={activeLibraryMeta?.language ?? null}
-              chapterIndex={activeChapterIndex}
-              plainText={displayedPlainText}
-              coordinates={displayedCoordinates}
-              mode={bilingualMode}
-              onModeChange={(nextMode) => {
-                if (nextMode !== "original" && sentenceFocusMode) {
-                  setSentenceFocusMode(false);
-                }
-                setBilingualMode(nextMode);
-              }}
-              activeBlockIndex={focusedBlockIndex}
-              activeSentenceIndex={activeSentenceIndex}
-              onSelectBlock={(blockIdx) => setFocusedBlockIndex(blockIdx)}
-              existingVocabCards={snapshot.vocab_cards ?? []}
-              readerContainerRef={readerBodyRef}
-            />
+            <Suspense fallback={null}>
+              <BilingualReaderControls
+                transport={transport}
+                documentId={activeDoc.id}
+                documentTitle={activeDoc.title}
+                documentLanguage={activeLibraryMeta?.language ?? null}
+                chapterIndex={activeChapterIndex}
+                plainText={displayedPlainText}
+                coordinates={displayedCoordinates}
+                mode={bilingualMode}
+                onModeChange={(nextMode) => {
+                  if (nextMode !== "original" && sentenceFocusMode) {
+                    setSentenceFocusMode(false);
+                  }
+                  setBilingualMode(nextMode);
+                }}
+                activeBlockIndex={focusedBlockIndex}
+                activeSentenceIndex={activeSentenceIndex}
+                onSelectBlock={(blockIdx) => setFocusedBlockIndex(blockIdx)}
+                existingVocabCards={snapshot.vocab_cards ?? []}
+                readerContainerRef={readerBodyRef}
+              />
+            </Suspense>
 
             {activeChapterIndex > 0 && chapterQuery.isLoading ? (
               <div style={{ fontSize: 14, color: "var(--lumi-fg-muted)", padding: "12px 0" }}>
@@ -1956,7 +2051,7 @@ function WorkspaceShell({
               key={hit.document_id}
               style={{ justifyContent: "flex-start", textAlign: "left" }}
               onClick={() => {
-                selectDocument(hit.document_id);
+                handleSelectDocument(hit.document_id);
                 setSearchOpen(false);
               }}
             >
@@ -1969,156 +2064,193 @@ function WorkspaceShell({
         </div>
       </ModalDialog>
 
-      <DiscoveryCaptureModal
-        key={addSession}
-        open={addOpen}
-        initialTab={addTab}
-        onOpenChange={setAddOpen}
-        transport={transport}
-        nextSortOrder={snapshot.subscriptions.length + 1}
-        onSubscribed={(res) => {
-          setAddOpen(false);
-          setPageNotice({
-            tone: "success",
-            message: `已订阅《${res.source.title}》，拉取入库 ${res.refresh.ingested_count} 篇文章`,
-          });
-          refreshReadingSurfaces();
-        }}
-        onManualSaved={() => {
-          setAddOpen(false);
-          setPageNotice({ tone: "success", message: "已保存订阅源" });
-          refreshReadingSurfaces();
-        }}
-      />
+      {addOpen ? (
+        <Suspense fallback={<LazyModalFallback />}>
+          <DiscoveryCaptureModal
+            key={addSession}
+            open={addOpen}
+            initialTab={addTab}
+            onOpenChange={setAddOpen}
+            transport={transport}
+            nextSortOrder={snapshot.subscriptions.length + 1}
+            onSubscribed={(res) => {
+              setAddOpen(false);
+              setPageNotice({
+                tone: "success",
+                message: `已订阅《${res.source.title}》，拉取入库 ${res.refresh.ingested_count} 篇文章`,
+              });
+              refreshReadingSurfaces();
+            }}
+            onManualSaved={() => {
+              setAddOpen(false);
+              setPageNotice({ tone: "success", message: "已保存订阅源" });
+              refreshReadingSurfaces();
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {filterRulesOpen ? (
-        <FilterRulesModal
-          open={filterRulesOpen}
-          onOpenChange={setFilterRulesOpen}
-          transport={transport}
-          sources={snapshot.sources.map((source) => ({ id: source.id, title: source.title }))}
-          fallbackRules={snapshot.filter_rules ?? []}
-          onChanged={refreshReadingSurfaces}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <FilterRulesModal
+            open={filterRulesOpen}
+            onOpenChange={setFilterRulesOpen}
+            transport={transport}
+            sources={snapshot.sources.map((source) => ({ id: source.id, title: source.title }))}
+            fallbackRules={snapshot.filter_rules ?? []}
+            onChanged={refreshReadingSurfaces}
+          />
+        </Suspense>
       ) : null}
 
       {bookshelfOpen ? (
-        <BookshelfModal
-          open={bookshelfOpen}
-          onOpenChange={setBookshelfOpen}
-          transport={transport}
-          documents={snapshot.documents}
-          libraryMetas={snapshot.library_metas ?? []}
-          selectedDocId={activeDoc?.id ?? selectedDocId}
-          missingBlobHashes={missingBlobHashes}
-          onMarkBlobMissing={markBlobMissing}
-          onClearBlobMissing={clearBlobMissing}
-          onOpenDocument={(documentId) => {
-            selectDocument(documentId);
-          }}
-          onImported={(res) => {
-            setPageNotice({
-              tone: "success",
-              message: `已导入《${res.document.title}》（${res.chapters_count} 章）`,
-            });
-            refreshReadingSurfaces();
-          }}
-          onImapPulled={(res) => {
-            setPageNotice({
-              tone: "success",
-              message: `邮箱拉取完成：检查 ${res.fetched_messages} 封，导入 ${res.imported_documents} 篇`,
-            });
-            refreshReadingSurfaces();
-          }}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <BookshelfModal
+            open={bookshelfOpen}
+            onOpenChange={setBookshelfOpen}
+            transport={transport}
+            documents={snapshot.documents}
+            libraryMetas={snapshot.library_metas ?? []}
+            selectedDocId={activeDoc?.id ?? selectedDocId}
+            missingBlobHashes={missingBlobHashes}
+            onMarkBlobMissing={markBlobMissing}
+            onClearBlobMissing={clearBlobMissing}
+            onOpenDocument={(documentId) => {
+              handleSelectDocument(documentId);
+            }}
+            onImported={(res) => {
+              setPageNotice({
+                tone: "success",
+                message: `已导入《${res.document.title}》（${res.chapters_count} 章）`,
+              });
+              refreshReadingSurfaces();
+            }}
+            onImapPulled={(res) => {
+              setPageNotice({
+                tone: "success",
+                message: `邮箱拉取完成：检查 ${res.fetched_messages} 封，导入 ${res.imported_documents} 篇`,
+              });
+              refreshReadingSurfaces();
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {vocabOpen ? (
-        <VocabDeckModal
-          open={vocabOpen}
-          onOpenChange={setVocabOpen}
-          transport={transport}
-          fallbackCards={snapshot.vocab_cards ?? []}
-          onJumpToContext={handleJumpToVocabContext}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <VocabDeckModal
+            open={vocabOpen}
+            onOpenChange={setVocabOpen}
+            transport={transport}
+            fallbackCards={snapshot.vocab_cards ?? []}
+            onJumpToContext={handleJumpToVocabContext}
+          />
+        </Suspense>
       ) : null}
 
       {e2eeOpen ? (
-        <E2eeVaultModal
-          open={e2eeOpen}
-          onOpenChange={setE2eeOpen}
-          transport={transport}
-          onSynced={(report) => {
-            setPageNotice({
-              tone: "success",
-              message: `E2EE 同步完成：推送 ${report.pushed_packs} 包，接受 ${report.pulled_events_accepted} 条事件`,
-            });
-            refreshReadingSurfaces();
-          }}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <E2eeVaultModal
+            open={e2eeOpen}
+            onOpenChange={setE2eeOpen}
+            transport={transport}
+            onSynced={(report) => {
+              setPageNotice({
+                tone: "success",
+                message: `E2EE 同步完成：推送 ${report.pushed_packs} 包，接受 ${report.pulled_events_accepted} 条事件`,
+              });
+              refreshReadingSurfaces();
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {agentDrawerOpen ? (
-        <ReadingAgentDrawer
-          open={agentDrawerOpen}
-          onOpenChange={setAgentDrawerOpen}
-          transport={transport}
-          documentId={activeDoc?.id ?? null}
-          documentTitle={activeDoc?.title ?? null}
-          onJumpToCitation={(anchor) => {
-            setAgentDrawerOpen(false);
-            handleJumpToCitation(anchor);
-          }}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <ReadingAgentDrawer
+            open={agentDrawerOpen}
+            onOpenChange={setAgentDrawerOpen}
+            transport={transport}
+            documentId={activeDoc?.id ?? null}
+            documentTitle={activeDoc?.title ?? null}
+            onJumpToCitation={(anchor) => {
+              setAgentDrawerOpen(false);
+              handleJumpToCitation(anchor);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {synthesisOpen ? (
-        <KnowledgeSynthesisModal
-          open={synthesisOpen}
-          onOpenChange={setSynthesisOpen}
-          transport={transport}
-          activeDocumentId={activeDoc?.id ?? null}
-          onJumpToCitation={handleJumpToCitation}
-          onGraphChanged={refreshReadingSurfaces}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <KnowledgeSynthesisModal
+            open={synthesisOpen}
+            onOpenChange={setSynthesisOpen}
+            transport={transport}
+            activeDocumentId={activeDoc?.id ?? null}
+            onJumpToCitation={handleJumpToCitation}
+            onGraphChanged={refreshReadingSurfaces}
+          />
+        </Suspense>
       ) : null}
 
       {pluginsOpen ? (
-        <PluginSandboxModal
-          open={pluginsOpen}
-          onOpenChange={setPluginsOpen}
-          transport={transport}
-          activeDocumentId={activeDoc?.id ?? null}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <PluginSandboxModal
+            open={pluginsOpen}
+            onOpenChange={setPluginsOpen}
+            transport={transport}
+            activeDocumentId={activeDoc?.id ?? null}
+            habitat={boot.habitat}
+            userRole={boot.current_user?.role ?? null}
+          />
+        </Suspense>
+      ) : null}
+
+      {mcpOpen ? (
+        <Suspense fallback={<LazyModalFallback />}>
+          <McpSettingsModal
+            open={mcpOpen}
+            onOpenChange={setMcpOpen}
+            transport={transport}
+            habitat={boot.habitat}
+          />
+        </Suspense>
       ) : null}
 
       {opmlOpen ? (
-        <OpmlModal
-          open={opmlOpen}
-          onOpenChange={setOpmlOpen}
-          transport={transport}
-          onWorkspaceRefresh={() => {
-            void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-          }}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <OpmlModal
+            open={opmlOpen}
+            onOpenChange={setOpmlOpen}
+            transport={transport}
+            onWorkspaceRefresh={() => {
+              void queryClient.invalidateQueries({ queryKey: ["workspace"] });
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {syncSettingsOpen ? (
-        <SyncSettingsModal
-          open={syncSettingsOpen}
-          onOpenChange={setSyncSettingsOpen}
-          transport={transport}
-          status={syncStatus}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <SyncSettingsModal
+            open={syncSettingsOpen}
+            onOpenChange={setSyncSettingsOpen}
+            transport={transport}
+            status={syncStatus}
+          />
+        </Suspense>
       ) : null}
 
       {adminOpen ? (
-        <AdminConsoleModal
-          open={adminOpen}
-          onOpenChange={setAdminOpen}
-          transport={transport}
-          allowPublicRegistration={boot.allow_public_registration}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <AdminConsoleModal
+            open={adminOpen}
+            onOpenChange={setAdminOpen}
+            transport={transport}
+            allowPublicRegistration={boot.allow_public_registration}
+          />
+        </Suspense>
       ) : null}
     </div>
     {activeMedia ? (
@@ -2130,6 +2262,48 @@ function WorkspaceShell({
         onClose={() => setActiveMedia(null)}
       />
     ) : null}
+    <nav aria-label="移动端主导航" className="lumi-mobile-bottom-nav">
+      <button
+        type="button"
+        className="lumi-focusable lumi-mobile-nav-item"
+        aria-label="切换至订阅"
+        data-active={mobilePane === "feeds" ? "true" : "false"}
+        aria-current={mobilePane === "feeds" ? "page" : undefined}
+        onClick={() => setMobilePane("feeds")}
+      >
+        订阅
+      </button>
+      <button
+        type="button"
+        className="lumi-focusable lumi-mobile-nav-item"
+        aria-label="切换至列表"
+        data-active={mobilePane === "stream" ? "true" : "false"}
+        aria-current={mobilePane === "stream" ? "page" : undefined}
+        onClick={() => setMobilePane("stream")}
+      >
+        列表
+      </button>
+      <button
+        type="button"
+        className="lumi-focusable lumi-mobile-nav-item"
+        aria-label="切换至阅读"
+        data-active={mobilePane === "reader" ? "true" : "false"}
+        aria-current={mobilePane === "reader" ? "page" : undefined}
+        onClick={() => setMobilePane("reader")}
+      >
+        阅读
+      </button>
+      <button
+        type="button"
+        className="lumi-focusable lumi-mobile-nav-item"
+        aria-label="打开伴读抽屉"
+        data-active={agentDrawerOpen ? "true" : "false"}
+        aria-expanded={agentDrawerOpen}
+        onClick={() => setAgentDrawerOpen(true)}
+      >
+        伴读
+      </button>
+    </nav>
     </div>
   );
 }
@@ -2153,436 +2327,6 @@ function SourceStatusBadge({ source }: { source: Source }): React.ReactElement |
     );
   }
   return null;
-}
-
-function OpmlModal({
-  open,
-  onOpenChange,
-  transport,
-  onWorkspaceRefresh,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  transport: LumiTransport;
-  onWorkspaceRefresh: () => void;
-}): React.ReactElement {
-  const [opmlXml, setOpmlXml] = useState("");
-  const [defaultFolder, setDefaultFolder] = useState("默认分组");
-  const [refreshAfterImport, setRefreshAfterImport] = useState(true);
-  const [importResult, setImportResult] = useState<OpmlImportResponse | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
-  const [exportResult, setExportResult] = useState<OpmlExportResponse | null>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
-
-  const importMutation = useMutation({
-    mutationFn: () =>
-      transport.importOpml({
-        opml_xml: opmlXml,
-        default_folder: defaultFolder.trim() || null,
-        refresh_after_import: refreshAfterImport,
-      }),
-    onSuccess: (res) => {
-      setImportError(null);
-      setImportResult(res);
-      onWorkspaceRefresh();
-    },
-    onError: (err) => {
-      setImportError(errorText(err));
-    },
-  });
-
-  const exportMutation = useMutation({
-    mutationFn: () => transport.exportOpml(),
-    onSuccess: (res) => {
-      setExportError(null);
-      setExportResult(res);
-      downloadOpml(res.filename, res.opml_xml);
-    },
-    onError: (err) => {
-      setExportError(errorText(err));
-    },
-  });
-
-  const importSummary = importResult
-    ? `导入完成：新增订阅源 ${importResult.imported_sources}，已存在跳过 ${importResult.skipped_existing}，无效跳过 ${importResult.skipped_invalid}，入库文章 ${importResult.ingested_documents}${
-        importResult.errors.length > 0 ? `。错误：${importResult.errors.join("；")}` : ""
-      }`
-    : null;
-
-  return (
-    <ModalDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="OPML 导入/导出"
-      description="OPML 2.0 订阅清单。导入按 feed URL 幂等，已存在的源会计入跳过。"
-    >
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <h3 style={{ margin: 0, fontSize: 14 }}>导入</h3>
-          <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
-            选择文件
-            <input
-              type="file"
-              accept=".opml,.xml,text/xml,application/xml"
-              aria-label="选择 OPML 文件"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (!file) return;
-                void file.text().then((text) => {
-                  setOpmlXml(text);
-                  setImportResult(null);
-                  setImportError(null);
-                });
-              }}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
-            OPML XML
-            <textarea
-              aria-label="OPML XML 内容"
-              value={opmlXml}
-              rows={8}
-              spellCheck={false}
-              onChange={(event) => {
-                setOpmlXml(event.target.value);
-                setImportResult(null);
-              }}
-              style={xmlAreaStyle}
-            />
-          </label>
-          <TextField
-            label="默认分组"
-            value={defaultFolder}
-            onChange={(event) => setDefaultFolder(event.target.value)}
-          />
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-            <input
-              type="checkbox"
-              checked={refreshAfterImport}
-              onChange={(event) => setRefreshAfterImport(event.target.checked)}
-            />
-            导入后立即拉取文章
-          </label>
-          {importError ? <StatusBanner tone="danger" message={importError} /> : null}
-          {importSummary ? (
-            <StatusBanner
-              tone={importResult && importResult.errors.length > 0 ? "warning" : "success"}
-              message={importSummary}
-            />
-          ) : null}
-          <Button
-            variant="primary"
-            disabled={importMutation.isPending || opmlXml.trim().length === 0}
-            onClick={() => {
-              if (importMutation.isPending || opmlXml.trim().length === 0) return;
-              importMutation.mutate();
-            }}
-          >
-            {importMutation.isPending ? "正在导入…" : "执行 OPML 导入"}
-          </Button>
-        </section>
-
-        <section
-          style={{
-            borderTop: "1px solid var(--lumi-border)",
-            paddingTop: 12,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <h3 style={{ margin: 0, fontSize: 14 }}>导出</h3>
-          <Button
-            disabled={exportMutation.isPending}
-            onClick={() => {
-              if (exportMutation.isPending) return;
-              exportMutation.mutate();
-            }}
-          >
-            {exportMutation.isPending ? "正在导出…" : "导出 OPML 文件"}
-          </Button>
-          {exportError ? <StatusBanner tone="danger" message={exportError} /> : null}
-          {exportResult ? (
-            <>
-              <div style={{ fontSize: 13 }}>
-                已导出 {exportResult.subscription_count} 个订阅源（{exportResult.filename}）
-              </div>
-              <textarea
-                aria-label="导出的 OPML XML"
-                readOnly
-                rows={8}
-                value={exportResult.opml_xml}
-                style={xmlAreaStyle}
-              />
-            </>
-          ) : null}
-        </section>
-      </div>
-    </ModalDialog>
-  );
-}
-
-function SyncSettingsModal({
-  open,
-  onOpenChange,
-  transport,
-  status,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  transport: LumiTransport;
-  status: SyncStatusSnapshot | undefined;
-}): React.ReactElement {
-  const queryClient = useQueryClient();
-  const [serverUrl, setServerUrl] = useState(status?.server_url ?? "");
-  const [username, setUsername] = useState(status?.remote_username ?? "");
-  const [password, setPassword] = useState("");
-  const [sessionToken, setSessionToken] = useState("");
-  const [enabled, setEnabled] = useState(status?.enabled ?? false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const configureMutation = useMutation({
-    mutationFn: () =>
-      transport.configureSync({
-        server_url: serverUrl.trim(),
-        username: username.trim() || null,
-        password: password.length > 0 ? password : null,
-        session_token: sessionToken.trim() || null,
-        enabled,
-      }),
-    onSuccess: (snap) => {
-      setFormError(null);
-      setPassword("");
-      queryClient.setQueryData(["sync-status"], snap);
-      void queryClient.invalidateQueries({ queryKey: ["sync-status"] });
-      void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-    },
-    onError: (err) => {
-      setFormError(errorText(err));
-    },
-  });
-
-  const shown = configureMutation.data ?? status;
-
-  return (
-    <ModalDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="远端同步设置"
-      description="桌面端把本地事件日志与自托管 lumid 增量对齐"
-    >
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (configureMutation.isPending) return;
-          if (!serverUrl.trim()) {
-            setFormError("请填写远端 lumid 地址");
-            return;
-          }
-          setFormError(null);
-          configureMutation.mutate();
-        }}
-        style={{ display: "flex", flexDirection: "column", gap: 12 }}
-      >
-        <TextField
-          label="远端 lumid 地址"
-          value={serverUrl}
-          onChange={(event) => setServerUrl(event.target.value)}
-          placeholder="https://rss.example.com"
-          required
-        />
-        <TextField
-          label="用户名"
-          value={username}
-          onChange={(event) => setUsername(event.target.value)}
-          autoComplete="username"
-        />
-        <TextField
-          label="密码"
-          type="password"
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-          autoComplete="current-password"
-        />
-        <TextField
-          label="会话令牌（可选）"
-          value={sessionToken}
-          onChange={(event) => setSessionToken(event.target.value)}
-          placeholder="已有 session 时可代替密码"
-        />
-        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(event) => setEnabled(event.target.checked)}
-          />
-          启用远端同步
-        </label>
-        {formError ? <StatusBanner tone="danger" message={formError} /> : null}
-        {configureMutation.isSuccess ? <StatusBanner tone="success" message="远端同步配置已保存" /> : null}
-        <Button type="submit" variant="primary" disabled={configureMutation.isPending}>
-          {configureMutation.isPending ? "正在保存…" : "保存同步设置"}
-        </Button>
-        {shown ? (
-          <div
-            style={{
-              borderTop: "1px solid var(--lumi-border)",
-              paddingTop: 12,
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-              fontSize: 12,
-              color: "var(--lumi-fg-secondary)",
-            }}
-          >
-            <div>远端账号：{shown.remote_username ?? "—"}</div>
-            <div>已拉取远端序号：{shown.last_pulled_remote_seq}</div>
-            <div>已推送本地序号：{shown.last_pushed_local_seq}</div>
-            <div>远端头序号：{shown.remote_head_seq ?? "—"}</div>
-            <div>最近错误：{shown.last_error ?? "无"}</div>
-          </div>
-        ) : null}
-      </form>
-    </ModalDialog>
-  );
-}
-
-function AdminConsoleModal({
-  open,
-  onOpenChange,
-  transport,
-  allowPublicRegistration,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  transport: LumiTransport;
-  allowPublicRegistration: boolean;
-}): React.ReactElement {
-  const queryClient = useQueryClient();
-  const [inviteNote, setInviteNote] = useState("");
-  const [latestInviteCode, setLatestInviteCode] = useState<string | null>(null);
-  const [rebuildMsg, setRebuildMsg] = useState<string | null>(null);
-
-  const usersQuery = useQuery({
-    queryKey: ["admin-users"],
-    queryFn: () => transport.listUsers(),
-  });
-
-  const createInviteMutation = useMutation({
-    mutationFn: () =>
-      transport.createInvite({
-        note: inviteNote.trim() || null,
-        expires_in_hours: 72,
-      }),
-    onSuccess: (res) => {
-      setLatestInviteCode(res.invite_code);
-      setInviteNote("");
-    },
-  });
-
-  const policyMutation = useMutation({
-    mutationFn: (allow: boolean) => transport.setRegistrationPolicy(allow),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-    },
-  });
-
-  const rebuildMutation = useMutation({
-    mutationFn: () => transport.rebuildProjections(),
-    onSuccess: (report) => {
-      setRebuildMsg(
-        `投影确定性重放完成：共重放 ${report.replayed_events} 条事件，校验文档 ${report.documents_count} 篇 / 批注 ${report.annotations_count} 条。`,
-      );
-      void queryClient.invalidateQueries({ queryKey: ["workspace"] });
-    },
-  });
-
-  return (
-    <ModalDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="lumid 实例管理与多账号隔离"
-      description="每个账号独占独立的 data/users/<uid>/lumi.sqlite，无需外部 FreshRSS 账号池"
-    >
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
-          <div style={{ flex: 1 }}>
-            <TextField
-              label="生成一次性邀请码（72 小时有效）"
-              value={inviteNote}
-              onChange={(e) => setInviteNote(e.target.value)}
-              placeholder="备注：例如 家人 iPad / 团队成员"
-            />
-          </div>
-          <Button variant="primary" onClick={() => createInviteMutation.mutate()}>
-            生成邀请码
-          </Button>
-        </div>
-
-        {latestInviteCode ? (
-          <div
-            style={{
-              padding: 12,
-              background: "var(--lumi-accent-soft)",
-              borderRadius: "var(--lumi-radius-md)",
-              fontSize: 13,
-              wordBreak: "break-all",
-            }}
-          >
-            <strong>一次性邀请码（请立即复制，服务端仅存 SHA-256）：</strong>
-            <div style={{ marginTop: 4, fontFamily: "monospace" }}>{latestInviteCode}</div>
-          </div>
-        ) : null}
-
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 13 }}>允许公开自助注册（默认关闭）</span>
-          <Button
-            size="sm"
-            variant={allowPublicRegistration ? "primary" : "secondary"}
-            onClick={() => policyMutation.mutate(!allowPublicRegistration)}
-          >
-            {allowPublicRegistration ? "已开启（点击关闭）" : "已关闭（点击开启）"}
-          </Button>
-        </div>
-
-        <div style={{ borderTop: "1px solid var(--lumi-border)", paddingTop: 12 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
-            已激活成员 ({usersQuery.data?.length ?? 0})
-          </div>
-          {usersQuery.data?.map((u) => (
-            <div
-              key={u.id}
-              style={{
-                fontSize: 12,
-                padding: "6px 0",
-                borderBottom: "1px solid var(--lumi-border)",
-                display: "flex",
-                justifyContent: "space-between",
-              }}
-            >
-              <span>
-                {u.username} ({u.role})
-              </span>
-              <span style={{ color: "var(--lumi-fg-muted)", fontFamily: "monospace" }}>
-                users/{u.id.slice(0, 8)}…/lumi.sqlite
-              </span>
-            </div>
-          ))}
-        </div>
-
-        <div style={{ borderTop: "1px solid var(--lumi-border)", paddingTop: 12 }}>
-          <Button size="sm" onClick={() => rebuildMutation.mutate()}>
-            验证从事件日志重放并重建当前账号投影
-          </Button>
-          {rebuildMsg ? (
-            <div style={{ marginTop: 8, fontSize: 12, color: "var(--lumi-success)" }}>
-              {rebuildMsg}
-            </div>
-          ) : null}
-        </div>
-      </div>
-    </ModalDialog>
-  );
 }
 
 function resolveFirstSentenceForBlock(
@@ -2751,46 +2495,15 @@ function downloadBinaryBlob(filename: string, _mime: string, bytes: Uint8Array):
   }
 }
 
-function downloadOpml(filename: string, xml: string): void {
-  try {
-    if (typeof URL.createObjectURL !== "function") return;
-    const blob = new Blob([xml], { type: "text/x-opml;charset=utf-8" });
-    const href = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = href;
-    anchor.download = filename;
-    anchor.rel = "noopener";
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(href);
-  } catch {
-    // The XML preview stays on screen when the browser cannot start a download.
-  }
-}
-
-const xmlAreaStyle: React.CSSProperties = {
-  width: "100%",
-  minHeight: 140,
-  padding: 10,
-  borderRadius: "var(--lumi-radius-md)",
-  border: "1px solid var(--lumi-border)",
-  background: "var(--lumi-bg-surface)",
-  color: "var(--lumi-fg-primary)",
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-  fontSize: 12,
-  lineHeight: 1.45,
-  resize: "vertical",
-};
-
 const centeredScreenStyle: React.CSSProperties = {
-  minHeight: "100vh",
+  minHeight: "100dvh",
   display: "flex",
   flexDirection: "column",
   alignItems: "center",
   justifyContent: "center",
-  padding: 20,
+  padding: "20px",
+  paddingTop: "calc(20px + var(--lumi-safe-top, 0px))",
+  paddingBottom: "calc(20px + var(--lumi-safe-bottom, 0px))",
   background: "var(--lumi-bg-canvas)",
   color: "var(--lumi-fg-primary)",
 };

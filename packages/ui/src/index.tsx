@@ -18,6 +18,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function 
     fontWeight: 500,
     cursor: rest.disabled ? "not-allowed" : "pointer",
     opacity: rest.disabled ? 0.55 : 1,
+    touchAction: "manipulation",
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
@@ -39,7 +40,13 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function 
   };
 
   return (
-    <button ref={ref} type="button" className={`lumi-focusable ${className}`} style={baseStyle} {...rest}>
+    <button
+      ref={ref}
+      type="button"
+      className={`lumi-focusable lumi-btn ${className}`.trim()}
+      style={baseStyle}
+      {...rest}
+    >
       {children}
     </button>
   );
@@ -62,11 +69,12 @@ export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(f
       aria-label={label}
       title={label}
       aria-pressed={active}
-      className={`lumi-focusable ${className}`}
+      className={`lumi-focusable lumi-touch-target ${className}`.trim()}
       style={{
         minWidth: 44,
         minHeight: 44,
         padding: "8px",
+        touchAction: "manipulation",
         borderRadius: "var(--lumi-radius-md)",
         border: active ? "1px solid var(--lumi-accent)" : "1px solid transparent",
         background: active ? "var(--lumi-accent-soft)" : "transparent",
@@ -162,14 +170,15 @@ export function ModalDialog({
             top: "50%",
             left: "50%",
             transform: "translate(-50%, -50%)",
-            width: `min(${maxWidth}px, calc(100vw - 32px))`,
-            maxHeight: "calc(100vh - 48px)",
+            width: `min(${maxWidth}px, calc(100vw - 24px - var(--lumi-safe-left, 0px) - var(--lumi-safe-right, 0px)))`,
+            maxHeight: "calc(100dvh - 32px - var(--lumi-safe-top, 0px) - var(--lumi-safe-bottom, 0px))",
             overflowY: "auto",
             background: "var(--lumi-bg-elevated)",
             color: "var(--lumi-fg-primary)",
             border: "1px solid var(--lumi-border)",
             borderRadius: "var(--lumi-radius-lg)",
             padding: "20px",
+            paddingBottom: "calc(20px + var(--lumi-safe-bottom, 0px))",
             zIndex: 51,
           }}
         >
@@ -346,9 +355,10 @@ export function StatusBanner({
           onClick={onDismiss}
           style={{
             flexShrink: 0,
-            minWidth: 32,
-            minHeight: 32,
+            minWidth: 36,
+            minHeight: 36,
             padding: 0,
+            touchAction: "manipulation",
             borderRadius: "var(--lumi-radius-sm)",
             border: "1px solid var(--lumi-border)",
             background: "transparent",

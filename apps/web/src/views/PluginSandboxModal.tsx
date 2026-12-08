@@ -2,11 +2,16 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   Capability,
+  EvaluatePluginRequest,
   EvaluatePluginResponse,
   LumiTransport,
   PluginContribution,
   PluginManifestV1,
+  PluginPackageV1,
   PluginRecord,
+  PluginRegistryIndexV1,
+  RuntimeHabitat,
+  UserRole,
 } from "@lumi/contracts";
 import {
   Badge,
@@ -17,7 +22,7 @@ import {
   TextField,
 } from "@lumi/ui";
 
-export type PluginSandboxTab = "installed" | "install" | "audit";
+export type PluginSandboxTab = "installed" | "install" | "registry" | "trust_roots" | "audit";
 
 export interface PluginSandboxModalProps {
   open: boolean;
@@ -25,6 +30,8 @@ export interface PluginSandboxModalProps {
   transport: LumiTransport;
   activeDocumentId?: string | null;
   initialTab?: PluginSandboxTab;
+  habitat?: RuntimeHabitat;
+  userRole?: UserRole | null;
 }
 
 const SAMPLE_DECLARATIVE_MANIFEST: PluginManifestV1 = {
@@ -186,16 +193,60 @@ function parseManifestJson(raw: string): PluginManifestV1 {
   return obj as unknown as PluginManifestV1;
 }
 
-function formatAuditTime(epoch: number): string {
-  if (!Number.isFinite(epoch) || epoch <= 0) return "—";
+function parsePluginPackageJson(raw: string): PluginPackageV1 {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("签名包 JSON 语法无效，请检查括号与引号。");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("签名包根节点必须是 JSON 对象。");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.package_version !== 1) {
+    throw new Error("仅支持 package_version = 1 的 PluginPackageV1。");
+  }
+  if (typeof obj.manifest_raw_json !== "string" || !obj.manifest_raw_json.trim()) {
+    throw new Error("签名包缺少有效的 manifest_raw_json 字符串。");
+  }
+  if (typeof obj.manifest_sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(obj.manifest_sha256)) {
+    throw new Error("签名包 manifest_sha256 必须是 64 位十六进制摘要。");
+  }
+  if (
+    obj.wasm_base64 !== undefined &&
+    obj.wasm_base64 !== null &&
+    typeof obj.wasm_base64 !== "string"
+  ) {
+    throw new Error("签名包 wasm_base64 必须是字符串或 null。");
+  }
+  return obj as unknown as PluginPackageV1;
+}
+
+function formatEpochTime(epoch: number | null | undefined): string {
+  if (epoch == null || !Number.isFinite(epoch) || epoch <= 0) return "—";
   const ms = epoch > 1_000_000_000_000 ? epoch : epoch * 1000;
   return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+function runtimeDisplayLabel(runtime: PluginRecord["manifest"]["runtime"]): string {
+  return runtime === "wasm32" ? "WASM32" : "declarative";
+}
+
+function isValidHttpsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 const selectStyle: React.CSSProperties = {
@@ -208,23 +259,66 @@ const selectStyle: React.CSSProperties = {
   fontSize: 13,
 };
 
+const codeAreaStyle: React.CSSProperties = {
+  width: "100%",
+  padding: 10,
+  borderRadius: "var(--lumi-radius-md)",
+  border: "1px solid var(--lumi-border)",
+  background: "var(--lumi-bg-surface)",
+  color: "var(--lumi-fg-primary)",
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  fontSize: 12,
+  lineHeight: 1.45,
+  resize: "vertical",
+};
+
 export function PluginSandboxModal({
   open,
   onOpenChange,
   transport,
   activeDocumentId = null,
   initialTab = "installed",
+  habitat,
+  userRole = null,
 }: PluginSandboxModalProps): React.ReactElement {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<PluginSandboxTab>(initialTab);
+  const [installMode, setInstallMode] = useState<"package" | "manifest">("package");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [checkedCapKeys, setCheckedCapKeys] = useState<Set<string>>(() => new Set());
   const [draftEnabled, setDraftEnabled] = useState(false);
   const [expiresInDays, setExpiresInDays] = useState("");
   const [evalContributionId, setEvalContributionId] = useState("");
   const [evalDocumentId, setEvalDocumentId] = useState(activeDocumentId ?? "");
+  const [evalUserInput, setEvalUserInput] = useState("");
+  const [evalSelectionText, setEvalSelectionText] = useState("");
+  const [evalFuelLimit, setEvalFuelLimit] = useState("");
   const [evalResult, setEvalResult] = useState<EvaluatePluginResponse | null>(null);
+
+  // Scoped secret vault inputs
+  const [secretKeyDraft, setSecretKeyDraft] = useState("");
+  const [secretValueDraft, setSecretValueDraft] = useState("");
+
+  // Install tab inputs
   const [manifestJson, setManifestJson] = useState("");
+  const [packageJson, setPackageJson] = useState("");
+  const [allowUnsignedDev, setAllowUnsignedDev] = useState(false);
+  const [allowDowngrade, setAllowDowngrade] = useState(false);
+  const [allowPublisherChange, setAllowPublisherChange] = useState(false);
+
+  // Registry tab inputs
+  const [registryUrl, setRegistryUrl] = useState("");
+  const [fetchedRegistryUrl, setFetchedRegistryUrl] = useState("");
+  const [registryIndex, setRegistryIndex] = useState<PluginRegistryIndexV1 | null>(null);
+  const [registryAllowDowngrade, setRegistryAllowDowngrade] = useState(false);
+  const [registryAllowPublisherChange, setRegistryAllowPublisherChange] = useState(false);
+
+  // Trust roots inputs
+  const [rootKeyId, setRootKeyId] = useState("");
+  const [rootLabel, setRootLabel] = useState("");
+  const [rootPubkeyHex, setRootPubkeyHex] = useState("");
+
+  // Audit filter
   const [auditFilterPluginId, setAuditFilterPluginId] = useState("");
   const [notice, setNotice] = useState<{
     tone: "info" | "success" | "warning" | "danger";
@@ -233,10 +327,21 @@ export function PluginSandboxModal({
 
   const canList = typeof transport.listPlugins === "function";
   const canInstall = typeof transport.installPlugin === "function";
+  const canInstallPackage = typeof transport.installPluginPackage === "function";
   const canGrant = typeof transport.grantPluginCapabilities === "function";
   const canUninstall = typeof transport.uninstallPlugin === "function";
   const canEvaluate = typeof transport.evaluatePlugin === "function";
   const canAudit = typeof transport.listPluginAudit === "function";
+  const canPutSecret = typeof transport.putPluginSecret === "function";
+  const canListTrustRoots = typeof transport.listPluginTrustRoots === "function";
+  const canAddTrustRoot = typeof transport.addPluginTrustRoot === "function";
+  const canRevokeTrustRoot = typeof transport.revokePluginTrustRoot === "function";
+  const canFetchRegistry = typeof transport.fetchPluginRegistry === "function";
+  const canInstallFromRegistry = typeof transport.installPluginFromRegistry === "function";
+
+  // Server non-admin members can inspect server trust roots read-only; Admin or DesktopLocal can manage.
+  const canManageTrustRoots =
+    habitat === undefined || habitat === "desktop_local" || userRole === "admin";
 
   useEffect(() => {
     setEvalDocumentId(activeDocumentId ?? "");
@@ -253,7 +358,19 @@ export function PluginSandboxModal({
     },
   });
 
+  const trustRootsQuery = useQuery({
+    queryKey: ["plugin-trust-roots"],
+    enabled: open && canListTrustRoots && activeTab === "trust_roots",
+    queryFn: () => {
+      if (typeof transport.listPluginTrustRoots !== "function") {
+        return Promise.resolve([]);
+      }
+      return transport.listPluginTrustRoots();
+    },
+  });
+
   const plugins = useMemo(() => pluginsQuery.data ?? [], [pluginsQuery.data]);
+  const trustRoots = useMemo(() => trustRootsQuery.data ?? [], [trustRootsQuery.data]);
 
   const selectedPlugin: PluginRecord | null = useMemo(() => {
     if (plugins.length === 0) return null;
@@ -263,6 +380,17 @@ export function PluginSandboxModal({
     return plugins[0] ?? null;
   }, [plugins, selectedPluginId]);
 
+  const declaredSecretKeys = useMemo(() => {
+    if (!selectedPlugin) return [];
+    const keys = new Set<string>();
+    for (const req of selectedPlugin.manifest.capabilities) {
+      if (req.capability.kind === "secret_get" && req.capability.secret_key.trim()) {
+        keys.add(req.capability.secret_key.trim());
+      }
+    }
+    return Array.from(keys);
+  }, [selectedPlugin]);
+
   // Synchronize per-item capability checkboxes strictly from granted_capabilities (default zero-privilege: all unchecked).
   useEffect(() => {
     if (!selectedPlugin) {
@@ -270,12 +398,16 @@ export function PluginSandboxModal({
       setDraftEnabled(false);
       setEvalContributionId("");
       setEvalResult(null);
+      setSecretKeyDraft("");
+      setSecretValueDraft("");
       return;
     }
     setCheckedCapKeys(new Set(selectedPlugin.granted_capabilities.map(capabilityKey)));
     setDraftEnabled(selectedPlugin.enabled);
     setEvalContributionId(selectedPlugin.manifest.contributions[0]?.id ?? "");
     setEvalResult(null);
+    setSecretKeyDraft("");
+    setSecretValueDraft("");
   }, [selectedPlugin]);
 
   const auditQuery = useQuery({
@@ -307,6 +439,171 @@ export function PluginSandboxModal({
       });
       void queryClient.invalidateQueries({ queryKey: ["plugins"] });
       void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const installPackageMutation = useMutation({
+    mutationFn: () => {
+      if (typeof transport.installPluginPackage !== "function") {
+        return Promise.reject(new Error("当前环境未提供签名包安装接口"));
+      }
+      const pkg = parsePluginPackageJson(packageJson);
+      return transport.installPluginPackage({
+        package: pkg,
+        allow_unsigned_dev: canManageTrustRoots ? allowUnsignedDev : false,
+        allow_downgrade: allowDowngrade,
+        allow_publisher_change: allowPublisherChange,
+      });
+    },
+    onSuccess: (record) => {
+      setPackageJson("");
+      setAllowUnsignedDev(false);
+      setAllowDowngrade(false);
+      setAllowPublisherChange(false);
+      setSelectedPluginId(record.plugin_id);
+      setActiveTab("installed");
+      setNotice({
+        tone: "success",
+        message: record.signature_verified
+          ? `已验签并安装插件“${record.manifest.name}” (${runtimeDisplayLabel(record.manifest.runtime)} · key: ${record.publisher_key_id ?? "—"})，默认零权限。`
+          : `已安装未签名开发插件“${record.manifest.name}”（默认零权限）。`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const fetchRegistryMutation = useMutation({
+    mutationFn: () => {
+      if (typeof transport.fetchPluginRegistry !== "function") {
+        return Promise.reject(new Error("当前环境未提供插件仓库拉取接口"));
+      }
+      const trimmed = registryUrl.trim();
+      if (!isValidHttpsUrl(trimmed)) {
+        return Promise.reject(new Error("插件仓库地址必须是有效的 HTTPS URL。"));
+      }
+      return transport.fetchPluginRegistry({ registry_url: trimmed }).then((index) => ({
+        url: trimmed,
+        index,
+      }));
+    },
+    onSuccess: ({ url, index }) => {
+      setFetchedRegistryUrl(url);
+      setRegistryIndex(index);
+      setNotice({
+        tone: "success",
+        message: `已验签仓库“${index.registry_name}”（序列号 #${index.sequence}，共 ${index.plugins.length} 个插件）。`,
+      });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const installFromRegistryMutation = useMutation({
+    mutationFn: (pluginId: string) => {
+      if (typeof transport.installPluginFromRegistry !== "function") {
+        return Promise.reject(new Error("当前环境未提供仓库安装接口"));
+      }
+      const url = fetchedRegistryUrl || registryUrl.trim();
+      if (!isValidHttpsUrl(url)) {
+        return Promise.reject(new Error("缺少有效的已验签 HTTPS 仓库地址。"));
+      }
+      return transport.installPluginFromRegistry({
+        registry_url: url,
+        plugin_id: pluginId,
+        allow_downgrade: registryAllowDowngrade,
+        allow_publisher_change: registryAllowPublisherChange,
+      });
+    },
+    onSuccess: (record) => {
+      setSelectedPluginId(record.plugin_id);
+      setActiveTab("installed");
+      setNotice({
+        tone: "success",
+        message: `已从签名仓库安装“${record.manifest.name}” v${record.manifest.version}（默认零权限，请逐项勾选授权）。`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const addTrustRootMutation = useMutation({
+    mutationFn: () => {
+      if (typeof transport.addPluginTrustRoot !== "function") {
+        return Promise.reject(new Error("当前环境未提供信任根添加接口"));
+      }
+      const key_id = rootKeyId.trim();
+      const label = rootLabel.trim();
+      const pubkey_hex = rootPubkeyHex.trim().toLowerCase();
+      if (!key_id) {
+        return Promise.reject(new Error("请填写发布者 Key ID。"));
+      }
+      if (!label) {
+        return Promise.reject(new Error("请填写发布者标签。"));
+      }
+      if (!/^[0-9a-f]{64}$/.test(pubkey_hex)) {
+        return Promise.reject(new Error("Ed25519 公钥必须是 64 位十六进制字符串。"));
+      }
+      return transport.addPluginTrustRoot({ key_id, label, pubkey_hex });
+    },
+    onSuccess: (root) => {
+      setRootKeyId("");
+      setRootLabel("");
+      setRootPubkeyHex("");
+      setNotice({
+        tone: "success",
+        message: `已钉扎发布者信任根“${root.label}” (${root.key_id}) · fp:${root.fingerprint_sha256.slice(0, 12)}…`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-trust-roots"] });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const revokeTrustRootMutation = useMutation({
+    mutationFn: (keyId: string) => {
+      if (typeof transport.revokePluginTrustRoot !== "function") {
+        return Promise.reject(new Error("当前环境未提供信任根吊销接口"));
+      }
+      return transport.revokePluginTrustRoot(keyId);
+    },
+    onSuccess: (root) => {
+      setNotice({
+        tone: "warning",
+        message: `已永久吊销信任根“${root.key_id}”（已写入不可逆指纹墓碑，关联签名插件将自动停用）。`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-trust-roots"] });
+      void queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
+    },
+    onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
+  });
+
+  const putSecretMutation = useMutation({
+    mutationFn: (pluginId: string) => {
+      if (typeof transport.putPluginSecret !== "function") {
+        return Promise.reject(new Error("当前环境未提供插件密钥存储接口"));
+      }
+      const secret_key = secretKeyDraft.trim();
+      if (!secret_key) {
+        return Promise.reject(new Error("请填写密钥名称 (secret_key)。"));
+      }
+      if (secretValueDraft.length === 0) {
+        return Promise.reject(new Error("请填写密钥值 (secret_value)。"));
+      }
+      return transport.putPluginSecret(pluginId, {
+        secret_key,
+        secret_value: secretValueDraft,
+      });
+    },
+    onSuccess: () => {
+      const savedKey = secretKeyDraft.trim();
+      setSecretValueDraft("");
+      setNotice({
+        tone: "success",
+        message: `已安全写入插件专属密钥“${savedKey}”（仅该插件获授 secret_get 后可读取，卸载时自动擦除）。`,
+      });
     },
     onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
   });
@@ -355,7 +652,7 @@ export function PluginSandboxModal({
     onSuccess: () => {
       setSelectedPluginId(null);
       setEvalResult(null);
-      setNotice({ tone: "info", message: "已卸载插件并撤销全部本地能力授权。" });
+      setNotice({ tone: "info", message: "已卸载插件、撤销全部本地能力授权并擦除专属密钥。" });
       void queryClient.invalidateQueries({ queryKey: ["plugins"] });
       void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
     },
@@ -367,15 +664,36 @@ export function PluginSandboxModal({
       if (typeof transport.evaluatePlugin !== "function") {
         return Promise.reject(new Error("当前环境未提供插件试运行接口"));
       }
-      return transport.evaluatePlugin(pluginId, {
+      const req: EvaluatePluginRequest = {
         document_id: evalDocumentId.trim() || null,
         contribution_id: evalContributionId.trim() || null,
         invoke_capability: null,
-      });
+      };
+      if (evalUserInput.trim().length > 0) {
+        req.user_input = evalUserInput.trim();
+      }
+      if (evalSelectionText.trim().length > 0) {
+        req.selection_text = evalSelectionText.trim();
+      }
+      const trimmedFuel = evalFuelLimit.trim();
+      if (trimmedFuel.length > 0) {
+        const parsedFuel = Number.parseInt(trimmedFuel, 10);
+        if (!Number.isSafeInteger(parsedFuel) || parsedFuel < 10_000 || parsedFuel > 25_000_000) {
+          return Promise.reject(new Error("Fuel 上限必须是 10,000 至 25,000,000 之间的整数。"));
+        }
+        req.fuel_limit = parsedFuel;
+      }
+      return transport.evaluatePlugin(pluginId, req);
     },
     onSuccess: (res) => {
       setEvalResult(res);
-      setNotice({ tone: "success", message: "声明式插件贡献已在围栏沙箱中完成求值。" });
+      setNotice({
+        tone: "success",
+        message:
+          res.fuel_consumed != null
+            ? `WASM32 插件已在围栏沙箱中完成求值（消耗 ${res.fuel_consumed.toLocaleString()} fuel）。`
+            : "声明式插件贡献已在围栏沙箱中完成求值。",
+      });
       void queryClient.invalidateQueries({ queryKey: ["plugin-audit"] });
     },
     onError: (err) => setNotice({ tone: "danger", message: errorText(err) }),
@@ -401,11 +719,15 @@ export function PluginSandboxModal({
       open={open}
       onOpenChange={onOpenChange}
       title="零权限插件沙箱"
-      description="所有插件默认零权限安装，仅保存在本地运维表。请逐项核验权限理由并单独勾选授权；为防止过度授权，不提供一键全选。"
-      maxWidth={780}
+      description="支持声明式清单与 Ed25519 签名 WASM32 沙箱包。所有插件默认零权限安装，仅保存在本地运维表；请逐项核验权限理由并单独勾选授权，不提供一键全选。"
+      maxWidth={840}
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div role="tablist" aria-label="插件沙箱标签页" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div
+          role="tablist"
+          aria-label="插件沙箱标签页"
+          style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
+        >
           <Button
             size="sm"
             role="tab"
@@ -422,7 +744,25 @@ export function PluginSandboxModal({
             variant={activeTab === "install" ? "primary" : "secondary"}
             onClick={() => setActiveTab("install")}
           >
-            安装清单 (Manifest V1)
+            安装签名包 / 清单
+          </Button>
+          <Button
+            size="sm"
+            role="tab"
+            aria-selected={activeTab === "registry"}
+            variant={activeTab === "registry" ? "primary" : "secondary"}
+            onClick={() => setActiveTab("registry")}
+          >
+            签名仓库 (Registry)
+          </Button>
+          <Button
+            size="sm"
+            role="tab"
+            aria-selected={activeTab === "trust_roots"}
+            variant={activeTab === "trust_roots" ? "primary" : "secondary"}
+            onClick={() => setActiveTab("trust_roots")}
+          >
+            发布者信任根
           </Button>
           <Button
             size="sm"
@@ -444,7 +784,11 @@ export function PluginSandboxModal({
         ) : null}
 
         {activeTab === "installed" ? (
-          <section role="tabpanel" aria-label="已安装插件" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <section
+            role="tabpanel"
+            aria-label="已安装插件"
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
             {!canList ? (
               <StatusBanner tone="warning" message="当前环境未提供插件列表接口。" />
             ) : pluginsQuery.isError ? (
@@ -467,9 +811,14 @@ export function PluginSandboxModal({
                 }}
               >
                 <span>尚未安装任何插件。</span>
-                <Button size="sm" variant="primary" onClick={() => setActiveTab("install")}>
-                  安装 PluginManifestV1
-                </Button>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button size="sm" variant="primary" onClick={() => setActiveTab("install")}>
+                    安装签名包 / 清单
+                  </Button>
+                  <Button size="sm" onClick={() => setActiveTab("registry")}>
+                    浏览签名仓库
+                  </Button>
+                </div>
               </div>
             ) : (
               <>
@@ -484,6 +833,9 @@ export function PluginSandboxModal({
                       onClick={() => setSelectedPluginId(plugin.plugin_id)}
                     >
                       <span>{plugin.manifest.name}</span>
+                      {plugin.manifest.runtime === "wasm32" ? (
+                        <Badge tone="accent">WASM32</Badge>
+                      ) : null}
                       <Badge tone={plugin.enabled ? "success" : "neutral"}>
                         {plugin.enabled ? "启用" : "停用"}
                       </Badge>
@@ -514,15 +866,53 @@ export function PluginSandboxModal({
                         }}
                       >
                         <div>
-                          <div style={{ fontSize: 15, fontWeight: 700, display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                          <div
+                            style={{
+                              fontSize: 15,
+                              fontWeight: 700,
+                              display: "flex",
+                              gap: 6,
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
                             <span>{selectedPlugin.manifest.name}</span>
                             <Badge tone="neutral">v{selectedPlugin.manifest.version}</Badge>
-                            <Badge tone={selectedPlugin.manifest.runtime === "declarative" ? "accent" : "warning"}>
-                              {selectedPlugin.manifest.runtime}
+                            <Badge
+                              tone={
+                                selectedPlugin.manifest.runtime === "wasm32" ? "accent" : "neutral"
+                              }
+                            >
+                              {runtimeDisplayLabel(selectedPlugin.manifest.runtime)}
                             </Badge>
+                            <Badge tone={selectedPlugin.signature_verified ? "success" : "warning"}>
+                              {selectedPlugin.signature_verified
+                                ? "已验签 (Ed25519)"
+                                : "未签名 (本地开发)"}
+                            </Badge>
+                            {selectedPlugin.publisher_key_id ? (
+                              <Badge tone="neutral">
+                                key: {selectedPlugin.publisher_key_id}
+                              </Badge>
+                            ) : null}
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--lumi-fg-muted)", fontFamily: "monospace", marginTop: 4 }}>
-                            {selectedPlugin.plugin_id} · sha256:{selectedPlugin.manifest_sha256.slice(0, 12)}…
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--lumi-fg-muted)",
+                              fontFamily: "monospace",
+                              marginTop: 4,
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {selectedPlugin.plugin_id} · sha256:
+                            {selectedPlugin.manifest_sha256.slice(0, 12)}…
+                            {selectedPlugin.publisher_pubkey_fingerprint
+                              ? ` · pubkey_fp:${selectedPlugin.publisher_pubkey_fingerprint.slice(0, 16)}…`
+                              : ""}
+                            {selectedPlugin.signed_at
+                              ? ` · signed:${formatEpochTime(selectedPlugin.signed_at)}`
+                              : ""}
                           </div>
                         </div>
                         {canUninstall ? (
@@ -538,7 +928,15 @@ export function PluginSandboxModal({
                       </div>
 
                       {selectedPlugin.manifest.domains.length > 0 ? (
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 11 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            fontSize: 11,
+                          }}
+                        >
                           <span style={{ color: "var(--lumi-fg-muted)" }}>作用领域：</span>
                           {selectedPlugin.manifest.domains.map((domain) => (
                             <Badge key={domain} tone="neutral">
@@ -561,7 +959,15 @@ export function PluginSandboxModal({
                         gap: 10,
                       }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 6,
+                        }}
+                      >
                         <h3 style={{ margin: 0, fontSize: 14 }}>
                           逐项能力授权（已勾选 {checkedCapKeys.size} /{" "}
                           {selectedPlugin.manifest.capabilities.length}）
@@ -601,11 +1007,33 @@ export function PluginSandboxModal({
                                   type="checkbox"
                                   checked={checked}
                                   onChange={() => toggleCapability(req.capability)}
-                                  style={{ marginTop: 3 }}
+                                  style={{ marginTop: 3, minWidth: 18, minHeight: 18 }}
                                 />
-                                <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 0 }}>
-                                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                                    <span style={{ fontSize: 12, fontWeight: 700, fontFamily: "monospace" }}>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 4,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      gap: 6,
+                                      alignItems: "center",
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        fontSize: 12,
+                                        fontWeight: 700,
+                                        fontFamily: "monospace",
+                                        wordBreak: "break-word",
+                                      }}
+                                    >
                                       {formatCapabilityLabel(req.capability)}
                                     </span>
                                     {highRisk ? (
@@ -614,7 +1042,13 @@ export function PluginSandboxModal({
                                       <Badge tone="neutral">围栏受限</Badge>
                                     )}
                                   </div>
-                                  <span style={{ fontSize: 12, color: "var(--lumi-fg-secondary)", lineHeight: 1.45 }}>
+                                  <span
+                                    style={{
+                                      fontSize: 12,
+                                      color: "var(--lumi-fg-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
                                     理由：{req.rationale || "未提供理由"}
                                   </span>
                                 </div>
@@ -635,8 +1069,23 @@ export function PluginSandboxModal({
                           paddingTop: 10,
                         }}
                       >
-                        <div style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>
-                          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, minHeight: 40 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 12,
+                            alignItems: "flex-end",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <label
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 13,
+                              minHeight: 44,
+                            }}
+                          >
                             <input
                               type="checkbox"
                               checked={draftEnabled}
@@ -666,7 +1115,89 @@ export function PluginSandboxModal({
                       </div>
                     </div>
 
-                    {/* Declarative contribution evaluation */}
+                    {/* Scoped plugin secret storage (M5 SecretVault namespace) */}
+                    {canPutSecret ? (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: "var(--lumi-radius-md)",
+                          border: "1px solid var(--lumi-border)",
+                          background: "var(--lumi-bg-surface)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 6,
+                          }}
+                        >
+                          <h3 style={{ margin: 0, fontSize: 14 }}>插件专属密钥 (SecretVault)</h3>
+                          <span style={{ fontSize: 11, color: "var(--lumi-fg-muted)" }}>
+                            隔离前缀 plugin/{selectedPlugin.plugin_id}/secret/ · 卸载自动擦除
+                          </span>
+                        </div>
+                        {declaredSecretKeys.length > 0 ? (
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <span style={{ fontSize: 11, color: "var(--lumi-fg-muted)" }}>
+                              清单声明密钥：
+                            </span>
+                            {declaredSecretKeys.map((k) => (
+                              <Button
+                                key={k}
+                                size="sm"
+                                variant={secretKeyDraft === k ? "primary" : "ghost"}
+                                onClick={() => setSecretKeyDraft(k)}
+                              >
+                                {k}
+                              </Button>
+                            ))}
+                          </div>
+                        ) : null}
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                            gap: 8,
+                          }}
+                        >
+                          <TextField
+                            label="密钥名称 (secret_key)"
+                            value={secretKeyDraft}
+                            onChange={(event) => setSecretKeyDraft(event.target.value)}
+                            placeholder={declaredSecretKeys[0] ?? "api_token"}
+                          />
+                          <TextField
+                            label="密钥值 (secret_value)"
+                            type="password"
+                            autoComplete="new-password"
+                            value={secretValueDraft}
+                            onChange={(event) => setSecretValueDraft(event.target.value)}
+                            placeholder="写入后不再回显明文"
+                          />
+                        </div>
+                        <div>
+                          <Button
+                            size="sm"
+                            disabled={
+                              putSecretMutation.isPending ||
+                              !secretKeyDraft.trim() ||
+                              secretValueDraft.length === 0
+                            }
+                            onClick={() => putSecretMutation.mutate(selectedPlugin.plugin_id)}
+                          >
+                            {putSecretMutation.isPending ? "写入中…" : "保存插件密钥"}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* Sandbox evaluation */}
                     <div
                       style={{
                         padding: 12,
@@ -678,9 +1209,27 @@ export function PluginSandboxModal({
                         gap: 10,
                       }}
                     >
-                      <h3 style={{ margin: 0, fontSize: 14 }}>声明式贡献沙箱求值</h3>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
-                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                      <h3 style={{ margin: 0, fontSize: 14 }}>
+                        {selectedPlugin.manifest.runtime === "wasm32"
+                          ? "WASM32 围栏沙箱求值"
+                          : "声明式贡献沙箱求值"}
+                      </h3>
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                          gap: 8,
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                            fontSize: 12,
+                            fontWeight: 600,
+                          }}
+                        >
                           选择贡献项
                           <select
                             aria-label="选择插件贡献项"
@@ -705,6 +1254,39 @@ export function PluginSandboxModal({
                           placeholder={activeDocumentId ?? "doc_..."}
                         />
                       </div>
+
+                      {selectedPlugin.manifest.runtime === "wasm32" ? (
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                            gap: 8,
+                          }}
+                        >
+                          <TextField
+                            label="用户输入（可选）"
+                            value={evalUserInput}
+                            onChange={(event) => setEvalUserInput(event.target.value)}
+                            placeholder="传给 guest 的输入参数"
+                          />
+                          <TextField
+                            label="选中文本（可选）"
+                            value={evalSelectionText}
+                            onChange={(event) => setEvalSelectionText(event.target.value)}
+                            placeholder="当前选中片段"
+                          />
+                          <TextField
+                            label="Fuel 上限（可选）"
+                            type="number"
+                            min={10_000}
+                            max={25_000_000}
+                            value={evalFuelLimit}
+                            onChange={(event) => setEvalFuelLimit(event.target.value)}
+                            placeholder="默认 5000000"
+                          />
+                        </div>
+                      ) : null}
+
                       <Button
                         size="sm"
                         disabled={!canEvaluate || evaluateMutation.isPending}
@@ -714,6 +1296,20 @@ export function PluginSandboxModal({
                       </Button>
                       {evalResult ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {(evalResult.fuel_consumed != null || evalResult.runtime) ? (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                              {evalResult.runtime ? (
+                                <Badge tone={evalResult.runtime === "wasm32" ? "accent" : "neutral"}>
+                                  runtime: {runtimeDisplayLabel(evalResult.runtime)}
+                                </Badge>
+                              ) : null}
+                              {evalResult.fuel_consumed != null ? (
+                                <Badge tone="accent">
+                                  fuel_consumed: {evalResult.fuel_consumed.toLocaleString()}
+                                </Badge>
+                              ) : null}
+                            </div>
+                          ) : null}
                           {evalResult.manifest ? (
                             <SpoilerFenceBadge manifest={evalResult.manifest} compact />
                           ) : null}
@@ -727,9 +1323,11 @@ export function PluginSandboxModal({
                               borderRadius: "var(--lumi-radius-sm)",
                               border: "1px solid var(--lumi-border)",
                               background: "var(--lumi-bg-subtle)",
-                              fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
                               fontSize: 12,
                               whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
                             }}
                           >
                             {evalResult.rendered_output}
@@ -745,53 +1343,465 @@ export function PluginSandboxModal({
         ) : null}
 
         {activeTab === "install" ? (
-          <section role="tabpanel" aria-label="安装插件清单" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>粘贴 PluginManifestV1 JSON</span>
+          <section
+            role="tabpanel"
+            aria-label="安装插件清单"
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <Button
                 size="sm"
-                variant="ghost"
-                onClick={() => setManifestJson(JSON.stringify(SAMPLE_DECLARATIVE_MANIFEST, null, 2))}
+                variant={installMode === "package" ? "primary" : "secondary"}
+                onClick={() => setInstallMode("package")}
               >
-                填入声明式示例
+                签名包 (PluginPackageV1)
+              </Button>
+              <Button
+                size="sm"
+                variant={installMode === "manifest" ? "primary" : "secondary"}
+                onClick={() => setInstallMode("manifest")}
+              >
+                本地清单 (PluginManifestV1)
               </Button>
             </div>
-            <textarea
-              aria-label="PluginManifestV1 JSON"
-              value={manifestJson}
-              rows={12}
-              spellCheck={false}
-              onChange={(event) => setManifestJson(event.target.value)}
-              placeholder='{"schema_version": 1, "id": "...", "name": "...", "version": "1.0.0", "runtime": "declarative", ...}'
-              style={{
-                width: "100%",
-                padding: 10,
-                borderRadius: "var(--lumi-radius-md)",
-                border: "1px solid var(--lumi-border)",
-                background: "var(--lumi-bg-surface)",
-                color: "var(--lumi-fg-primary)",
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-                fontSize: 12,
-                lineHeight: 1.45,
-                resize: "vertical",
-              }}
+
+            {installMode === "package" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {!canInstallPackage ? (
+                  <StatusBanner tone="warning" message="当前环境未提供签名包安装接口。" />
+                ) : null}
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>
+                    上传或粘贴已签名的 PluginPackageV1 JSON（支持 declarative / wasm32）
+                  </span>
+                  <label style={{ fontSize: 12, color: "var(--lumi-fg-secondary)" }}>
+                    选择 .json 包{" "}
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      aria-label="选择 PluginPackageV1 文件"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (!file) return;
+                        void file.text().then((text) => setPackageJson(text));
+                      }}
+                    />
+                  </label>
+                </div>
+                <textarea
+                  aria-label="PluginPackageV1 JSON"
+                  value={packageJson}
+                  rows={10}
+                  spellCheck={false}
+                  onChange={(event) => setPackageJson(event.target.value)}
+                  placeholder='{"package_version": 1, "manifest_raw_json": "{...}", "manifest_sha256": "<64-hex>", "wasm_base64": "...", "signature": {"alg": "ed25519", "publisher_key_id": "...", "pubkey_hex": "...", "signature_hex": "...", "signed_at": 1700000000000}}'
+                  style={codeAreaStyle}
+                />
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+                  {canManageTrustRoots ? (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 8, minHeight: 36 }}>
+                      <input
+                        type="checkbox"
+                        checked={allowUnsignedDev}
+                        onChange={(event) => setAllowUnsignedDev(event.target.checked)}
+                      />
+                      允许未签名本地开发包（allow_unsigned_dev，仅桌面本地或管理员可用）
+                    </label>
+                  ) : null}
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, minHeight: 36 }}>
+                    <input
+                      type="checkbox"
+                      checked={allowDowngrade}
+                      onChange={(event) => setAllowDowngrade(event.target.checked)}
+                    />
+                    允许 SemVer 版本降级（allow_downgrade）
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, minHeight: 36 }}>
+                    <input
+                      type="checkbox"
+                      checked={allowPublisherChange}
+                      onChange={(event) => setAllowPublisherChange(event.target.checked)}
+                    />
+                    允许更换发布者信任根（将自动重置全部授权并擦除旧插件密钥）
+                  </label>
+                </div>
+                <Button
+                  variant="primary"
+                  disabled={
+                    !canInstallPackage ||
+                    installPackageMutation.isPending ||
+                    packageJson.trim().length === 0
+                  }
+                  onClick={() => {
+                    setNotice(null);
+                    installPackageMutation.mutate();
+                  }}
+                >
+                  {installPackageMutation.isPending ? "验签安装中…" : "验签并安装签名包"}
+                </Button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>粘贴 PluginManifestV1 JSON</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setManifestJson(JSON.stringify(SAMPLE_DECLARATIVE_MANIFEST, null, 2))
+                    }
+                  >
+                    填入声明式示例
+                  </Button>
+                </div>
+                <textarea
+                  aria-label="PluginManifestV1 JSON"
+                  value={manifestJson}
+                  rows={12}
+                  spellCheck={false}
+                  onChange={(event) => setManifestJson(event.target.value)}
+                  placeholder='{"schema_version": 1, "id": "...", "name": "...", "version": "1.0.0", "runtime": "declarative", ...}'
+                  style={codeAreaStyle}
+                />
+                <Button
+                  variant="primary"
+                  disabled={
+                    !canInstall || installMutation.isPending || manifestJson.trim().length === 0
+                  }
+                  onClick={() => {
+                    setNotice(null);
+                    installMutation.mutate();
+                  }}
+                >
+                  {installMutation.isPending ? "安装中…" : "零权限安装插件"}
+                </Button>
+              </div>
+            )}
+          </section>
+        ) : null}
+
+        {activeTab === "registry" ? (
+          <section
+            role="tabpanel"
+            aria-label="签名插件仓库"
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            {!canFetchRegistry ? (
+              <StatusBanner tone="warning" message="当前环境未提供插件仓库拉取接口。" />
+            ) : null}
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
+              <div style={{ flex: "1 1 280px" }}>
+                <TextField
+                  label="签名仓库 HTTPS URL"
+                  type="url"
+                  value={registryUrl}
+                  onChange={(event) => setRegistryUrl(event.target.value)}
+                  placeholder="https://plugins.example.com/registry-v1.json"
+                />
+              </div>
+              <Button
+                variant="primary"
+                disabled={
+                  !canFetchRegistry ||
+                  fetchRegistryMutation.isPending ||
+                  registryUrl.trim().length === 0
+                }
+                onClick={() => {
+                  setNotice(null);
+                  fetchRegistryMutation.mutate();
+                }}
+              >
+                {fetchRegistryMutation.isPending ? "拉取验签中…" : "拉取并验签仓库索引"}
+              </Button>
+            </div>
+            <div style={{ fontSize: 12, color: "var(--lumi-fg-muted)" }}>
+              仅允许公开 HTTPS 端点（服务端强制 SSRF 防护、禁用重定向、校验 Ed25519 签名、过期时间与单调递增值水位线防回滚）。
+            </div>
+
+            {registryIndex ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--lumi-radius-md)",
+                    border: "1px solid var(--lumi-border)",
+                    background: "var(--lumi-bg-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <strong style={{ fontSize: 14 }}>{registryIndex.registry_name}</strong>
+                    <Badge tone="success">Ed25519 已验签 · 防回滚</Badge>
+                    <Badge tone="neutral">序列号 #{registryIndex.sequence}</Badge>
+                    <Badge tone="neutral">key: {registryIndex.signature.publisher_key_id}</Badge>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--lumi-fg-secondary)" }}>
+                    签发：{formatEpochTime(registryIndex.issued_at)} · 过期：
+                    {formatEpochTime(registryIndex.expires_at)}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={registryAllowDowngrade}
+                      onChange={(event) => setRegistryAllowDowngrade(event.target.checked)}
+                    />
+                    允许降级
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={registryAllowPublisherChange}
+                      onChange={(event) => setRegistryAllowPublisherChange(event.target.checked)}
+                    />
+                    允许更换发布者（重置授权与密钥）
+                  </label>
+                </div>
+
+                {registryIndex.plugins.length === 0 ? (
+                  <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>
+                    该仓库索引暂未收录插件。
+                  </div>
+                ) : (
+                  registryIndex.plugins.map((entry) => (
+                    <div
+                      key={`${entry.id}@${entry.version}`}
+                      style={{
+                        padding: 12,
+                        borderRadius: "var(--lumi-radius-md)",
+                        border: "1px solid var(--lumi-border)",
+                        background: "var(--lumi-bg-surface)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ flex: "1 1 260px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <strong style={{ fontSize: 14 }}>{entry.name}</strong>
+                          <Badge tone="neutral">v{entry.version}</Badge>
+                          <Badge tone={entry.runtime === "wasm32" ? "accent" : "neutral"}>
+                            {runtimeDisplayLabel(entry.runtime)}
+                          </Badge>
+                          <Badge tone="neutral">key: {entry.publisher_key_id}</Badge>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--lumi-fg-secondary)" }}>
+                          {entry.description}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--lumi-fg-muted)",
+                            fontFamily: "monospace",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {entry.id} · manifest:{entry.manifest_sha256.slice(0, 12)}…
+                          {entry.entry_sha256 ? ` · wasm:${entry.entry_sha256.slice(0, 12)}…` : ""}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={!canInstallFromRegistry || installFromRegistryMutation.isPending}
+                        onClick={() => installFromRegistryMutation.mutate(entry.id)}
+                      >
+                        {installFromRegistryMutation.isPending ? "安装中…" : "从仓库安装"}
+                      </Button>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {activeTab === "trust_roots" ? (
+          <section
+            role="tabpanel"
+            aria-label="发布者信任根"
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            <StatusBanner
+              tone={canManageTrustRoots ? "warning" : "info"}
+              message={
+                canManageTrustRoots
+                  ? "安全机制：信任根按 Key ID 与 SHA-256 公钥指纹双重钉扎。吊销操作为永久墓碑（不可删除、不可用同一 Key ID 或公钥指纹重新注册），关联签名插件将在每次求值与租户加载时自动停用。"
+                  : "当前为普通成员账号：仅实例管理员可添加或永久吊销服务端发布者信任根（当前为只读视图）。"
+              }
             />
-            <Button
-              variant="primary"
-              disabled={!canInstall || installMutation.isPending || manifestJson.trim().length === 0}
-              onClick={() => {
-                setNotice(null);
-                installMutation.mutate();
-              }}
-            >
-              {installMutation.isPending ? "安装中…" : "零权限安装插件"}
-            </Button>
+
+            {canManageTrustRoots && canAddTrustRoot ? (
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (addTrustRootMutation.isPending) return;
+                  setNotice(null);
+                  addTrustRootMutation.mutate();
+                }}
+                style={{
+                  padding: 12,
+                  borderRadius: "var(--lumi-radius-md)",
+                  border: "1px solid var(--lumi-border)",
+                  background: "var(--lumi-bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <h3 style={{ margin: 0, fontSize: 14 }}>添加 Ed25519 发布者信任根</h3>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                    gap: 8,
+                  }}
+                >
+                  <TextField
+                    label="Key ID"
+                    value={rootKeyId}
+                    onChange={(event) => setRootKeyId(event.target.value)}
+                    placeholder="pub.lumirss.official-2026"
+                    required
+                  />
+                  <TextField
+                    label="发布者标签"
+                    value={rootLabel}
+                    onChange={(event) => setRootLabel(event.target.value)}
+                    placeholder="LumiRSS Official Publisher"
+                    required
+                  />
+                </div>
+                <TextField
+                  label="Ed25519 公钥 (64 位 Hex)"
+                  value={rootPubkeyHex}
+                  onChange={(event) => setRootPubkeyHex(event.target.value)}
+                  placeholder="64 个十六进制字符..."
+                  style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" }}
+                  required
+                />
+                <div>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    disabled={addTrustRootMutation.isPending}
+                  >
+                    {addTrustRootMutation.isPending ? "添加中…" : "添加信任根"}
+                  </Button>
+                </div>
+              </form>
+            ) : null}
+
+            {!canListTrustRoots ? (
+              <StatusBanner tone="warning" message="当前环境未提供信任根列表接口。" />
+            ) : trustRootsQuery.isError ? (
+              <StatusBanner tone="danger" message={errorText(trustRootsQuery.error)} />
+            ) : trustRootsQuery.isLoading ? (
+              <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>正在加载信任根…</div>
+            ) : trustRoots.length === 0 ? (
+              <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>
+                尚未配置任何发布者信任根。
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {trustRoots.map((root) => {
+                  const revoked = root.revoked_at !== null;
+                  return (
+                    <div
+                      key={root.key_id}
+                      style={{
+                        padding: 12,
+                        borderRadius: "var(--lumi-radius-md)",
+                        border: revoked
+                          ? "1px solid color-mix(in srgb, var(--lumi-danger) 40%, var(--lumi-border))"
+                          : "1px solid var(--lumi-border)",
+                        background: revoked ? "var(--lumi-bg-subtle)" : "var(--lumi-bg-surface)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ flex: "1 1 260px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <strong style={{ fontSize: 13 }}>{root.label}</strong>
+                          <Badge tone="neutral">{root.key_id}</Badge>
+                          <Badge tone={revoked ? "danger" : "success"}>
+                            {revoked ? "已永久吊销 (墓碑)" : "已信任"}
+                          </Badge>
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--lumi-fg-muted)",
+                            fontFamily: "monospace",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          fp: {root.fingerprint_sha256}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--lumi-fg-muted)" }}>
+                          添加：{formatEpochTime(root.added_at)}
+                          {revoked ? ` · 吊销于：${formatEpochTime(root.revoked_at)}` : ""}
+                        </div>
+                      </div>
+                      {canManageTrustRoots && canRevokeTrustRoot && !revoked ? (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={revokeTrustRootMutation.isPending}
+                          onClick={() => revokeTrustRootMutation.mutate(root.key_id)}
+                        >
+                          永久吊销
+                        </Button>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
         ) : null}
 
         {activeTab === "audit" ? (
-          <section role="tabpanel" aria-label="能力审计日志" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <section
+            role="tabpanel"
+            aria-label="能力审计日志"
+            style={{ display: "flex", flexDirection: "column", gap: 10 }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
               <select
                 aria-label="按插件筛选审计日志"
                 value={auditFilterPluginId}
@@ -823,7 +1833,13 @@ export function PluginSandboxModal({
             ) : auditEntries.length === 0 ? (
               <div style={{ fontSize: 13, color: "var(--lumi-fg-muted)" }}>暂无能力审计记录。</div>
             ) : (
-              <div style={{ overflowX: "auto", border: "1px solid var(--lumi-border)", borderRadius: "var(--lumi-radius-md)" }}>
+              <div
+                style={{
+                  overflowX: "auto",
+                  border: "1px solid var(--lumi-border)",
+                  borderRadius: "var(--lumi-radius-md)",
+                }}
+              >
                 <table
                   aria-label="plugin_capability_audit 审计表"
                   style={{
@@ -846,7 +1862,7 @@ export function PluginSandboxModal({
                   <tbody>
                     {auditEntries.map((entry) => (
                       <tr key={entry.id} style={{ borderTop: "1px solid var(--lumi-border)" }}>
-                        <td style={tdStyle}>{formatAuditTime(entry.created_at)}</td>
+                        <td style={tdStyle}>{formatEpochTime(entry.created_at)}</td>
                         <td style={{ ...tdStyle, fontFamily: "monospace" }}>{entry.plugin_id}</td>
                         <td style={{ ...tdStyle, fontFamily: "monospace" }}>{entry.capability}</td>
                         <td style={tdStyle}>
@@ -855,7 +1871,13 @@ export function PluginSandboxModal({
                           </Badge>
                         </td>
                         <td style={tdStyle}>{entry.reason}</td>
-                        <td style={{ ...tdStyle, fontFamily: "monospace", color: "var(--lumi-fg-muted)" }}>
+                        <td
+                          style={{
+                            ...tdStyle,
+                            fontFamily: "monospace",
+                            color: "var(--lumi-fg-muted)",
+                          }}
+                        >
                           {entry.payload_sha256 ? `${entry.payload_sha256.slice(0, 10)}…` : "—"}
                         </td>
                       </tr>

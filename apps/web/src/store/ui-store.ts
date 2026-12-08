@@ -3,6 +3,7 @@ import type { MediaAttachment, StreamSortMode, ViewMode } from "@lumi/contracts"
 
 export type StreamFilter = "all" | "unread" | "starred" | "later" | "library";
 export type ThemeScheme = "stone-light" | "paper-ink" | "stone-dark";
+export type MobilePane = "feeds" | "stream" | "reader";
 
 export interface ActiveMediaPlayback {
   documentId: string;
@@ -24,6 +25,7 @@ interface UiState {
   collapseStories: boolean;
   viewModeFilter: ViewMode | null;
   activeMedia: ActiveMediaPlayback | null;
+  mobilePane: MobilePane;
   setFilter: (filter: StreamFilter) => void;
   setSelectedSubscriptionId: (id: string | null) => void;
   selectDocument: (id: string | null) => void;
@@ -35,6 +37,7 @@ interface UiState {
   setCollapseStories: (collapseStories: boolean) => void;
   setViewModeFilter: (viewModeFilter: ViewMode | null) => void;
   setActiveMedia: (activeMedia: ActiveMediaPlayback | null) => void;
+  setMobilePane: (pane: MobilePane) => void;
 }
 
 function applyDomTheme(theme: ThemeScheme, eink: boolean): void {
@@ -55,6 +58,7 @@ export const useUiStore = create<UiState>((set) => ({
   collapseStories: true,
   viewModeFilter: null,
   activeMedia: null,
+  mobilePane: "stream",
   setFilter: (filter) => set({ filter }),
   setSelectedSubscriptionId: (selectedSubscriptionId) => set({ selectedSubscriptionId }),
   // Opening an article NEVER auto-marks it read; only updates UI selection & resets sentence cursor.
@@ -75,4 +79,5 @@ export const useUiStore = create<UiState>((set) => ({
   setCollapseStories: (collapseStories) => set({ collapseStories }),
   setViewModeFilter: (viewModeFilter) => set({ viewModeFilter }),
   setActiveMedia: (activeMedia) => set({ activeMedia }),
+  setMobilePane: (mobilePane) => set({ mobilePane }),
 }));

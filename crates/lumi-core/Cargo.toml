@@ -12,6 +12,7 @@ argon2.workspace = true
 base64.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
+ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
 hkdf.workspace = true
@@ -29,6 +30,7 @@ rusqlite.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 scraper.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -39,9 +41,14 @@ tracing.workspace = true
 ts-rs.workspace = true
 url.workspace = true
 uuid.workspace = true
+wasmi.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 tempfile = "3.14"
+wat.workspace = true

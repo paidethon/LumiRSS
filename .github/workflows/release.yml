@@ -1,0 +1,458 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version label for dry-run workflow_dispatch builds"
+        required: false
+        default: "v3.0.0-dryrun"
+        type: string
+
+# Strict least privilege at workflow level:
+# Build jobs run read-only with ZERO access to release-signing private keys or write tokens.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-web:
+    name: Build Web Assets (@lumi/web)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint gates, typecheck, and test web
+        run: |
+          pnpm lint:docs
+          pnpm lint:ui-boundary
+          pnpm lint:agent-fence
+          pnpm typecheck
+          pnpm test:web
+
+      - name: Build production web bundle
+        run: |
+          pnpm build:web
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = path.join("apps", "web", "dist", "assets");
+            for (const entry of fs.readdirSync(dir)) {
+              if (!entry.endsWith(".js")) continue;
+              const size = fs.statSync(path.join(dir, entry)).size;
+              if (size > 500 * 1024) {
+                console.error(`Chunk ${entry} exceeds 500 kB (${(size / 1024).toFixed(2)} kB)`);
+                process.exit(1);
+              }
+            }
+          '
+
+      - name: Upload web dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+          if-no-files-found: error
+          retention-days: 5
+
+  build-linux-server-cli:
+    name: Build lumid & lumi (${{ matrix.target }})
+    needs: [build-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            cross_pkg: ""
+            linker_env: ""
+          - target: aarch64-unknown-linux-gnu
+            cross_pkg: gcc-aarch64-linux-gnu
+            linker_env: aarch64-linux-gnu-gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prebuilt web dist for rust-embed
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Install cross-compilation toolchain (when needed)
+        if: matrix.cross_pkg != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${{ matrix.cross_pkg }}" libc6-dev-arm64-cross
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-cli-${{ matrix.target }}
+
+      - name: Build lumid and lumi binaries (read-only, no signing secrets)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker_env }}
+          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker_env }}
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" -p lumid -p lumi-cli
+
+      - name: Package server and CLI tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/lumirss-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/lumid" "$STAGE/lumirss-${{ matrix.target }}/lumid"
+          cp "target/${{ matrix.target }}/release/lumi" "$STAGE/lumirss-${{ matrix.target }}/lumi"
+          chmod 0755 "$STAGE/lumirss-${{ matrix.target }}/lumid" "$STAGE/lumirss-${{ matrix.target }}/lumi"
+          mkdir -p dist-release
+          tar -C "$STAGE" -czf "dist-release/lumirss-server-cli-${{ matrix.target }}.tar.gz" "lumirss-${{ matrix.target }}"
+
+      - name: Upload server/CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-server-cli-${{ matrix.target }}
+          path: dist-release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  build-desktop:
+    name: Build Tauri 2 Desktop (${{ matrix.label }})
+    needs: [build-web]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri 2 bundling dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            pkg-config \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install JavaScript workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download prebuilt web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.label }}
+
+      - name: Build unsigned Tauri 2 desktop bundles (no signing keys exposed)
+        run: pnpm --filter @lumi/desktop build -- --target "${{ matrix.target }}"
+
+      - name: Collect desktop bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          if [ ! -d "$BUNDLE_DIR" ]; then
+            BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          fi
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \
+            \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.app.tar.gz' \) \
+            -print0 | while IFS= read -r -d '' file; do
+              cp -- "$file" "dist-desktop/${{ matrix.label }}-$(basename "$file")"
+            done
+          ls -la dist-desktop
+
+      - name: Upload desktop bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.label }}
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 5
+
+  build-mobile:
+    name: Build Tauri 2 Mobile (${{ matrix.label }})
+    needs: [build-web]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: android-aarch64
+            os: ubuntu-24.04
+            platform: android
+            target: aarch64-linux-android
+          - label: ios-aarch64
+            os: macos-latest
+            platform: ios
+            target: aarch64-apple-ios
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install JavaScript workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download prebuilt web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Setup Rust toolchain for mobile target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-${{ matrix.label }}
+
+      - name: Setup Java and Android SDK/NDK
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build unsigned Android APK (aarch64-linux-android, no keystore exposed)
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          export NDK_HOME="$NDK_DIR"
+          pnpm --filter @lumi/desktop exec tauri android init --ci
+          pnpm --filter @lumi/desktop exec tauri android build --apk --target aarch64
+          mkdir -p dist-mobile
+          find apps/desktop/src-tauri/gen/android -type f \( -name '*-unsigned.apk' -o -name '*.apk' \) | sort | head -n 4 | while IFS= read -r apk; do
+            cp -- "$apk" "dist-mobile/lumirss-android-aarch64-$(basename "$apk")"
+          done
+          ls -la dist-mobile
+
+      - name: Build unsigned iOS Rust library & archive (aarch64-apple-ios, no Apple cert exposed)
+        if: matrix.platform == 'ios'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-ios -p lumi-desktop --lib
+          pnpm --filter @lumi/desktop exec tauri ios init --ci
+          mkdir -p dist-mobile
+          if [ -d apps/desktop/src-tauri/gen/apple ]; then
+            xcodebuild \
+              -project apps/desktop/src-tauri/gen/apple/LumiRSS.xcodeproj \
+              -scheme LumiRSS_iOS \
+              -configuration release \
+              -destination 'generic/platform=iOS' \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              archive -archivePath "$RUNNER_TEMP/LumiRSS-ios-unsigned.xcarchive"
+            tar -C "$RUNNER_TEMP" -czf dist-mobile/lumirss-ios-aarch64-unsigned.xcarchive.tar.gz LumiRSS-ios-unsigned.xcarchive
+          else
+            tar -C target/aarch64-apple-ios/release -czf dist-mobile/lumirss-ios-aarch64-lib.tar.gz liblumi_desktop_lib.a
+          fi
+          ls -la dist-mobile
+
+      - name: Upload unsigned mobile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mobile-${{ matrix.label }}
+          path: dist-mobile/*
+          if-no-files-found: error
+          retention-days: 5
+
+  dry-run-checksums:
+    name: Verify Checksums (Unsigned Read-Only Dry Run)
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build-linux-server-cli, build-desktop, build-mobile]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Download all dry-run build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: downloaded-artifacts
+          merge-multiple: true
+
+      - name: Compute deterministic SHA256SUMS.txt without signing secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded-artifacts -type f -exec cp -- {} release-assets/ \;
+          (
+            cd release-assets
+            LC_ALL=C sha256sum -- * | sort -k2 > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+  sign-and-publish:
+    name: Checksum, Sign, Attest & Publish Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-server-cli, build-desktop, build-mobile]
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: downloaded-artifacts
+          merge-multiple: true
+
+      - name: Collect artifacts and compute deterministic SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded-artifacts -type f -exec cp -- {} release-assets/ \;
+          (
+            cd release-assets
+            LC_ALL=C sha256sum -- * | sort -k2 > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt with Ed25519 (when secret is configured)
+        shell: bash
+        env:
+          ED25519_PRIVATE_KEY_PEM: ${{ secrets.LUMI_RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ED25519_PRIVATE_KEY_PEM:-}" ]; then
+            echo "Notice: LUMI_RELEASE_ED25519_PRIVATE_KEY secret is not configured; skipping Ed25519 signature."
+            exit 0
+          fi
+          KEY_FILE="$(mktemp "$RUNNER_TEMP/lumi-release-ed25519.XXXXXX.pem")"
+          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+          chmod 0600 "$KEY_FILE"
+          printf '%s\n' "$ED25519_PRIVATE_KEY_PEM" > "$KEY_FILE"
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin \
+            -in release-assets/SHA256SUMS.txt \
+            -out release-assets/SHA256SUMS.txt.ed25519.sig
+          openssl pkey -in "$KEY_FILE" -pubout -out release-assets/LUMI_RELEASE_ED25519.pub
+          openssl pkeyutl -verify -pubin -inkey release-assets/LUMI_RELEASE_ED25519.pub -rawin \
+            -in release-assets/SHA256SUMS.txt \
+            -sigfile release-assets/SHA256SUMS.txt.ed25519.sig
+          echo "Ed25519 signature generated and self-verified."
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Determine release prerelease flag
+        id: meta
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_NAME" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          fail_on_unmatched_files: true

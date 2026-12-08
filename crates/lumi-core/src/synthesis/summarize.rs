@@ -1,22 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use chrono::Utc;
 use regex::Regex;
 
 use crate::agent::{
-    AiProviderService, FencedContextBundle, FencedHighlightItem, FencedStoreView, OutputFenceGuard,
+    AiProviderService, FenceAnchor, FencedContextBundle, FencedHighlightItem, FencedStoreView,
+    OutputFenceGuard,
 };
 use crate::error::{ErrorCode, LumiError, LumiResult};
 use crate::intelligence::tokenize_mixed;
 use crate::models::{
-    AgentAskRequest, AgentAskResponse, AgentSummaryRequest, AgentSummaryResponse, AiProviderConfig,
-    AiProviderKind, CitationAnchor, CitationState, CitedStatement, ContextPurpose, FencedSpan,
-    ReadingContextRequest,
+    AgentAskRequest, AgentAskResponse, AgentMessageRole, AgentMessageView, AgentSummaryRequest,
+    AgentSummaryResponse, AgentThreadSummary, AiProviderConfig, AiProviderKind, CitationAnchor,
+    CitationState, CitedStatement, ContextPurpose, FencedSpan, ReadingContextRequest,
+    ReadingCursor,
 };
 use crate::secrets::SecretVault;
 
-use super::{markdown_inline, tfidf_vectors, LOCAL_PROVIDER};
+pub(crate) use super::digest::generate_daily_digest_with_check;
+use super::{citation_link, markdown_inline, tfidf_vectors, LOCAL_PROVIDER};
+
+pub(crate) type CompletionCheck<'a> = &'a (dyn Fn() -> LumiResult<()> + Send + Sync);
 
 const DAMPING: f64 = 0.85;
 const MAX_ITER: usize = 30;
@@ -150,6 +156,17 @@ pub async fn summarize_document(
     caller_allows_private: bool,
     req: &AgentSummaryRequest,
 ) -> LumiResult<AgentSummaryResponse> {
+    summarize_document_with_check(view, ai, vault, caller_allows_private, req, None).await
+}
+
+pub(crate) async fn summarize_document_with_check(
+    view: &FencedStoreView<'_>,
+    ai: &AiProviderService,
+    vault: &SecretVault,
+    caller_allows_private: bool,
+    req: &AgentSummaryRequest,
+    post_await_check: Option<CompletionCheck<'_>>,
+) -> LumiResult<AgentSummaryResponse> {
     let target = usize::from(req.target_sentences.unwrap_or(5).min(30));
     let bundle = view.assemble_reading_context(&ReadingContextRequest {
         document_id: req.document_id.clone(),
@@ -161,38 +178,51 @@ pub async fn summarize_document(
         max_cursor: req.max_cursor.clone(),
     })?;
     let provider_id = req.provider_id.as_deref().unwrap_or(LOCAL_PROVIDER);
+    let mut manifest = bundle.manifest().clone();
     let statements = if target == 0 || bundle.spans().is_empty() {
         Vec::new()
     } else {
         let guard = view.build_output_fence_guard(bundle.anchor(), None)?;
         let provider = external_provider(view, vault, provider_id)?;
-        let statements = if provider.is_none() {
-            textrank_summary_statements(view, &bundle, target)?
-        } else {
-            let raw = ai
-                .complete_fenced(
-                    view,
-                    vault,
-                    caller_allows_private,
-                    provider_id,
-                    &bundle,
-                    CITED_INSTRUCTIONS,
-                    &format!("Summarize the visible reading in at most {target} sentences."),
-                    None,
-                )
-                .await?;
-            scan_or_block(&guard, &raw)?;
+        if let Some(provider) = provider.as_ref() {
+            let (raw, live_anchor) = complete_with_live_anchor(
+                view,
+                ai,
+                vault,
+                caller_allows_private,
+                provider,
+                &bundle,
+                &format!("Summarize the visible reading in at most {target} sentences."),
+                None,
+                None,
+                req.max_cursor.as_ref(),
+                post_await_check,
+            )
+            .await?;
+            let live_guard = view.build_output_fence_guard(&live_anchor, None)?;
+            scan_or_block(&live_guard, &raw)?;
             let mut statements = parse_cited_output(view, &bundle, &raw);
-            verify_statements(view, &bundle, &mut statements)?;
+            verify_statements_at_anchor(
+                view,
+                &live_anchor,
+                !bundle.manifest().footnote_chapters_included.is_empty(),
+                &mut statements,
+            )?;
             statements.truncate(target);
+            scan_statements_or_block(&live_guard, &statements)?;
+            scan_or_block(&live_guard, &join_statements(&statements))?;
+            manifest = view.fence_manifest(&live_anchor, req.include_footnotes)?;
             statements
-        };
-        scan_statements_or_block(&guard, &statements)?;
-        statements
+        } else {
+            let statements = textrank_summary_statements(view, &bundle, target)?;
+            scan_statements_or_block(&guard, &statements)?;
+            statements
+        }
     };
+    check_completion_authorization(post_await_check)?;
     Ok(AgentSummaryResponse {
         document_id: req.document_id.clone(),
-        manifest: bundle.manifest().clone(),
+        manifest,
         statements,
         provider_id: provider_id.to_owned(),
         generated_at: Utc::now().timestamp_millis(),
@@ -205,6 +235,45 @@ pub async fn ask_reading_agent(
     vault: &SecretVault,
     caller_allows_private: bool,
     req: &AgentAskRequest,
+) -> LumiResult<AgentAskResponse> {
+    ask_reading_agent_with_options(view, ai, vault, caller_allows_private, req, true, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_reading_agent_with_options(
+    view: &FencedStoreView<'_>,
+    ai: &AiProviderService,
+    vault: &SecretVault,
+    caller_allows_private: bool,
+    req: &AgentAskRequest,
+    persist_thread: bool,
+    allow_query_exemption: bool,
+) -> LumiResult<AgentAskResponse> {
+    ask_reading_agent_with_owner(
+        view,
+        ai,
+        vault,
+        caller_allows_private,
+        req,
+        persist_thread,
+        allow_query_exemption,
+        "first_party",
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_reading_agent_with_owner(
+    view: &FencedStoreView<'_>,
+    ai: &AiProviderService,
+    vault: &SecretVault,
+    caller_allows_private: bool,
+    req: &AgentAskRequest,
+    persist_thread: bool,
+    allow_query_exemption: bool,
+    owner_tag: &str,
+    post_await_check: Option<CompletionCheck<'_>>,
 ) -> LumiResult<AgentAskResponse> {
     let question = req.question.trim();
     if question.is_empty() {
@@ -223,64 +292,241 @@ pub async fn ask_reading_agent(
         max_cursor: req.max_cursor.clone(),
     })?;
     let provider_id = req.provider_id.as_deref().unwrap_or(LOCAL_PROVIDER);
-    let guard = view.build_output_fence_guard(bundle.anchor(), Some(&req.question))?;
-    let mut provider = None;
-    let (matched_spans, mut statements) = if bundle.spans().is_empty() {
+    let thread_id = if persist_thread {
+        req.thread_id.as_deref()
+    } else {
+        None
+    };
+    let trusted_user_query = allow_query_exemption.then_some(req.question.as_str());
+    let guard = view.build_output_fence_guard(bundle.anchor(), trusted_user_query)?;
+    let provider = if bundle.spans().is_empty() {
+        None
+    } else {
+        external_provider(view, vault, provider_id)?
+    };
+    let mut live_anchor = None;
+    let (matched_spans, mut statements) = if let Some(provider) = provider.as_ref() {
+        let (raw, resolved) = complete_with_live_anchor(
+            view,
+            ai,
+            vault,
+            caller_allows_private,
+            provider,
+            &bundle,
+            question,
+            trusted_user_query,
+            thread_id,
+            req.max_cursor.as_ref(),
+            post_await_check,
+        )
+        .await?;
+        let live_raw_guard = view.build_output_fence_guard(&resolved, trusted_user_query)?;
+        scan_or_block(&live_raw_guard, &raw)?;
+        let footnotes = &bundle.manifest().footnote_chapters_included;
+        let matched_spans = bundle
+            .spans()
+            .iter()
+            .filter(|span| {
+                resolved.allows_position(
+                    span.chapter_index,
+                    footnotes.binary_search(&span.chapter_index).is_ok(),
+                    span.char_end,
+                    req.include_footnotes,
+                )
+            })
+            .count();
+        live_anchor = Some(resolved);
+        (matched_spans, parse_cited_output(view, &bundle, &raw))
+    } else if bundle.spans().is_empty() {
         (0, Vec::new())
     } else {
-        provider = external_provider(view, vault, provider_id)?;
-        if provider.is_none() {
-            local_answer(view, &bundle, req, question)?
-        } else {
-            let raw = ai
-                .complete_fenced(
-                    view,
-                    vault,
-                    caller_allows_private,
-                    provider_id,
-                    &bundle,
-                    CITED_INSTRUCTIONS,
-                    question,
-                    req.thread_id.as_deref(),
-                )
-                .await?;
-            scan_or_block(&guard, &raw)?;
-            (
-                bundle.spans().len(),
-                parse_cited_output(view, &bundle, &raw),
-            )
-        }
+        local_answer(view, &bundle, req, question)?
     };
-    verify_statements(view, &bundle, &mut statements)?;
+    let (anchor, guard, manifest) = if let Some(anchor) = live_anchor.as_ref() {
+        (
+            anchor,
+            view.build_output_fence_guard(anchor, trusted_user_query)?,
+            view.fence_manifest(anchor, req.include_footnotes)?,
+        )
+    } else {
+        (bundle.anchor(), guard, bundle.manifest().clone())
+    };
+    verify_statements_at_anchor(
+        view,
+        anchor,
+        !bundle.manifest().footnote_chapters_included.is_empty(),
+        &mut statements,
+    )?;
     let answer_text = if statements.is_empty() {
         REFUSAL.to_owned()
     } else {
         join_statements(&statements)
     };
     // Do not save either half of the turn before the whole deliverable has passed the guard.
-    if statements.is_empty() {
-        scan_or_block(&guard, &answer_text)?;
+    scan_statements_or_block(&guard, &statements)?;
+    scan_or_block(&guard, &answer_text)?;
+    // A caller's query may be exempted in the answer, but never in thread metadata.
+    let title_guard = if allow_query_exemption {
+        view.build_output_fence_guard(anchor, None)?
     } else {
-        scan_statements_or_block(&guard, &statements)?;
+        guard
+    };
+    let raw_title: String = question.chars().take(80).collect();
+    const FALLBACK_TITLE: &str = "Spoiler-fenced inquiry";
+    let title = if title_guard.scan(&raw_title).clean {
+        raw_title
+    } else {
+        scan_or_block(&title_guard, FALLBACK_TITLE)?;
+        FALLBACK_TITLE.to_owned()
+    };
+    let document_id = anchor.document_id();
+    let model_id = provider.as_ref().and_then(|p| p.model.as_deref());
+    check_completion_authorization(post_await_check)?;
+    let (mut thread, answer) = if persist_thread {
+        view.save_agent_turn_with_owner(
+            thread_id,
+            Some(document_id),
+            &title,
+            ContextPurpose::SpoilerSafeChat,
+            anchor.fingerprint(),
+            Some(provider_id),
+            model_id,
+            question,
+            &answer_text,
+            &statements,
+            owner_tag,
+        )?
+    } else {
+        let now = Utc::now().timestamp_millis();
+        let thread_id = "ephemeral".to_owned();
+        let flat_citations: Vec<CitationAnchor> = statements
+            .iter()
+            .flat_map(|s| s.anchors.iter().cloned())
+            .collect();
+        (
+            AgentThreadSummary {
+                id: thread_id.clone(),
+                document_id: Some(document_id.to_owned()),
+                title,
+                purpose: ContextPurpose::SpoilerSafeChat,
+                fence_fingerprint: anchor.fingerprint().to_owned(),
+                provider_id: Some(provider_id.to_owned()),
+                model_id: model_id.map(ToOwned::to_owned),
+                message_count: 2,
+                created_at: now,
+                updated_at: now,
+            },
+            AgentMessageView {
+                id: format!("ephemeral_{now}"),
+                thread_id,
+                role: AgentMessageRole::Assistant,
+                content: answer_text,
+                citations: flat_citations,
+                statements,
+                created_at: now,
+            },
+        )
+    };
+    // Stored titles may have been created under a wider fence than the current request.
+    if !title_guard.scan(&thread.title).clean {
+        thread.title = if title_guard.scan(FALLBACK_TITLE).clean {
+            FALLBACK_TITLE.to_owned()
+        } else {
+            String::new()
+        };
     }
-    let (thread, answer) = view.save_agent_turn(
-        req.thread_id.as_deref(),
-        Some(&req.document_id),
-        &question.chars().take(80).collect::<String>(),
-        ContextPurpose::SpoilerSafeChat,
-        bundle.anchor().fingerprint(),
-        Some(provider_id),
-        provider.as_ref().and_then(|p| p.model.as_deref()),
-        question,
-        &answer_text,
-        &statements,
-    )?;
     Ok(AgentAskResponse {
         thread,
         answer,
-        manifest: bundle.manifest().clone(),
+        manifest,
         matched_spans,
     })
+}
+
+pub(super) fn check_completion_authorization(check: Option<CompletionCheck<'_>>) -> LumiResult<()> {
+    if let Some(check) = check {
+        check()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_with_live_anchor(
+    view: &FencedStoreView<'_>,
+    ai: &AiProviderService,
+    vault: &SecretVault,
+    caller_allows_private: bool,
+    provider: &AiProviderConfig,
+    bundle: &FencedContextBundle,
+    user_prompt: &str,
+    trusted_user_query: Option<&str>,
+    session_id: Option<&str>,
+    max_cursor: Option<&ReadingCursor>,
+    post_await_check: Option<CompletionCheck<'_>>,
+) -> LumiResult<(String, FenceAnchor)> {
+    let doc_id = bundle.anchor().document_id();
+    let needs_body = !bundle.spans().is_empty();
+    // A grant can make even private-enabled Ollama use public DNS for this call.
+    let requires_grant = provider.kind.requires_egress_grant()
+        || (provider.kind == AiProviderKind::Ollama
+            && (!provider.allow_private_endpoint
+                || view
+                    .check_egress_allowed(&provider.id, Some(doc_id), needs_body)?
+                    .is_some()));
+    check_completion_authorization(post_await_check)?;
+    let completion = ai
+        .complete_fenced(
+            view,
+            vault,
+            caller_allows_private,
+            &provider.id,
+            bundle,
+            CITED_INSTRUCTIONS,
+            user_prompt,
+            trusted_user_query,
+            session_id,
+        )
+        .await;
+    check_completion_authorization(post_await_check)?;
+    let raw = completion?;
+    let live_provider = external_provider(view, vault, &provider.id)?
+        .filter(|live| {
+            live.enabled && live.kind == provider.kind && live.updated_at == provider.updated_at
+        })
+        .ok_or_else(|| {
+            LumiError::new(
+                ErrorCode::Forbidden,
+                "AI provider changed during completion",
+            )
+        })?;
+    if requires_grant
+        && view
+            .check_egress_allowed(&live_provider.id, Some(doc_id), needs_body)?
+            .is_none()
+    {
+        return Err(LumiError::new(
+            ErrorCode::Forbidden,
+            "AI provider egress permission changed during completion",
+        ));
+    }
+
+    let changed_fence = || {
+        LumiError::new(
+            ErrorCode::SpoilerFenceViolation,
+            "Reading fence changed during completion",
+        )
+    };
+    let live_anchor = view.resolve_anchor(doc_id, max_cursor).map_err(|err| {
+        if err.code() == ErrorCode::NotFound {
+            changed_fence()
+        } else {
+            err
+        }
+    })?;
+    if !live_anchor.is_enabled() || live_anchor.revision_id() != bundle.anchor().revision_id() {
+        return Err(changed_fence());
+    }
+    Ok((raw, live_anchor))
 }
 
 fn local_answer(
@@ -415,6 +661,23 @@ pub(super) fn scan_statements_or_block(
     Ok(())
 }
 
+pub(crate) fn write_fenced_markdown_bullet(
+    out: &mut String,
+    text: &str,
+    anchors: &[CitationAnchor],
+) {
+    let inline = if anchors.is_empty() {
+        markdown_inline(text)
+    } else {
+        markdown_inline(&uncited_text(text))
+    };
+    let _ = write!(out, "- {inline}");
+    for anchor in anchors {
+        let _ = write!(out, " {}", citation_link(anchor));
+    }
+    out.push('\n');
+}
+
 fn citation_tags() -> &'static Regex {
     static TAGS: OnceLock<Regex> = OnceLock::new();
     TAGS.get_or_init(|| {
@@ -488,12 +751,22 @@ pub(super) fn verify_statements(
     bundle: &FencedContextBundle,
     statements: &mut Vec<CitedStatement>,
 ) -> LumiResult<()> {
+    verify_statements_at_anchor(
+        view,
+        bundle.anchor(),
+        !bundle.manifest().footnote_chapters_included.is_empty(),
+        statements,
+    )
+}
+
+fn verify_statements_at_anchor(
+    view: &FencedStoreView<'_>,
+    anchor: &FenceAnchor,
+    include_footnotes: bool,
+    statements: &mut Vec<CitedStatement>,
+) -> LumiResult<()> {
     if !statements.is_empty() {
-        view.verify_citations(
-            bundle.anchor(),
-            !bundle.manifest().footnote_chapters_included.is_empty(),
-            statements,
-        )?;
+        view.verify_citations(anchor, include_footnotes, statements)?;
         *statements = statements
             .drain(..)
             .filter(|statement| statement.state == CitationState::Verified)

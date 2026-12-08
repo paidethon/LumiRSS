@@ -689,7 +689,10 @@ fn unknown_remote_actor_is_inert_live_and_after_rebuild() {
 
     let incoming: DomainEvent =
         serde_json::from_str(&raw_event_json).expect("deserialize unknown actor event");
-    assert_eq!(incoming.actor, EventActor::Unknown);
+    assert_eq!(
+        incoming.actor,
+        EventActor::Unknown("future_mcp_actor".to_owned())
+    );
 
     let mut raw_map = BTreeMap::new();
     raw_map.insert("ev_future_mcp_actor_1".to_owned(), raw_cmd_json);

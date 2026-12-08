@@ -2405,6 +2405,7 @@ async fn dual_device_convergence_blob_dedup_rotation_and_rollback_defense() {
                     quote_text: "SentinelCh1BodyAlpha explores authenticated framing.".to_owned(),
                     note_text: "SentinelSecretNote42".to_owned(),
                     color: "amber".to_owned(),
+                    revision_id: None,
                 },
                 sesq_cmd_a,
                 persp_cmd_a,
@@ -2682,6 +2683,7 @@ async fn dual_device_convergence_blob_dedup_rotation_and_rollback_defense() {
                 .to_owned(),
                 note_text: "Single non-echo event".to_owned(),
                 color: "mint".to_owned(),
+                revision_id: None,
             }],
         )
         .expect("commit single local annotation");
@@ -2766,6 +2768,7 @@ async fn dual_device_convergence_blob_dedup_rotation_and_rollback_defense() {
                 quote_text: "SentinelFootnoteGamma records proof details.".to_owned(),
                 note_text: "Sealed at wrap generation 2".to_owned(),
                 color: "sky".to_owned(),
+                revision_id: None,
             }],
         )
         .expect("commit gen-2 annotation");

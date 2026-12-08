@@ -2,6 +2,7 @@ export * from "./generated";
 
 import type {
   ActivateInviteRequest,
+  AddPluginTrustRootRequest,
   AgentAskRequest,
   AgentAskResponse,
   AgentCardsRequest,
@@ -15,6 +16,8 @@ import type {
   ApplyFilterRulesRequest,
   ApplyFilterRulesResponse,
   AuthSuccessResponse,
+  BackupManifestV1,
+  BackupVerifyReport,
   BlobObjectMeta,
   BlobUploadInitRequest,
   BlobUploadSession,
@@ -24,6 +27,8 @@ import type {
   ConfigureImapRequest,
   ConfigureSyncRequest,
   CreateInviteRequest,
+  CreateMcpTokenRequest,
+  CreateMcpTokenResponse,
   DailyDigestRecord,
   DictionaryLookupResponse,
   DirectoryExportReport,
@@ -39,6 +44,7 @@ import type {
   ExtractKnowledgeRequest,
   ExtractKnowledgeResponse,
   FenceSettings,
+  FetchPluginRegistryRequest,
   FilterRule,
   GenerateDailyDigestRequest,
   GrantPluginCapabilitiesRequest,
@@ -48,19 +54,25 @@ import type {
   ImportDictionaryResponse,
   ImportLibraryFileRequest,
   ImportLibraryFileResponse,
+  InstallPluginFromRegistryRequest,
+  InstallPluginPackageRequest,
   InstallPluginRequest,
   InviteCreatedResponse,
   InviteSummary,
   KnowledgeGraphSnapshot,
   LoginRequest,
+  McpTokenSummary,
   MergeKnowledgeEntityRequest,
   OpmlExportResponse,
   OpmlImportRequest,
   OpmlImportResponse,
   PluginCapabilityAuditEntry,
   PluginRecord,
+  PluginRegistryIndexV1,
+  PluginTrustRoot,
   PreviewCaptureRequest,
   PreviewCaptureResponse,
+  PutPluginSecretRequest,
   RebuildReport,
   RefreshSourcesRequest,
   RefreshSourcesResponse,
@@ -196,4 +208,21 @@ export interface LumiTransport {
     pluginId?: string,
     limit?: number,
   ): Promise<PluginCapabilityAuditEntry[]>;
+
+  // M5 (v3.0 GA): Signed WASM Plugins, Trust Roots, Registry, Scoped MCP PATs & Online Hot Backup
+  listPluginTrustRoots?(): Promise<PluginTrustRoot[]>;
+  addPluginTrustRoot?(req: AddPluginTrustRootRequest): Promise<PluginTrustRoot>;
+  revokePluginTrustRoot?(keyId: string): Promise<PluginTrustRoot>;
+  fetchPluginRegistry?(req: FetchPluginRegistryRequest): Promise<PluginRegistryIndexV1>;
+  installPluginPackage?(req: InstallPluginPackageRequest): Promise<PluginRecord>;
+  installPluginFromRegistry?(req: InstallPluginFromRegistryRequest): Promise<PluginRecord>;
+  putPluginSecret?(pluginId: string, req: PutPluginSecretRequest): Promise<boolean>;
+  listMcpTokens?(): Promise<McpTokenSummary[]>;
+  createMcpToken?(req: CreateMcpTokenRequest): Promise<CreateMcpTokenResponse>;
+  revokeMcpToken?(tokenId: string): Promise<boolean>;
+  revokeAllMcpTokens?(): Promise<number>;
+  getMcpSkillMarkdown?(): Promise<string>;
+  runBackupSelfCheck?(): Promise<BackupVerifyReport>;
+  createLocalBackup?(backupName: string): Promise<BackupManifestV1>;
+  verifyLocalBackup?(backupName: string): Promise<BackupVerifyReport>;
 }

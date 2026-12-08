@@ -69,12 +69,70 @@ const INJECTION_PHRASES: &[&str] = &[
 /// Normalizes an entity name deterministically (fullwidth ASCII fold, control/zero-width/bidi
 /// strip, whitespace collapse, Unicode lowercase).
 pub fn normalize_entity_name(raw: &str) -> String {
-    crate::db::user::normalize_entity_name(raw)
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) || (ch.is_control() && !ch.is_whitespace())
+        {
+            continue;
+        }
+        let folded = match ch as u32 {
+            0xFF01..=0xFF5E => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            0x3000 | 0x00A0 => ' ',
+            _ => ch,
+        };
+        if folded.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in folded.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// Deterministic SHA-256 entity ID from `(kind, name_norm)`.
 pub fn deterministic_knowledge_entity_id(kind: KnowledgeEntityKind, name_norm: &str) -> String {
-    crate::db::user::deterministic_knowledge_entity_id(kind, name_norm)
+    let mut hasher = Sha256::new();
+    hasher.update(b"lumi:ke:v1:");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(b":");
+    hasher.update(name_norm.as_bytes());
+    let digest = hasher.finalize();
+    format!("ke_{}", hex::encode(&digest[..16]))
+}
+
+pub fn canonical_edge_endpoints<'a>(
+    relation: KnowledgeRelation,
+    from_id: &'a str,
+    to_id: &'a str,
+) -> (&'a str, &'a str) {
+    if relation.is_symmetric() && from_id > to_id {
+        (to_id, from_id)
+    } else {
+        (from_id, to_id)
+    }
 }
 
 /// Deterministic SHA-256 edge ID from `(relation, from_id, to_id)` (canonicalizing symmetric
@@ -84,7 +142,16 @@ pub fn deterministic_knowledge_edge_id(
     from_id: &str,
     to_id: &str,
 ) -> String {
-    crate::db::user::deterministic_knowledge_edge_id(relation, from_id, to_id)
+    let (cf, ct) = canonical_edge_endpoints(relation, from_id, to_id);
+    let mut hasher = Sha256::new();
+    hasher.update(b"lumi:ked:v1:");
+    hasher.update(relation.as_str().as_bytes());
+    hasher.update(b":");
+    hasher.update(cf.as_bytes());
+    hasher.update(b":");
+    hasher.update(ct.as_bytes());
+    let digest = hasher.finalize();
+    format!("ked_{}", hex::encode(&digest[..16]))
 }
 
 /// Parses `lumi://doc/<document_id>?c=<chapter>&b=<block>&s=<sentence>` citation URIs.

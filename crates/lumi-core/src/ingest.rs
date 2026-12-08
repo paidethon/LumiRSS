@@ -776,9 +776,10 @@ impl IngestionCoordinator {
             let coord = Arc::clone(self);
             let scope = scope_id.to_string();
             let st = Arc::clone(&store);
+            let actor_clone = actor.clone();
             set.spawn(async move {
                 coord
-                    .refresh_one_target(&scope, st, target, actor, is_manual, policy)
+                    .refresh_one_target(&scope, st, target, actor_clone, is_manual, policy)
                     .await
             });
         }
@@ -791,9 +792,10 @@ impl IngestionCoordinator {
                 let coord = Arc::clone(self);
                 let scope = scope_id.to_string();
                 let st = Arc::clone(&store);
+                let actor_clone = actor.clone();
                 set.spawn(async move {
                     coord
-                        .refresh_one_target(&scope, st, next_target, actor, is_manual, policy)
+                        .refresh_one_target(&scope, st, next_target, actor_clone, is_manual, policy)
                         .await
                 });
             }

@@ -1,10 +1,14 @@
+use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State,
+    },
     http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -17,21 +21,24 @@ use tokio::sync::OwnedSemaphorePermit;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use lumi_core::{
-    agent::FencedStoreView,
+    agent::{FencedStoreView, ScopedFencedView},
+    backup,
     capture::list_site_catalog,
     dictionary,
     discovery::DiscoveryOptions,
     e2ee::{can_allow_private_endpoint, SharedPasswordReuseChecker},
     library::import_library_file,
-    mailbox,
+    mailbox, mcp,
     models::{
-        ActivateInviteRequest, AgentAskRequest, AgentCardsRequest, AgentSummaryRequest,
-        ApplyFilterRulesRequest, BlobUploadInitRequest, CommitBatchRequest, ConfigureE2eeRequest,
-        ConfigureImapRequest, CreateInviteRequest, DocumentStreamQuery, EvaluatePluginRequest,
-        EventActor, ExtractDocumentRequest, ExtractKnowledgeRequest, GenerateDailyDigestRequest,
+        ActivateInviteRequest, AddPluginTrustRootRequest, AgentAskRequest, AgentCardsRequest,
+        AgentSummaryRequest, ApplyFilterRulesRequest, BlobUploadInitRequest, CommitBatchRequest,
+        ConfigureE2eeRequest, ConfigureImapRequest, CreateInviteRequest, CreateMcpTokenRequest,
+        DocumentStreamQuery, EvaluatePluginRequest, EventActor, ExtractDocumentRequest,
+        ExtractKnowledgeRequest, FetchPluginRegistryRequest, GenerateDailyDigestRequest,
         GrantPluginCapabilitiesRequest, ImportDictionaryRequest, ImportLibraryFileRequest,
-        InstallPluginRequest, LoginRequest, MergeKnowledgeEntityRequest, OpmlImportRequest,
-        PreviewCaptureRequest, ReadingContextRequest, RefreshSourcesRequest,
+        InstallPluginFromRegistryRequest, InstallPluginPackageRequest, InstallPluginRequest,
+        LoginRequest, MergeKnowledgeEntityRequest, OpmlImportRequest, PreviewCaptureRequest,
+        PutPluginSecretRequest, ReadingContextRequest, RefreshSourcesRequest,
         ReviewVocabCardRequest, RotateE2eePassphraseRequest, RuntimeHabitat, SetupRequest,
         SiteDiscoverRequest, StreamCursor, StreamFilterKind, StreamSortMode,
         SubscribeCaptureRequest, SubscribeSourceRequest, SyncPushRequest, SynthesisExportRequest,
@@ -44,13 +51,14 @@ use lumi_core::{
     plugin, synthesis, vocab, ErrorCode, LumiError, LumiResult,
 };
 
-use crate::tenant::AppState;
+use crate::tenant::{backup_selfcheck_name, AppState};
 
 const SESSION_COOKIE_NAME: &str = "lumi_session";
 const LARGE_PAYLOAD_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const BLOB_AND_BOOK_BODY_LIMIT: usize = 64 * 1024 * 1024;
 const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const BLOB_STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_STREAM_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const LEGACY_SW_CLEANUP_JS: &str = "\
 self.addEventListener('install', () => { self.skipWaiting(); });
@@ -154,6 +162,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/auth/activate", post(activate_handler))
         .route("/auth/register", post(register_handler))
         .route("/auth/me", get(me_handler))
+        .route(
+            "/auth/mcp-tokens",
+            get(list_mcp_tokens_handler).post(create_mcp_token_handler),
+        )
+        .route("/auth/mcp-tokens/{id}", delete(revoke_mcp_token_handler))
+        .route(
+            "/auth/mcp-tokens/revoke-all",
+            post(revoke_all_mcp_tokens_handler),
+        )
+        .route("/mcp/skill", get(mcp_skill_handler))
+        .route(
+            "/mcp",
+            post(mcp_http_handler).layer(DefaultBodyLimit::max(mcp::MAX_MCP_BODY_BYTES)),
+        )
         .route("/admin/users", get(admin_list_users_handler))
         .route(
             "/admin/invites",
@@ -192,6 +214,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/maintenance/rebuild-projections",
             post(rebuild_projections_handler),
+        )
+        .route(
+            "/maintenance/backup-selfcheck",
+            post(backup_selfcheck_handler),
         )
         .route("/blobs/uploads", post(blob_init_upload_handler))
         .route(
@@ -271,8 +297,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/synthesis/export-zip", post(synthesis_export_zip_handler))
         .route(
             "/plugins",
-            get(list_plugins_handler).post(install_plugin_handler),
+            get(list_plugins_handler)
+                .post(install_plugin_handler)
+                .layer(DefaultBodyLimit::max(LARGE_PAYLOAD_BODY_LIMIT)),
         )
+        .route(
+            "/plugins/package",
+            post(install_plugin_package_handler)
+                // A static path takes precedence over /plugins/{id}. Preserve uninstall
+                // for existing plugins named "package" (singular is a valid plugin ID).
+                .delete(uninstall_plugin_named_package_handler)
+                .layer(DefaultBodyLimit::max(LARGE_PAYLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/plugins/trust-roots",
+            get(list_plugin_trust_roots_handler).post(add_plugin_trust_root_handler),
+        )
+        .route(
+            "/plugins/trust-roots/{key_id}",
+            delete(revoke_plugin_trust_root_handler),
+        )
+        .route(
+            "/plugins/registry/fetch",
+            post(fetch_plugin_registry_handler),
+        )
+        .route(
+            "/plugins/registry/install",
+            post(install_plugin_from_registry_handler),
+        )
+        .route("/plugins/{id}/secrets", post(put_plugin_secret_handler))
         .route("/plugins/audit", get(list_plugin_audit_handler))
         .route("/plugins/{id}", delete(uninstall_plugin_handler))
         .route(
@@ -1860,7 +1913,48 @@ async fn synthesis_export_zip_handler(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
-// ==================== M4 Pillar 3: Zero-Privilege Plugin Sandbox ====================
+// ==================== Plugin Sandbox ====================
+
+async fn list_plugin_trust_roots_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    require_user_async(&state, Method::GET, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.list_plugin_trust_roots()).await?,
+    ))
+}
+
+async fn add_plugin_trust_root_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AddPluginTrustRootRequest>,
+) -> ApiResult<impl IntoResponse> {
+    require_admin_async(&state, Method::POST, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.add_plugin_trust_root(&req)).await?,
+    ))
+}
+
+async fn revoke_plugin_trust_root_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    require_admin_async(&state, Method::DELETE, &headers).await?;
+    let revoked = run_blocking(move || {
+        plugin::with_plugin_trust_commit_lock(|| {
+            let revoked = state.control.revoke_plugin_trust_root(&key_id)?;
+            let roots = state.control.list_plugin_trust_roots()?;
+            state
+                .tenants
+                .sweep_revoked_trust_roots_across_tenants(&roots);
+            Ok(revoked)
+        })
+    })
+    .await?;
+    Ok(Json(revoked))
+}
 
 async fn list_plugins_handler(
     State(state): State<Arc<AppState>>,
@@ -1882,12 +1976,106 @@ async fn install_plugin_handler(
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
     let record = run_blocking(move || {
-        let store = state.user_store(&user.id)?;
-        let view = FencedStoreView::new(&store);
-        plugin::install_plugin(&view, &state.ssrf_guard, &req)
+        let tenant = state.tenant(&user.id)?;
+        let view = FencedStoreView::new(&tenant.store);
+        let roots = state.control.list_plugin_trust_roots()?;
+        plugin::install_plugin_with_policy(
+            &view,
+            &tenant.vault,
+            &state.ssrf_guard,
+            RuntimeHabitat::Server,
+            user.role,
+            &roots,
+            &req,
+        )
     })
     .await?;
     Ok(Json(record))
+}
+
+async fn install_plugin_package_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InstallPluginPackageRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let record = run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        let view = FencedStoreView::new(&tenant.store);
+        let roots = state.control.list_plugin_trust_roots()?;
+        plugin::install_plugin_package_with_policy(
+            &view,
+            &tenant.vault,
+            &state.ssrf_guard,
+            RuntimeHabitat::Server,
+            user.role,
+            &roots,
+            &req,
+        )
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn fetch_plugin_registry_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<FetchPluginRegistryRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let st = Arc::clone(&state);
+    let (tenant, roots) =
+        run_blocking(move || Ok((st.tenant(&user.id)?, st.control.list_plugin_trust_roots()?)))
+            .await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let index =
+        plugin::fetch_verified_plugin_registry(&view, &state.ssrf_guard, &roots, &req.registry_url)
+            .await?;
+    Ok(Json(index))
+}
+
+async fn install_plugin_from_registry_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InstallPluginFromRegistryRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    let st = Arc::clone(&state);
+    let (tenant, roots) =
+        run_blocking(move || Ok((st.tenant(&user.id)?, st.control.list_plugin_trust_roots()?)))
+            .await?;
+    let view = FencedStoreView::new(&tenant.store);
+    let reload_state = Arc::clone(&state);
+    let record = plugin::install_plugin_from_registry_with_roots_loader(
+        &view,
+        &tenant.vault,
+        &state.ssrf_guard,
+        &roots,
+        move || reload_state.control.list_plugin_trust_roots(),
+        &req,
+    )
+    .await?;
+    Ok(Json(record))
+}
+
+async fn put_plugin_secret_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    Json(req): Json<PutPluginSecretRequest>,
+) -> ApiResult<Json<bool>> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    run_blocking(move || {
+        let tenant = state.tenant(&user.id)?;
+        plugin::put_plugin_secret(
+            &tenant.vault,
+            &plugin_id,
+            &req.secret_key,
+            &req.secret_value,
+        )
+    })
+    .await?;
+    Ok(Json(true))
 }
 
 async fn uninstall_plugin_handler(
@@ -1897,12 +2085,19 @@ async fn uninstall_plugin_handler(
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
     let deleted = run_blocking(move || {
-        let store = state.user_store(&user.id)?;
-        let view = FencedStoreView::new(&store);
-        plugin::uninstall_plugin(&view, &plugin_id)
+        let tenant = state.tenant(&user.id)?;
+        let view = FencedStoreView::new(&tenant.store);
+        plugin::uninstall_plugin(&view, &tenant.vault, &plugin_id)
     })
     .await?;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn uninstall_plugin_named_package_handler(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    uninstall_plugin_handler(state, headers, Path("package".to_owned())).await
 }
 
 async fn grant_plugin_capabilities_handler(
@@ -1928,17 +2123,20 @@ async fn evaluate_plugin_handler(
     body: Option<Json<EvaluatePluginRequest>>,
 ) -> ApiResult<impl IntoResponse> {
     let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
-    let caller_allows_private = user.role == UserRole::Admin;
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let st = Arc::clone(&state);
-    let tenant = run_blocking(move || st.tenant(&user.id)).await?;
+    let (tenant, roots) =
+        run_blocking(move || Ok((st.tenant(&user.id)?, st.control.list_plugin_trust_roots()?)))
+            .await?;
     let view = FencedStoreView::new(&tenant.store);
-    let resp = plugin::evaluate_plugin(
+    let resp = plugin::evaluate_plugin_with_policy(
         &view,
         &tenant.vault,
         &state.ssrf_guard,
         &state.ai,
-        caller_allows_private,
+        RuntimeHabitat::Server,
+        user.role,
+        &roots,
         &plugin_id,
         &req,
     )
@@ -1969,6 +2167,200 @@ async fn list_plugin_audit_handler(
     })
     .await?;
     Ok(Json(entries))
+}
+
+// ==================== Scoped MCP ====================
+
+async fn list_mcp_tokens_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::GET, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.list_mcp_tokens(&user.id)).await?,
+    ))
+}
+
+async fn create_mcp_token_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateMcpTokenRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.create_mcp_token(&user.id, &req)).await?,
+    ))
+}
+
+async fn revoke_mcp_token_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> ApiResult<Json<bool>> {
+    let (user, _) = require_user_async(&state, Method::DELETE, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.revoke_mcp_token(&user.id, &token_id)).await?,
+    ))
+}
+
+async fn revoke_all_mcp_tokens_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<usize>> {
+    let (user, _) = require_user_async(&state, Method::POST, &headers).await?;
+    Ok(Json(
+        run_blocking(move || state.control.revoke_all_mcp_tokens_for_user(&user.id)).await?,
+    ))
+}
+
+async fn mcp_skill_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        mcp::LUMI_MCP_SKILL_MD,
+    )
+}
+
+async fn mcp_http_handler(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> ApiResult<Response> {
+    let unauthorized = || {
+        LumiError::new(
+            ErrorCode::Unauthorized,
+            "Valid Scoped MCP Bearer PAT required",
+        )
+    };
+    let token = extract_bearer_token(request.headers())
+        .ok_or_else(unauthorized)?
+        .to_owned();
+    let st = Arc::clone(&state);
+    let tok_check = token.clone();
+    let (initial_user, _, initial_token_id) = run_blocking(move || {
+        st.control
+            .authenticate_mcp_token(&tok_check)?
+            .ok_or_else(unauthorized)
+    })
+    .await?;
+    state
+        .tenants
+        .check_mcp_token_rate_limit(&initial_token_id)?;
+
+    // Bound body reading in wall-clock time so slow-loris streams cannot park revoked tokens.
+    let raw_bytes = match tokio::time::timeout(
+        MCP_HTTP_BODY_READ_TIMEOUT,
+        Bytes::from_request(request, &state),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(rejection)) => return Ok(rejection.into_response()),
+        Err(_) => {
+            return Err(HttpError(LumiError::retryable(
+                ErrorCode::FetchFailed,
+                "MCP HTTP request body read timed out",
+            )));
+        }
+    };
+
+    // Open the tenant context and acquire per-tenant + global MCP concurrency permits
+    // BEFORE re-validating the PAT so queue wait time cannot widen the revocation window.
+    let expected_user_id = initial_user.id;
+    let tenant = run_blocking({
+        let st = Arc::clone(&state);
+        let uid = expected_user_id.clone();
+        move || st.tenant(&uid)
+    })
+    .await?;
+    let mcp_permits = state.tenants.acquire_mcp_permits(&tenant).await?;
+
+    // Offload synchronous SQLite-heavy MCP JSON-RPC dispatch onto Tokio's blocking pool.
+    let rt_handle = tokio::runtime::Handle::current();
+    let st = Arc::clone(&state);
+    let rpc_output = tokio::task::spawn_blocking(move || -> LumiResult<Option<String>> {
+        let _mcp_permits = mcp_permits;
+        // Re-validate PAT revocation, expiry, and user role immediately before MCP dispatch.
+        let (user, scope, token_id) = st
+            .control
+            .authenticate_mcp_token(&token)?
+            .ok_or_else(unauthorized)?;
+        if user.id != expected_user_id {
+            return Err(unauthorized());
+        }
+        let authorizer = || -> LumiResult<()> {
+            st.control
+                .authenticate_mcp_token(&token)?
+                .ok_or_else(unauthorized)?;
+            Ok(())
+        };
+        let view = FencedStoreView::new(&tenant.store);
+        let scoped = ScopedFencedView::new(
+            &view,
+            &tenant.vault,
+            &st.ai,
+            scope,
+            user.role == UserRole::Admin,
+            format!("mcp:{token_id}"),
+        )
+        .with_authorizer(&authorizer);
+        let rpc_output = rt_handle.block_on(mcp::handle_mcp_jsonrpc_bytes(&scoped, &raw_bytes));
+        drop(scoped);
+        // Suppress output if the PAT was revoked or expired while tool execution was running.
+        authorizer()?;
+        Ok(rpc_output)
+    })
+    .await
+    .map_err(|e| LumiError::new(ErrorCode::Internal, format!("Blocking task error: {e}")))??;
+
+    Ok(match rpc_output {
+        None => StatusCode::ACCEPTED.into_response(),
+        Some(json) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json,
+        )
+            .into_response(),
+    })
+}
+
+struct CleanupDir(PathBuf);
+
+impl CleanupDir {
+    fn create(path: PathBuf) -> LumiResult<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, path = %self.0.display(), "Could not remove backup self-check directory");
+        }
+    }
+}
+
+async fn backup_selfcheck_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let admin = require_admin_async(&state, Method::POST, &headers).await?;
+    let report = run_blocking(move || {
+        let db_path = state.tenants.tenant_db_path(&admin.id)?;
+        let tenant = state.tenant(&admin.id)?;
+        let root = state.tenants.backups_staging_root()?;
+        let snapshot = CleanupDir::create(root.join(backup_selfcheck_name()))?;
+        backup::create_online_backup(&db_path, &tenant.cas, &snapshot.0)?;
+        backup::verify_backup(&snapshot.0)
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 async fn static_asset_fallback(uri: Uri) -> Response {
@@ -2048,17 +2440,19 @@ async fn require_admin_async(
     Ok(user)
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
 fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
-    if let Some(auth_val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(tok) = auth_val.strip_prefix("Bearer ") {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.to_string(), true));
-            }
-        }
+    if let Some(token) = extract_bearer_token(headers) {
+        return Some((token.to_owned(), true));
     }
 
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
@@ -2077,23 +2471,76 @@ fn verify_csrf_origin(method: &Method, headers: &HeaderMap, is_bearer: bool) -> 
     if is_bearer || matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return Ok(());
     }
-    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    if headers.contains_key(header::ORIGIN) {
+        for origin in headers.get_all(header::ORIGIN) {
+            verify_csrf_host(headers, origin)?;
+        }
         return Ok(());
-    };
-    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    }
+
+    let mut has_same_origin_fetch_site = false;
+    for site in headers.get_all("sec-fetch-site") {
+        match site.to_str() {
+            Ok("same-origin") => has_same_origin_fetch_site = true,
+            Ok("none") => {}
+            _ => {
+                return Err(LumiError::new(
+                    ErrorCode::Forbidden,
+                    "Cross-origin cookie mutation rejected (Sec-Fetch-Site)",
+                ));
+            }
+        }
+    }
+    let mut has_verified_referer = false;
+    for referer in headers.get_all(header::REFERER) {
+        verify_csrf_host(headers, referer)?;
+        has_verified_referer = true;
+    }
+    let mut has_content_type = false;
+    for content_type in headers.get_all(header::CONTENT_TYPE) {
+        has_content_type = true;
+        let media_type = content_type.to_str().ok().and_then(|s| s.split(';').next());
+        let allowed = media_type.is_some_and(|s| {
+            let media_type = s.trim();
+            media_type.eq_ignore_ascii_case("application/json")
+                || media_type.eq_ignore_ascii_case("application/octet-stream")
+        });
+        if !allowed {
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Cookie mutation without Origin requires a non-form Content-Type",
+            ));
+        }
+    }
+    if !has_content_type && !has_same_origin_fetch_site && !has_verified_referer {
         return Err(LumiError::new(
             ErrorCode::Forbidden,
-            "Cross-origin cookie mutation rejected (missing Host)",
+            "Cookie mutation without Origin requires an approved Content-Type or positive same-origin header",
         ));
-    };
+    }
+    Ok(())
+}
 
-    let origin_host = origin_raw
-        .strip_prefix("https://")
-        .or_else(|| origin_raw.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("");
-
-    if !origin_host.eq_ignore_ascii_case(host_raw.trim()) {
+fn verify_csrf_host(headers: &HeaderMap, source: &HeaderValue) -> LumiResult<()> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            LumiError::new(
+                ErrorCode::Forbidden,
+                "Cross-origin cookie mutation rejected (missing Host)",
+            )
+        })?;
+    let uri = source.to_str().ok().and_then(|s| s.parse::<Uri>().ok());
+    let is_same_host = uri.as_ref().is_some_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri
+                .authority()
+                .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(host))
+    });
+    if !is_same_host {
         return Err(LumiError::new(
             ErrorCode::Forbidden,
             "Cross-origin cookie mutation rejected",
@@ -2112,4 +2559,89 @@ fn with_session_cookie(auth: lumi_core::models::AuthSuccessResponse) -> Response
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_mutations_without_origin_check_fetch_site_referer_and_content_type() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("Example.com:8443"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        for site in ["cross-site", "same-site"] {
+            headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+            assert_eq!(
+                verify_csrf_origin(&Method::POST, &headers, false)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Forbidden
+            );
+        }
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://example.com:8443/reader"),
+        );
+        assert!(verify_csrf_origin(&Method::POST, &headers, false).is_ok());
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://example.com/reader"),
+        );
+        assert_eq!(
+            verify_csrf_origin(&Method::POST, &headers, false)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Forbidden
+        );
+        headers.remove(header::REFERER);
+        for media_type in [
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=form-test",
+            "Text/Plain; charset=UTF-8",
+        ] {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
+            assert_eq!(
+                verify_csrf_origin(&Method::POST, &headers, false)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Forbidden
+            );
+        }
+        headers.remove(header::CONTENT_TYPE);
+        headers.remove("sec-fetch-site");
+        assert_eq!(
+            verify_csrf_origin(&Method::POST, &headers, false)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Forbidden
+        );
+        // Bodyless DELETE with positive Sec-Fetch-Site: same-origin signal is permitted.
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(verify_csrf_origin(&Method::DELETE, &headers, false).is_ok());
+        assert!(verify_csrf_origin(&Method::POST, &headers, true).is_ok());
+        assert!(verify_csrf_origin(&Method::GET, &headers, false).is_ok());
+    }
+
+    #[test]
+    fn cookie_mutations_with_origin_require_matching_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("example.com"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://EXAMPLE.com"),
+        );
+        assert!(verify_csrf_origin(&Method::POST, &headers, false).is_ok());
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(
+            verify_csrf_origin(&Method::POST, &headers, false)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Forbidden
+        );
+    }
 }

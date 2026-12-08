@@ -4,28 +4,26 @@
 //! capability evaluation records an immutable audit row via
 //! `view.append_plugin_audit(...)` before returning `Ok` or `Err`.
 
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::{
-    dns::{Addrs, Name, Resolve, Resolving},
-    redirect::Policy,
-    Client,
-};
-use sha2::{Digest, Sha256};
+use reqwest::{redirect::Policy, Client};
 
+use crate::agent::citation::extract_inline_citations;
 use crate::agent::{
     AiProviderService, FencedContextBundle, FencedHighlightItem, FencedStoreView, FencedVocabItem,
 };
-use crate::db::now_ms;
 use crate::error::{ErrorCode, LumiError, LumiResult};
 use crate::models::{
-    AgentProposal, AgentProposalKind, Capability, ContextPurpose, EvaluatePluginRequest,
-    EvaluatePluginResponse, PluginAuditDecision, PluginContribution, PluginRecord, PluginRuntime,
-    ReadingContextRequest, ScanScope,
+    now_ms, AgentProposal, AgentProposalKind, AgentProposalState, AgentProposerKind,
+    AiProviderKind, Capability, CitationAnchor, CitationState, CitedStatement, ContextPurpose,
+    EvaluatePluginRequest, EvaluatePluginResponse, PluginAuditDecision, PluginContribution,
+    PluginRecord, PluginRuntime, PluginTrustRoot, ProposedDomainCommand, ReadingContextRequest,
+    RuntimeHabitat, ScanScope, SynthesisNoteKind, UserRole,
 };
-use crate::net::{normalize_host_str, AllowlistPolicy, SsrfGuard};
+use crate::net::{normalize_host_str, AllowlistPolicy, SsrfGuard, SsrfSafeDnsResolver};
 use crate::plugin::declarative::{
     inspect_template_requirements, render_template, sanitize_plain_text, TemplateContext,
 };
@@ -35,7 +33,12 @@ use crate::plugin::manifest::{
     validate_secret_key,
 };
 use crate::secrets::SecretVault;
+use crate::synthesis::extract::validate_and_compile_proposed_command;
 
+use super::{signing::sha256_hex, wasm_host, PLUGIN_MUTATIONS};
+
+const SPOILER_WINDOW_MS: i64 = 600_000;
+const SPOILER_STRIKE_LIMIT: u32 = 3;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const PLUGIN_FETCH_MAX_BYTES: usize = 256 * 1024;
 const PLUGIN_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,42 +46,34 @@ const PLUGIN_FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const PLUGIN_VOCAB_LIMIT: usize = 100;
 const PLUGIN_LLM_SYSTEM_INSTRUCTION: &str = "You are a spoiler-safe LumiRSS plugin assistant. Answer strictly from the provided fenced <source> excerpts. Never speculate about or reveal unread chapters or future plot events.";
 
-/// Public-only DNS resolver enforcing `SsrfGuard::ensure_public_ip` on every
-/// resolved A/AAAA record unconditionally (operator allow-list is never honored
-/// for plugin egress).
-struct SsrfSafeDnsResolver;
+#[derive(Default)]
+pub(super) struct TaintedContext {
+    pub(super) tainted: bool,
+    pub(super) tainted_requires_all_scope: bool,
+    pub(super) tainted_doc_ids: BTreeSet<String>,
+}
 
-impl Resolve for SsrfSafeDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-
-            if resolved.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("Host '{host}' resolved to zero addresses"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            for addr in &resolved {
-                if let Err(ssrf_err) = SsrfGuard::ensure_public_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        ssrf_err.to_string(),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-
-            let iter: Addrs = Box::new(resolved.into_iter());
-            Ok(iter)
-        })
+impl TaintedContext {
+    fn egress_scopes(&self) -> impl Iterator<Item = Option<&str>> {
+        let needs_all = self.tainted_requires_all_scope || self.tainted_doc_ids.is_empty();
+        needs_all
+            .then_some(None)
+            .into_iter()
+            .chain(self.tainted_doc_ids.iter().map(|id| Some(id.as_str())))
     }
+}
+
+struct LlmInvocation<'a> {
+    provider_ids: &'a [String],
+    max_tokens_per_call: u32,
+    max_calls_per_day: u32,
+    document_id: Option<&'a str>,
+    prompt: LlmPrompt<'a>,
+}
+
+enum LlmPrompt<'a> {
+    Contribution(Option<&'a PluginContribution>),
+    Custom(&'a str, &'a TaintedContext),
 }
 
 /// Capability-gated broker binding a single enabled plugin record to a
@@ -87,15 +82,23 @@ pub struct CapabilityBroker<'a, 'store> {
     view: &'a FencedStoreView<'store>,
     record: &'a PluginRecord,
     active_grants: Vec<Capability>,
+    spoiler_denial_recorded: AtomicBool,
 }
 
 impl<'a, 'store> CapabilityBroker<'a, 'store> {
     pub fn new(view: &'a FencedStoreView<'store>, record: &'a PluginRecord) -> LumiResult<Self> {
         let active_grants = view.load_plugin_active_grants(&record.plugin_id, now_ms())?;
+        if active_grants != record.granted_capabilities {
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Plugin grants changed before evaluation",
+            ));
+        }
         Ok(Self {
             view,
             record,
             active_grants,
+            spoiler_denial_recorded: AtomicBool::new(false),
         })
     }
 
@@ -103,7 +106,66 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         &self.active_grants
     }
 
-    fn audit_deny(
+    pub(super) fn record(&self) -> &PluginRecord {
+        self.record
+    }
+
+    pub(super) fn ensure_current(&self) -> LumiResult<()> {
+        let current = self.view.get_plugin_record(&self.record.plugin_id)?;
+        if current.is_some_and(|current| {
+            current.enabled
+                && current.manifest_sha256 == self.record.manifest_sha256
+                && current.publisher_key_id == self.record.publisher_key_id
+                && current.publisher_pubkey_fingerprint == self.record.publisher_pubkey_fingerprint
+                && current.granted_capabilities == self.active_grants
+        }) {
+            return Ok(());
+        }
+        self.audit_deny("evaluate", "plugin_policy_changed", None)?;
+        Err(LumiError::new(
+            ErrorCode::Forbidden,
+            "Plugin installation or grants changed during evaluation",
+        ))
+    }
+
+    pub(super) fn load_wasm_bytecode(&self) -> LumiResult<Vec<u8>> {
+        self.view
+            .get_plugin_wasm_bytecode(&self.record.plugin_id)?
+            .ok_or_else(|| {
+                LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Installed plugin bytecode is missing",
+                )
+            })
+    }
+
+    pub(super) fn audit_spoiler(&self, capability: &str, digest: Option<&str>) -> LumiResult<()> {
+        let _mutation = PLUGIN_MUTATIONS.lock();
+        if self.spoiler_denial_recorded.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // An overlapping invocation may have already tripped the breaker and disabled the plugin.
+        // Do not disclose another fence result after the denial budget has run out.
+        if self
+            .view
+            .get_plugin_record(&self.record.plugin_id)?
+            .is_none_or(|current| !current.enabled)
+        {
+            return Err(spoiler_breaker_error());
+        }
+        self.audit_deny(capability, "spoiler_fence_violation", digest)?;
+        self.spoiler_denial_recorded.store(true, Ordering::Relaxed);
+        if self.view.record_plugin_spoiler_strike(
+            &self.record.plugin_id,
+            SPOILER_WINDOW_MS,
+            SPOILER_STRIKE_LIMIT,
+        )? {
+            self.audit_deny(capability, "spoiler_circuit_breaker_tripped", None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn audit_deny(
         &self,
         capability: &str,
         reason: &str,
@@ -119,7 +181,7 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         Ok(())
     }
 
-    fn audit_allow(
+    pub(super) fn audit_allow(
         &self,
         capability: &str,
         reason: &str,
@@ -178,6 +240,18 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
     ) -> LumiResult<FencedContextBundle> {
         let required = Capability::ReadFencedContext { max_spans };
         self.check_declared_and_granted(&required)?;
+        let bundle = self.assemble_bundle(document_id, max_spans, query)?;
+        let digest = sha256_hex(bundle.prompt_text().as_bytes());
+        self.audit_allow("read_fenced_context", "granted", Some(&digest))?;
+        Ok(bundle)
+    }
+
+    fn assemble_bundle(
+        &self,
+        document_id: &str,
+        max_spans: u16,
+        query: Option<&str>,
+    ) -> LumiResult<FencedContextBundle> {
         let req = ReadingContextRequest {
             document_id: document_id.to_string(),
             purpose: ContextPurpose::PluginContribution,
@@ -187,10 +261,105 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             include_footnotes: false,
             max_cursor: None,
         };
-        let bundle = self.view.assemble_reading_context(&req)?;
-        let digest = sha256_hex(bundle.prompt_text().as_bytes());
-        self.audit_allow("read_fenced_context", "granted", Some(&digest))?;
-        Ok(bundle)
+        self.view.assemble_reading_context(&req)
+    }
+
+    /// An anchor-only bundle for host-side scans. This bypasses no guest read grant:
+    /// neither its spans nor its prompt are exposed to the guest.
+    pub(super) fn output_bundle_for(&self, document_id: &str) -> LumiResult<FencedContextBundle> {
+        self.assemble_bundle(document_id, 0, None)
+    }
+
+    pub(super) fn scan_output<'b>(
+        &self,
+        output: &str,
+        bundles: impl IntoIterator<Item = &'b FencedContextBundle>,
+    ) -> LumiResult<ScanScope> {
+        let mut scope = ScanScope::Full;
+        for bundle in bundles {
+            let guard = self.view.build_output_fence_guard(bundle.anchor(), None)?;
+            let scan = guard.scan(output);
+            if !scan.clean {
+                return Err(LumiError::new(
+                    ErrorCode::SpoilerFenceViolation,
+                    "Plugin output blocked by the spoiler fence",
+                ));
+            }
+            if scan.scope == ScanScope::Partial {
+                scope = ScanScope::Partial;
+            }
+        }
+        Ok(scope)
+    }
+
+    pub(super) fn verify_rendered_citations(
+        &self,
+        output: &str,
+        citations: &[CitationAnchor],
+        bundles: &[FencedContextBundle],
+    ) -> LumiResult<()> {
+        let asserted: BTreeSet<_> = citations
+            .iter()
+            .map(|anchor| {
+                (
+                    anchor.document_id.as_str(),
+                    anchor.chapter_index,
+                    anchor.block_index,
+                    anchor.sentence_index,
+                )
+            })
+            .collect();
+        if extract_inline_citations(output)
+            .into_iter()
+            .any(|(id, chapter, block, sentence)| {
+                !asserted.contains(&(id.as_str(), chapter, block, sentence))
+            })
+        {
+            return Err(citation_violation());
+        }
+        self.verify_output_citations(citations, bundles)
+    }
+
+    fn verify_output_citations(
+        &self,
+        citations: &[CitationAnchor],
+        bundles: &[FencedContextBundle],
+    ) -> LumiResult<()> {
+        let mut by_doc: BTreeMap<&str, Vec<CitationAnchor>> = BTreeMap::new();
+        for citation in citations {
+            by_doc
+                .entry(&citation.document_id)
+                .or_default()
+                .push(citation.clone());
+        }
+        for (doc_id, anchors) in by_doc {
+            let mut matched = false;
+            for bundle in bundles
+                .iter()
+                .filter(|bundle| bundle.anchor().document_id() == doc_id)
+            {
+                matched = true;
+                let mut statements = vec![CitedStatement {
+                    text: String::new(),
+                    anchors: anchors.clone(),
+                    state: CitationState::Unresolvable,
+                }];
+                self.view
+                    .verify_citations(bundle.anchor(), false, &mut statements)?;
+                if !statements.first().is_some_and(|statement| {
+                    matches!(
+                        statement.state,
+                        CitationState::Verified | CitationState::Drifted
+                    )
+                }) {
+                    return Err(citation_violation());
+                }
+            }
+            if !matched {
+                return Err(citation_violation());
+            }
+        }
+        Ok(())
     }
 
     pub fn read_highlights(&self, document_id: &str) -> LumiResult<Vec<FencedHighlightItem>> {
@@ -209,20 +378,90 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         Ok(items)
     }
 
-    pub fn save_agent_proposal(
+    pub(super) fn save_typed_proposal(
         &self,
-        kind: AgentProposalKind,
-        payload_json: &str,
-        fence_fingerprint: &str,
-        scan_scope: ScanScope,
+        command: &ProposedDomainCommand,
+        document_id: Option<&str>,
+        touched: &[FencedContextBundle],
     ) -> LumiResult<AgentProposal> {
         self.check_declared_and_granted(&Capability::SaveAgentProposal)?;
-        let proposal =
-            self.view
-                .insert_agent_proposal(kind, payload_json, fence_fingerprint, scan_scope)?;
+        let (kind, command_doc, citations) = proposal_scope(command);
+        let mut bundles = touched.to_vec();
+        let referenced_docs: BTreeSet<_> = command_doc
+            .into_iter()
+            .chain(document_id)
+            .chain(
+                citations
+                    .iter()
+                    .map(|citation| citation.document_id.as_str()),
+            )
+            .collect();
+        for doc in referenced_docs {
+            if !bundles
+                .iter()
+                .any(|bundle| bundle.anchor().document_id() == doc)
+            {
+                bundles.push(self.output_bundle_for(doc)?);
+            }
+        }
+        let primary_doc = command_doc
+            .or(document_id)
+            .or_else(|| citations.first().map(|c| c.document_id.as_str()));
+        let primary_bundle = match primary_doc {
+            Some(doc) => bundles
+                .iter()
+                .find(|bundle| bundle.anchor().document_id() == doc),
+            None => bundles.first(),
+        };
+        let fingerprint =
+            primary_bundle.map_or("plugin:no-document", |bundle| bundle.anchor().fingerprint());
+        let proposer_id = format!("plugin:{}", self.record.plugin_id);
+        let validated = validate_and_compile_proposed_command(
+            self.view,
+            kind,
+            command,
+            fingerprint,
+            &proposer_id,
+        )?;
+        let value = serde_json::to_value(&validated)?;
+        let mut text = String::new();
+        collect_proposal_strings(&value, &mut text);
+        let scan_scope = self.scan_output(&text, &bundles)?;
+        self.verify_output_citations(proposal_scope(&validated).2, &bundles)?;
+        let payload_json = serde_json::to_string(&validated)?;
+        let _mutation = PLUGIN_MUTATIONS.lock();
+        self.ensure_current()?;
+        let proposal = self.view.insert_attributed_agent_proposal(
+            kind,
+            &payload_json,
+            fingerprint,
+            scan_scope,
+            AgentProposalState::NeedsConfirmation,
+            AgentProposerKind::Plugin,
+            &proposer_id,
+        )?;
         let digest = sha256_hex(payload_json.as_bytes());
         self.audit_allow("save_agent_proposal", "granted", Some(&digest))?;
         Ok(proposal)
+    }
+
+    pub(super) fn emit_export(
+        &self,
+        raw: &str,
+        bundles: &[FencedContextBundle],
+    ) -> LumiResult<String> {
+        self.check_declared_and_granted(&Capability::EmitExport)?;
+        self.scan_output(raw, bundles)?;
+        let output = sanitize_plain_text(raw);
+        if output != raw {
+            self.scan_output(&output, bundles)?;
+        }
+        self.audit_allow(
+            "emit_export",
+            "granted",
+            Some(&sha256_hex(output.as_bytes())),
+        )?;
+        Ok(output)
     }
 
     pub fn get_secret(&self, vault: &SecretVault, secret_key: &str) -> LumiResult<Option<String>> {
@@ -237,6 +476,8 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             secret_key: secret_key.to_string(),
         };
         self.check_declared_and_granted(&required)?;
+        let _mutation = PLUGIN_MUTATIONS.lock();
+        self.ensure_current()?;
         let scoped_key = plugin_vault_key(&self.record.plugin_id, secret_key)?;
         let value = vault.get(&scoped_key)?;
         let key_digest = sha256_hex(scoped_key.as_bytes());
@@ -249,6 +490,17 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         ssrf_guard: &SsrfGuard,
         raw_url: &str,
     ) -> LumiResult<Vec<u8>> {
+        self.network_fetch_allowlisted(ssrf_guard, raw_url, &TaintedContext::default())
+            .await
+    }
+
+    pub(super) async fn network_fetch_allowlisted(
+        &self,
+        ssrf_guard: &SsrfGuard,
+        raw_url: &str,
+        taint: &TaintedContext,
+    ) -> LumiResult<Vec<u8>> {
+        self.ensure_current()?;
         let checked = match ssrf_guard
             .validate_url_syntax_with_policy(raw_url, AllowlistPolicy::PublicOnly)
         {
@@ -273,7 +525,8 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             ));
         }
 
-        let normalized_host = match validate_allowlisted_host(&checked.host, ssrf_guard) {
+        let host = checked.url.host_str().unwrap_or(&checked.host);
+        let normalized_host = match validate_allowlisted_host(host, ssrf_guard) {
             Ok(host) => host,
             Err(err) => {
                 self.audit_deny("network_fetch_allowlisted", "host_policy_blocked", None)?;
@@ -285,13 +538,14 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             hosts: vec![normalized_host],
         };
         self.check_declared_and_granted(&required)?;
+        self.check_network_egress(taint, checked.url.as_str())?;
 
         let client = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(PLUGIN_FETCH_CONNECT_TIMEOUT)
             .timeout(PLUGIN_FETCH_TOTAL_TIMEOUT)
-            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::public_only()))
             .build()
             .map_err(|err| {
                 LumiError::new(
@@ -303,11 +557,7 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         let mut resp = match client.get(checked.url.as_str()).send().await {
             Ok(r) => r,
             Err(err) => {
-                let msg = err.to_string();
-                let is_ssrf = msg.contains("Blocked private/reserved")
-                    || msg.contains("PermissionDenied")
-                    || msg.contains("permission denied");
-                if is_ssrf {
+                if super::registry::blocked_dns_error(&err) {
                     self.audit_deny("network_fetch_allowlisted", "ssrf_dns_blocked", None)?;
                     return Err(LumiError::new(
                         ErrorCode::SsrfBlocked,
@@ -317,7 +567,7 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
                 self.audit_deny("network_fetch_allowlisted", "fetch_failed", None)?;
                 return Err(LumiError::retryable(
                     ErrorCode::FetchFailed,
-                    format!("Plugin network fetch failed: {err}"),
+                    "Plugin network fetch failed",
                 ));
             }
         };
@@ -330,12 +580,20 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             ));
         }
 
+        if !resp.status().is_success() {
+            self.audit_deny("network_fetch_allowlisted", "http_status_error", None)?;
+            return Err(LumiError::retryable(
+                ErrorCode::FetchFailed,
+                "Plugin network request failed",
+            ));
+        }
+
         let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        while let Some(chunk) = resp.chunk().await.map_err(|_| {
             let _ = self.audit_deny("network_fetch_allowlisted", "body_read_failed", None);
             LumiError::retryable(
                 ErrorCode::FetchFailed,
-                format!("Failed reading plugin network response: {err}"),
+                "Failed reading plugin network response",
             )
         })? {
             if body.len().saturating_add(chunk.len()) > PLUGIN_FETCH_MAX_BYTES {
@@ -355,6 +613,66 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         Ok(body)
     }
 
+    fn check_network_egress(&self, taint: &TaintedContext, url: &str) -> LumiResult<()> {
+        let has_co_granted_read_cap = self.record.granted_capabilities.iter().any(|cap| {
+            matches!(
+                cap,
+                Capability::ReadFencedContext { .. }
+                    | Capability::ReadAnnotations
+                    | Capability::ReadVocabCards
+                    | Capability::LlmInvoke { .. }
+                    | Capability::EmitExport
+                    | Capability::SaveAgentProposal
+            )
+        });
+        if !taint.tainted && !has_co_granted_read_cap {
+            return Ok(());
+        }
+        let provider_id = format!("plugin:{}", self.record.plugin_id);
+        let grants = taint
+            .egress_scopes()
+            .map(|doc_id| {
+                Ok((
+                    doc_id,
+                    self.view.check_egress_allowed(&provider_id, doc_id, true)?,
+                ))
+            })
+            .collect::<LumiResult<Vec<_>>>()?;
+        let allowed = grants.iter().all(|(_, grant)| grant.is_some());
+        let digest = sha256_hex(url.as_bytes());
+        for (doc_id, grant_id) in grants {
+            self.view.record_ai_egress_log(
+                &provider_id,
+                doc_id,
+                None,
+                "plugin-network",
+                grant_id.as_deref(),
+                0,
+                url.chars().count(),
+                &digest,
+                0,
+                "skipped",
+                if allowed {
+                    "granted"
+                } else {
+                    "tainted_egress_blocked"
+                },
+            )?;
+        }
+        if !allowed {
+            self.audit_deny(
+                "network_fetch_allowlisted",
+                "tainted_egress_blocked",
+                Some(&digest),
+            )?;
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Plugin network fetch requires separate fenced body egress grants",
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_llm(
         &self,
@@ -367,6 +685,88 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         document_id: Option<&str>,
         contribution: Option<&PluginContribution>,
     ) -> LumiResult<(String, FencedContextBundle)> {
+        let result = self
+            .invoke_llm_inner(
+                vault,
+                ai,
+                caller_allows_private,
+                LlmInvocation {
+                    provider_ids,
+                    max_tokens_per_call,
+                    max_calls_per_day,
+                    document_id,
+                    prompt: LlmPrompt::Contribution(contribution),
+                },
+            )
+            .await;
+        if matches!(&result, Err(err) if err.code() == ErrorCode::SpoilerFenceViolation) {
+            self.audit_spoiler("llm_invoke", None)?;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn invoke_llm_custom_prompt(
+        &self,
+        vault: &SecretVault,
+        ai: &AiProviderService,
+        caller_allows_private: bool,
+        provider_id: &str,
+        document_id: Option<&str>,
+        prompt: &str,
+        taint: &TaintedContext,
+    ) -> LumiResult<(String, FencedContextBundle)> {
+        let limits = self
+            .active_grants
+            .iter()
+            .filter_map(|cap| match cap {
+                Capability::LlmInvoke {
+                    provider_ids,
+                    max_tokens_per_call,
+                    max_calls_per_day,
+                } if provider_ids.iter().any(|id| id == provider_id) => {
+                    Some((*max_calls_per_day, *max_tokens_per_call))
+                }
+                _ => None,
+            })
+            .max();
+        let Some((max_calls_per_day, max_tokens_per_call)) = limits else {
+            self.audit_deny("llm_invoke", "capability_not_granted", None)?;
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Plugin has no active LLM grant for this provider",
+            ));
+        };
+        self.invoke_llm_inner(
+            vault,
+            ai,
+            caller_allows_private,
+            LlmInvocation {
+                provider_ids: &[provider_id.to_owned()],
+                max_tokens_per_call,
+                max_calls_per_day,
+                document_id,
+                prompt: LlmPrompt::Custom(prompt, taint),
+            },
+        )
+        .await
+    }
+
+    async fn invoke_llm_inner(
+        &self,
+        vault: &SecretVault,
+        ai: &AiProviderService,
+        caller_allows_private: bool,
+        invocation: LlmInvocation<'_>,
+    ) -> LumiResult<(String, FencedContextBundle)> {
+        self.ensure_current()?;
+        let LlmInvocation {
+            provider_ids,
+            max_tokens_per_call,
+            max_calls_per_day,
+            document_id,
+            prompt,
+        } = invocation;
         let required = Capability::LlmInvoke {
             provider_ids: provider_ids.to_vec(),
             max_tokens_per_call,
@@ -388,23 +788,6 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             )
         })?;
 
-        let since_ms = now_ms().saturating_sub(DAY_MS);
-        let used_today = self.view.count_plugin_capability_calls_since(
-            &self.record.plugin_id,
-            "llm_invoke",
-            since_ms,
-        )?;
-        if used_today >= daily_limit {
-            self.audit_deny("llm_invoke", "daily_quota_exceeded", None)?;
-            return Err(LumiError::new(
-                ErrorCode::QuotaExceeded,
-                format!(
-                    "Plugin '{}' exceeded daily llm_invoke quota ({daily_limit})",
-                    self.record.plugin_id
-                ),
-            ));
-        }
-
         let doc_id = match document_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => id,
             None => {
@@ -416,7 +799,19 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             }
         };
 
-        let provider_id = provider_ids[0].trim();
+        let provider_id = provider_ids.first().map(String::as_str).ok_or_else(|| {
+            LumiError::new(
+                ErrorCode::Forbidden,
+                "Plugin LLM invocation requires a granted provider",
+            )
+        })?;
+        if provider_id.trim() != provider_id {
+            self.audit_deny("llm_invoke", "invalid_provider_id", None)?;
+            return Err(LumiError::new(
+                ErrorCode::ValidationFailed,
+                "Invalid plugin LLM provider id",
+            ));
+        }
         let Some(provider) = self.view.get_ai_provider(vault, provider_id)? else {
             self.audit_deny("llm_invoke", "provider_not_found", None)?;
             return Err(LumiError::new(
@@ -432,43 +827,114 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             ));
         }
 
-        if provider.kind.requires_egress_grant()
-            && self
-                .view
+        let is_public_literal = provider
+            .endpoint_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|u| {
+                u.host_str()
+                    .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            })
+            .is_some_and(|ip| !crate::net::is_strictly_local_or_private_ip(ip));
+        let requires_grant = provider.kind.requires_egress_grant()
+            || (provider.kind == AiProviderKind::Ollama
+                && (!provider.allow_private_endpoint
+                    || !caller_allows_private
+                    || is_public_literal));
+        let doc_grant = if provider.kind == AiProviderKind::LocalDeterministic {
+            None
+        } else {
+            self.view
                 .check_egress_allowed(provider_id, Some(doc_id), true)?
-                .is_none()
-        {
+        };
+        let mut all_scopes_have_body_grant = doc_grant.is_some();
+        // A custom prompt can contain previously returned reads or fence decisions from other
+        // scopes; evaluate every tainted scope unconditionally (even when doc_grant is None) so
+        // private-enabled Ollama stays locked to NonPublicOnly unless all scopes have body grants.
+        if provider.kind != AiProviderKind::LocalDeterministic {
+            if let LlmPrompt::Custom(_, taint) = &prompt {
+                let has_co_granted_read_cap = self.record.granted_capabilities.iter().any(|cap| {
+                    matches!(
+                        cap,
+                        Capability::ReadFencedContext { .. }
+                            | Capability::ReadAnnotations
+                            | Capability::ReadVocabCards
+                            | Capability::EmitExport
+                            | Capability::SaveAgentProposal
+                    )
+                });
+                if taint.tainted || has_co_granted_read_cap {
+                    for scope in taint.egress_scopes() {
+                        if self
+                            .view
+                            .check_egress_allowed(provider_id, scope, true)?
+                            .is_none()
+                        {
+                            all_scopes_have_body_grant = false;
+                        }
+                    }
+                }
+            }
+        }
+        if requires_grant && !all_scopes_have_body_grant {
             self.audit_deny("llm_invoke", "egress_grant_required", None)?;
-            return Err(LumiError::new(
-                ErrorCode::Forbidden,
-                format!("Cloud AI egress grant is required for provider '{provider_id}'"),
-            ));
+            let message = if doc_grant.is_none() {
+                format!("AI body egress grant is required for provider '{provider_id}'")
+            } else {
+                "AI body egress is not granted for all plugin read scopes".to_owned()
+            };
+            return Err(LumiError::new(ErrorCode::Forbidden, message));
         }
 
-        let requested_spans = contribution_max_spans(contribution)
-            .or_else(|| max_granted_context_spans(&self.active_grants))
-            .unwrap_or(1);
-        let bundle = self.read_fenced_context(doc_id, requested_spans, None)?;
-
-        let prompt_raw = match contribution {
-            Some(
-                PluginContribution::ReaderPanel { template_body, .. }
-                | PluginContribution::AgentPromptTool { template_body, .. }
-                | PluginContribution::NoteSection { template_body, .. },
-            ) => render_template_with_broker(self, template_body, Some(doc_id), Some(&bundle))?,
-            _ => format!(
-                "Summarize the {} fenced spans from '{}' strictly within the visible cursor.",
-                bundle.spans().len(),
-                sanitize_plain_text(bundle.document_title())
-            ),
+        let granted_spans = max_granted_context_spans(&self.active_grants).unwrap_or(1);
+        let (bundle, prompt_raw) = match prompt {
+            LlmPrompt::Contribution(contribution) => {
+                let spans = contribution_max_spans(contribution).unwrap_or(granted_spans);
+                let bundle = self.read_fenced_context(doc_id, spans, None)?;
+                let text = match contribution {
+                    Some(
+                        PluginContribution::ReaderPanel { template_body, .. }
+                        | PluginContribution::AgentPromptTool { template_body, .. }
+                        | PluginContribution::NoteSection { template_body, .. },
+                    ) => render_template_with_broker(self, template_body, Some(doc_id), Some(&bundle))?,
+                    _ => format!(
+                        "Summarize the {} fenced spans from '{}' strictly within the visible cursor.",
+                        bundle.spans().len(),
+                        sanitize_plain_text(bundle.document_title())
+                    ),
+                };
+                (bundle, text)
+            }
+            LlmPrompt::Custom(text, _) => {
+                // The LLM grant authorizes context assembly for this call. The
+                // bundle itself is not released to the guest without a read grant.
+                (
+                    self.assemble_bundle(doc_id, granted_spans, None)?,
+                    text.to_owned(),
+                )
+            }
         };
         let char_cap = usize::try_from(max_tokens_per_call.saturating_mul(4))
             .unwrap_or(16_384)
             .clamp(64, 32_768);
         let user_prompt = truncate_chars(&prompt_raw, char_cap);
 
+        if !self
+            .view
+            .reserve_plugin_daily_llm_quota(&self.record.plugin_id, daily_limit, DAY_MS)?
+        {
+            self.audit_deny("llm_invoke", "daily_quota_exceeded", None)?;
+            return Err(LumiError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "Plugin '{}' exceeded daily llm_invoke quota ({daily_limit})",
+                    self.record.plugin_id
+                ),
+            ));
+        }
+
         let model_output = match ai
-            .complete_fenced(
+            .complete_fenced_with_egress_policy(
                 self.view,
                 vault,
                 caller_allows_private,
@@ -477,14 +943,23 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
                 PLUGIN_LLM_SYSTEM_INSTRUCTION,
                 user_prompt,
                 None,
+                None,
+                true,
+                all_scopes_have_body_grant,
             )
             .await
         {
             Ok(text) => text,
+            Err(err) if err.code() == ErrorCode::SpoilerFenceViolation => return Err(err),
             Err(err) => {
                 let reason = match err.code() {
-                    ErrorCode::SpoilerFenceViolation => "spoiler_fence_violation",
                     ErrorCode::SsrfBlocked => "ssrf_blocked",
+                    ErrorCode::Forbidden
+                        if provider.kind == AiProviderKind::Ollama
+                            && !all_scopes_have_body_grant =>
+                    {
+                        "egress_grant_required"
+                    }
                     ErrorCode::Forbidden => "provider_forbidden",
                     _ => "provider_error",
                 };
@@ -493,17 +968,12 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
             }
         };
 
-        let guard = self
-            .view
-            .build_output_fence_guard(bundle.anchor(), Some(user_prompt))?;
-        let scan = guard.scan(&model_output);
+        let guard = self.view.build_output_fence_guard(bundle.anchor(), None)?;
+        let output = sanitize_plain_text(&model_output);
         let output_digest = sha256_hex(model_output.as_bytes());
-        if !scan.clean {
-            self.audit_deny(
-                "llm_invoke",
-                "spoiler_fence_violation",
-                Some(&output_digest),
-            )?;
+        if !guard.scan(&model_output).clean
+            || (output != model_output && !guard.scan(&output).clean)
+        {
             return Err(LumiError::new(
                 ErrorCode::SpoilerFenceViolation,
                 "Plugin LLM response blocked by spoiler fence guard",
@@ -511,7 +981,7 @@ impl<'a, 'store> CapabilityBroker<'a, 'store> {
         }
 
         self.audit_allow("llm_invoke", "granted", Some(&output_digest))?;
-        Ok((sanitize_plain_text(&model_output), bundle))
+        Ok((output, bundle))
     }
 }
 
@@ -525,21 +995,152 @@ pub async fn evaluate_plugin(
     plugin_id: &str,
     req: &EvaluatePluginRequest,
 ) -> LumiResult<EvaluatePluginResponse> {
+    let roots = view.list_local_plugin_trust_roots()?;
+    evaluate_plugin_inner(
+        view,
+        vault,
+        ssrf_guard,
+        ai,
+        caller_allows_private,
+        true,
+        &roots,
+        plugin_id,
+        req,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_plugin_with_policy(
+    view: &FencedStoreView<'_>,
+    vault: &SecretVault,
+    ssrf_guard: &SsrfGuard,
+    ai: &AiProviderService,
+    habitat: RuntimeHabitat,
+    role: UserRole,
+    trusted_roots: &[PluginTrustRoot],
+    plugin_id: &str,
+    req: &EvaluatePluginRequest,
+) -> LumiResult<EvaluatePluginResponse> {
+    let local_or_admin = habitat == RuntimeHabitat::DesktopLocal || role == UserRole::Admin;
+    evaluate_plugin_inner(
+        view,
+        vault,
+        ssrf_guard,
+        ai,
+        local_or_admin,
+        local_or_admin,
+        trusted_roots,
+        plugin_id,
+        req,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_plugin_inner(
+    view: &FencedStoreView<'_>,
+    vault: &SecretVault,
+    ssrf_guard: &SsrfGuard,
+    ai: &AiProviderService,
+    caller_allows_private: bool,
+    allow_unsigned_dev: bool,
+    trusted_roots: &[PluginTrustRoot],
+    plugin_id: &str,
+    req: &EvaluatePluginRequest,
+) -> LumiResult<EvaluatePluginResponse> {
     validate_plugin_id(plugin_id)?;
+    let audit_cap = req
+        .invoke_capability
+        .as_ref()
+        .map_or("evaluate", Capability::kind_name);
+    let record = read_authorized_plugin(
+        view,
+        vault,
+        trusted_roots,
+        plugin_id,
+        audit_cap,
+        allow_unsigned_dev,
+    )?;
+    let broker = CapabilityBroker::new(view, &record)?;
+    let result = match record.manifest.runtime {
+        PluginRuntime::Wasm32 => {
+            wasm_host::evaluate_wasm_plugin(
+                &broker,
+                vault,
+                ssrf_guard,
+                ai,
+                caller_allows_private,
+                req,
+            )
+            .await
+        }
+        PluginRuntime::Declarative => {
+            evaluate_declarative_plugin(&broker, vault, ssrf_guard, ai, caller_allows_private, req)
+                .await
+        }
+    };
+    if matches!(&result, Err(err) if err.code() == ErrorCode::SpoilerFenceViolation) {
+        broker.audit_spoiler(audit_cap, None)?;
+    }
+    result
+}
+
+fn read_authorized_plugin(
+    view: &FencedStoreView<'_>,
+    vault: &SecretVault,
+    trusted_roots: &[PluginTrustRoot],
+    plugin_id: &str,
+    audit_cap: &str,
+    allow_unsigned_dev: bool,
+) -> LumiResult<PluginRecord> {
+    let _mutation = PLUGIN_MUTATIONS.lock();
     let record = view.get_plugin_record(plugin_id)?.ok_or_else(|| {
         LumiError::new(
             ErrorCode::NotFound,
             format!("Plugin '{plugin_id}' not found"),
         )
     })?;
-
-    let audit_cap = req
-        .invoke_capability
-        .as_ref()
-        .map_or("evaluate", Capability::kind_name);
-
+    if record.signature_verified {
+        let active_match = trusted_roots.iter().any(|root| {
+            root.revoked_at.is_none()
+                && record.publisher_key_id.as_deref() == Some(root.key_id.as_str())
+                && record.publisher_pubkey_fingerprint.as_deref()
+                    == Some(root.fingerprint_sha256.as_str())
+        });
+        if !active_match {
+            let audit = view.append_plugin_audit(
+                plugin_id,
+                audit_cap,
+                PluginAuditDecision::Deny,
+                "publisher_trust_root_revoked",
+                None,
+            );
+            let disabled = view.disable_plugin_and_clear_grants(plugin_id);
+            let wiped = vault.remove_prefix(&format!("plugin/{plugin_id}/secret/"));
+            disabled?;
+            wiped?;
+            audit?;
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Plugin publisher trust root is no longer active",
+            ));
+        }
+    } else if !allow_unsigned_dev {
+        view.append_plugin_audit(
+            plugin_id,
+            audit_cap,
+            PluginAuditDecision::Deny,
+            "unsigned_dev_not_allowed",
+            None,
+        )?;
+        return Err(LumiError::new(
+            ErrorCode::Forbidden,
+            "Unsigned plugins require desktop local or admin access",
+        ));
+    }
     if !record.enabled {
-        let _ = view.append_plugin_audit(
+        view.append_plugin_audit(
             plugin_id,
             audit_cap,
             PluginAuditDecision::Deny,
@@ -551,22 +1152,26 @@ pub async fn evaluate_plugin(
             format!("Plugin '{plugin_id}' is disabled"),
         ));
     }
+    Ok(record)
+}
 
-    if record.manifest.runtime == PluginRuntime::Wasm32 {
-        let _ = view.append_plugin_audit(
-            plugin_id,
-            audit_cap,
-            PluginAuditDecision::Deny,
-            "wasm32_deferred_to_m5",
-            None,
-        )?;
-        return Err(LumiError::new(
-            ErrorCode::Forbidden,
-            "Wasm32 plugin runtime is deferred to M5",
-        ));
-    }
+fn spoiler_breaker_error() -> LumiError {
+    LumiError::new(
+        ErrorCode::Forbidden,
+        "Plugin disabled by the spoiler fence circuit breaker",
+    )
+}
 
-    let broker = CapabilityBroker::new(view, &record)?;
+async fn evaluate_declarative_plugin(
+    broker: &CapabilityBroker<'_, '_>,
+    vault: &SecretVault,
+    ssrf_guard: &SsrfGuard,
+    ai: &AiProviderService,
+    caller_allows_private: bool,
+    req: &EvaluatePluginRequest,
+) -> LumiResult<EvaluatePluginResponse> {
+    let record = broker.record();
+    let plugin_id = &record.plugin_id;
     let selected_contribution = match req.contribution_id.as_deref() {
         Some(cid) => {
             let found = record
@@ -587,13 +1192,11 @@ pub async fn evaluate_plugin(
 
     if let Some(ref invoked) = req.invoke_capability {
         return evaluate_invoked_capability(
-            &broker,
-            view,
+            broker,
             vault,
             ssrf_guard,
             ai,
             caller_allows_private,
-            &record,
             req,
             selected_contribution,
             invoked,
@@ -608,33 +1211,36 @@ pub async fn evaluate_plugin(
             contribution_id: None,
             rendered_output: String::new(),
             manifest: None,
+            fuel_consumed: None,
+            runtime: Some(record.manifest.runtime),
         });
     };
 
     let cid = contribution_id(contrib).to_string();
     let (rendered_output, manifest) =
-        evaluate_contribution(&broker, contrib, req.document_id.as_deref())?;
+        evaluate_contribution(broker, contrib, req.document_id.as_deref())?;
     Ok(EvaluatePluginResponse {
         plugin_id: record.plugin_id.clone(),
         contribution_id: Some(cid),
         rendered_output,
         manifest,
+        fuel_consumed: None,
+        runtime: Some(record.manifest.runtime),
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_invoked_capability(
     broker: &CapabilityBroker<'_, '_>,
-    view: &FencedStoreView<'_>,
     vault: &SecretVault,
     ssrf_guard: &SsrfGuard,
     ai: &AiProviderService,
     caller_allows_private: bool,
-    record: &PluginRecord,
     req: &EvaluatePluginRequest,
     selected_contribution: Option<&PluginContribution>,
     invoked: &Capability,
 ) -> LumiResult<EvaluatePluginResponse> {
+    let record = broker.record();
     let cid = selected_contribution.map(|c| contribution_id(c).to_string());
     match invoked {
         Capability::EmitDomainCommand { .. } => {
@@ -668,6 +1274,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output,
                 manifest: Some(bundle.manifest().clone()),
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::ReadAnnotations => {
@@ -702,6 +1310,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output,
                 manifest: None,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::ReadVocabCards => {
@@ -722,48 +1332,36 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output,
                 manifest: None,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::SaveAgentProposal => {
             broker.check_declared_and_granted(&Capability::SaveAgentProposal)?;
-            let (body, manifest, fence_fingerprint) = match selected_contribution {
+            let (body, manifest) = match selected_contribution {
                 Some(contrib) => {
-                    let (rendered, maybe_manifest) =
-                        evaluate_contribution(broker, contrib, req.document_id.as_deref())?;
-                    let fp = match maybe_manifest.as_ref() {
-                        Some(m) => m.cursor_fingerprint.clone(),
-                        None => resolve_doc_fingerprint(view, req.document_id.as_deref())?,
-                    };
-                    (rendered, maybe_manifest, fp)
+                    evaluate_contribution(broker, contrib, req.document_id.as_deref())?
                 }
-                None => {
-                    let fp = resolve_doc_fingerprint(view, req.document_id.as_deref())?;
-                    (
-                        format!("Proposal drafted by plugin '{}'", record.plugin_id),
-                        None,
-                        fp,
-                    )
-                }
+                None => (
+                    format!("Proposal drafted by plugin '{}'", record.plugin_id),
+                    None,
+                ),
             };
-            let payload_json = serde_json::json!({
-                "source": "plugin",
-                "plugin_id": record.plugin_id,
-                "contribution_id": cid,
-                "document_id": req.document_id,
-                "body": body,
-            })
-            .to_string();
-            let proposal = broker.save_agent_proposal(
-                AgentProposalKind::Note,
-                &payload_json,
-                &fence_fingerprint,
-                ScanScope::Full,
-            )?;
+            let command = ProposedDomainCommand::ProposeSynthesisNote {
+                title: cid.clone().unwrap_or_else(|| record.plugin_id.clone()),
+                note_kind: SynthesisNoteKind::Synthesis,
+                markdown: body,
+                entity_ids: Vec::new(),
+                anchors: Vec::new(),
+            };
+            let proposal = broker.save_typed_proposal(&command, req.document_id.as_deref(), &[])?;
             Ok(EvaluatePluginResponse {
                 plugin_id: record.plugin_id.clone(),
                 contribution_id: cid,
                 rendered_output: format!("proposal:{}", proposal.id),
                 manifest,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::EmitExport => {
@@ -788,6 +1386,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output,
                 manifest,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::SecretGet { secret_key } => {
@@ -803,6 +1403,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output: format!("secret:{secret_key}:{status}"),
                 manifest: None,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::NetworkFetchAllowlisted { hosts } => {
@@ -839,6 +1441,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output: text,
                 manifest: None,
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
         Capability::LlmInvoke {
@@ -863,6 +1467,8 @@ async fn evaluate_invoked_capability(
                 contribution_id: cid,
                 rendered_output: output,
                 manifest: Some(bundle.manifest().clone()),
+                fuel_consumed: None,
+                runtime: Some(record.manifest.runtime),
             })
         }
     }
@@ -980,14 +1586,53 @@ fn require_doc_id<'a>(
     }
 }
 
-fn resolve_doc_fingerprint(
-    view: &FencedStoreView<'_>,
-    document_id: Option<&str>,
-) -> LumiResult<String> {
-    match document_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(doc_id) => Ok(view.resolve_anchor(doc_id, None)?.fingerprint().to_string()),
-        None => Ok("plugin:no-document".to_string()),
+fn proposal_scope(
+    command: &ProposedDomainCommand,
+) -> (AgentProposalKind, Option<&str>, &[CitationAnchor]) {
+    match command {
+        ProposedDomainCommand::ProposeKnowledgeEntity { .. } => {
+            (AgentProposalKind::Entity, None, &[])
+        }
+        ProposedDomainCommand::ProposeKnowledgeEdge { evidence, .. } => {
+            (AgentProposalKind::Edge, None, evidence)
+        }
+        ProposedDomainCommand::ProposeSynthesisNote { anchors, .. } => {
+            (AgentProposalKind::Note, None, anchors)
+        }
+        ProposedDomainCommand::ProposeAnnotation { document_id, .. } => {
+            (AgentProposalKind::Annotation, Some(document_id), &[])
+        }
+        ProposedDomainCommand::ProposeVocabCard { document_id, .. } => {
+            (AgentProposalKind::VocabCard, document_id.as_deref(), &[])
+        }
     }
+}
+
+fn collect_proposal_strings(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::String(text) => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_proposal_strings(value, out);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values() {
+                collect_proposal_strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn citation_violation() -> LumiError {
+    LumiError::new(
+        ErrorCode::SpoilerFenceViolation,
+        "Plugin citation is not verified inside the active fence",
+    )
 }
 
 fn contribution_id(contrib: &PluginContribution) -> &str {
@@ -1015,8 +1660,4 @@ fn truncate_chars(text: &str, max_chars: usize) -> &str {
         Some((byte_idx, _)) => &text[..byte_idx],
         None => text,
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }

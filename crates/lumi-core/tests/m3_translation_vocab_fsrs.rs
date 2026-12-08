@@ -196,6 +196,7 @@ async fn offline_translation_is_non_destructive_and_reuses_only_unchanged_blocks
             quote_text: quote.into(),
             note_text: "Keep the original anchor".into(),
             color: "amber".into(),
+            revision_id: None,
         }
     });
     fixture

@@ -1375,6 +1375,7 @@ async fn honest_reading_state_and_annotation_vocab_gating() {
                     quote_text: "quiet lantern".to_owned(),
                     note_text: "Visible opening motif".to_owned(),
                     color: "amber".to_owned(),
+                    revision_id: None,
                 },
                 DomainCommand::SaveAnnotation {
                     id: "ann-ch3-hidden".to_owned(),
@@ -1387,6 +1388,7 @@ async fn honest_reading_state_and_annotation_vocab_gating() {
                     quote_text: CANARY_SECRET.to_owned(),
                     note_text: ann_secret.to_owned(),
                     color: "rose".to_owned(),
+                    revision_id: None,
                 },
                 build_upsert_vocab_command(&UpsertVocabCardInput {
                     word: "lantern",
@@ -1794,6 +1796,264 @@ async fn external_provider_split_cjk_and_control_char_smuggling_are_blocked_acro
         !clean_ok.answer.content.contains('\u{0007}'),
         "stored CitedStatement and answer_text must strip non-whitespace control chars"
     );
+
+    server.await.expect("mock server completed");
+}
+
+#[tokio::test]
+async fn pure_eight_char_cjk_cross_statement_split_reassembly_blocked_without_tier1_hits() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let env = setup_env();
+    let doc_id = "m5-cjk-8char-split-book";
+    let rev_id = "rev-cjk-8char-v1";
+    let ch0_html = "<p>清晨江面起雾，小舟静静停泊在渡口边。</p>";
+    // Pure single-occurrence 8-char CJK phrase: zero Latin words, zero quotes,
+    // zero attribution prefixes, and purely numeric chapter/TOC titles (zero Tier-1 hits).
+    let ch1_html = "<p>月落乌啼霜满天寒。</p>";
+    let san0 = sanitize_book_chapter_html(ch0_html, 0, None, None, None);
+    let san1 = sanitize_book_chapter_html(ch1_html, 1, None, None, None);
+    assert_eq!(san0.coordinates.sentence_offsets.len(), 1);
+
+    env.store
+        .commit_events(
+            EventActor::User,
+            &[
+                DomainCommand::ImportLibraryDocument {
+                    document_id: doc_id.to_owned(),
+                    source_id: None,
+                    format: LibraryFormat::Epub,
+                    title: "0".to_owned(),
+                    author: None,
+                    summary: "0".to_owned(),
+                    published_at: BASE_TS,
+                    blob_sha256: None,
+                    blob_mime: None,
+                    blob_bytes: None,
+                    total_chapters: 2,
+                    linear_chapters: 2,
+                    toc: vec![
+                        TocEntry {
+                            title: "0".to_owned(),
+                            chapter_index: 0,
+                            block_index: Some(0),
+                            level: 1,
+                            href: Some("ch0.xhtml".to_owned()),
+                        },
+                        TocEntry {
+                            title: "1".to_owned(),
+                            chapter_index: 1,
+                            block_index: Some(0),
+                            level: 1,
+                            href: Some("ch1.xhtml".to_owned()),
+                        },
+                    ],
+                    language: Some("zh".to_owned()),
+                    isbn: None,
+                    publisher: None,
+                    revision_id: rev_id.to_owned(),
+                },
+                DomainCommand::AttachLibraryChapter {
+                    document_id: doc_id.to_owned(),
+                    revision_id: rev_id.to_owned(),
+                    chapter_index: 0,
+                    part_index: 0,
+                    total_parts: 1,
+                    title: "0".to_owned(),
+                    content_html_part: san0.content_html,
+                    plain_text_part: san0.plain_text.clone(),
+                    is_nonlinear: false,
+                    source_href: Some("ch0.xhtml".to_owned()),
+                    chapter_key: Some("ch0".to_owned()),
+                    expected_chapter_sha256: Some(chapter_content_sha256(&san0.plain_text)),
+                    expected_char_count: Some(san0.plain_text.chars().count() as u32),
+                },
+                DomainCommand::AttachLibraryChapter {
+                    document_id: doc_id.to_owned(),
+                    revision_id: rev_id.to_owned(),
+                    chapter_index: 1,
+                    part_index: 0,
+                    total_parts: 1,
+                    title: "1".to_owned(),
+                    content_html_part: san1.content_html,
+                    plain_text_part: san1.plain_text.clone(),
+                    is_nonlinear: false,
+                    source_href: Some("ch1.xhtml".to_owned()),
+                    chapter_key: Some("ch1".to_owned()),
+                    expected_chapter_sha256: Some(chapter_content_sha256(&san1.plain_text)),
+                    expected_char_count: Some(san1.plain_text.chars().count() as u32),
+                },
+            ],
+        )
+        .expect("import pure 8-char CJK fixture");
+
+    set_cursor_local(
+        &env.store,
+        doc_id,
+        make_cursor(0, 0, 0, Some(rev_id)),
+        BASE_TS + 500,
+    )
+    .expect("pin cursor at Ch0 sentence 0");
+
+    let view = FencedStoreView::new(&env.store);
+    let anchor = view.resolve_anchor(doc_id, None).expect("resolve anchor");
+    let guard = view
+        .build_output_fence_guard(&anchor, None)
+        .expect("build output fence guard");
+
+    let first_half = "前半句提到的月落乌啼";
+    let second_half = "霜满天寒正是尾声意象";
+    let tag = format!("[{doc_id}#0:0:0]");
+    let adjacent_split = format!("{first_half} {tag}\n{second_half} {tag}");
+    let filler_split = format!("{first_half} {tag}\n（过渡）\n{second_half} {tag}");
+
+    // Each standalone half carries only 4 unread CJK characters (< 8) and zero Tier-1 hits.
+    assert!(
+        guard.scan(first_half).clean,
+        "first half must be clean standalone (no Tier-1 entity match)"
+    );
+    assert!(
+        guard.scan(second_half).clean,
+        "second half must be clean standalone (no Tier-1 entity match)"
+    );
+    assert!(
+        guard.scan(&filler_split).clean,
+        "uncited filler separates the halves before statement parsing"
+    );
+    assert!(
+        !guard
+            .scan_cjk(&format!("{first_half}\n{second_half}"))
+            .clean,
+        "combined adjacent statements must trigger Tier-2 8-CJK shingle guard"
+    );
+
+    // Queue 4 adversarial responses (filler_split + adjacent_split across ask & summarize) + 1 clean control.
+    let queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::from([
+        filler_split.clone(),
+        filler_split,
+        adjacent_split.clone(),
+        adjacent_split,
+        format!("清晨江面起雾，小舟静静停泊 {tag}"),
+    ])));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock Ollama");
+    let addr = listener.local_addr().expect("local_addr");
+    let q_clone = Arc::clone(&queue);
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = vec![0u8; 16_384];
+            let _ = sock.read(&mut req_buf).await;
+            let next_content = q_clone
+                .lock()
+                .expect("lock queue")
+                .pop_front()
+                .unwrap_or_default();
+            let body = serde_json::json!({
+                "message": { "content": next_content }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(http.as_bytes()).await.expect("write mock");
+        }
+    });
+
+    let provider = view
+        .upsert_ai_provider(
+            &env.vault,
+            true,
+            &UpsertAiProviderRequest {
+                id: Some("mock-cjk-ollama".to_owned()),
+                name: "Mock CJK Ollama".to_owned(),
+                kind: AiProviderKind::Ollama,
+                endpoint_url: Some(format!("http://{addr}/api/chat")),
+                model: Some("mock-qwen".to_owned()),
+                api_key: None,
+                allow_private_endpoint: true,
+                enabled: true,
+                max_context_chars: Some(16_384),
+            },
+        )
+        .expect("register mock Ollama provider");
+
+    for label in ["filler_dropped_reassembly", "direct_adjacent_reassembly"] {
+        let ask_err = ask_reading_agent(
+            &view,
+            &env.ai,
+            &env.vault,
+            true,
+            &AgentAskRequest {
+                document_id: doc_id.to_owned(),
+                thread_id: None,
+                question: "清晨江面".to_owned(),
+                include_footnotes: false,
+                provider_id: Some(provider.id.clone()),
+                max_cursor: None,
+            },
+        )
+        .await
+        .expect_err("ask_reading_agent must block 8-CJK cross-statement reassembly");
+        assert_eq!(
+            ask_err.code(),
+            ErrorCode::SpoilerFenceViolation,
+            "ask_reading_agent failed on {label}"
+        );
+
+        let sum_err = summarize_document(
+            &view,
+            &env.ai,
+            &env.vault,
+            true,
+            &AgentSummaryRequest {
+                document_id: doc_id.to_owned(),
+                target_sentences: Some(3),
+                include_footnotes: false,
+                provider_id: Some(provider.id.clone()),
+                max_cursor: None,
+            },
+        )
+        .await
+        .expect_err("summarize_document must block 8-CJK cross-statement reassembly");
+        assert_eq!(
+            sum_err.code(),
+            ErrorCode::SpoilerFenceViolation,
+            "summarize_document failed on {label}"
+        );
+    }
+
+    assert!(
+        view.list_agent_threads(Some(doc_id))
+            .expect("list threads")
+            .is_empty(),
+        "blocked CJK split turns must never persist"
+    );
+
+    let clean_ok = ask_reading_agent(
+        &view,
+        &env.ai,
+        &env.vault,
+        true,
+        &AgentAskRequest {
+            document_id: doc_id.to_owned(),
+            thread_id: None,
+            question: "清晨江面".to_owned(),
+            include_footnotes: false,
+            provider_id: Some(provider.id),
+            max_cursor: None,
+        },
+    )
+    .await
+    .expect("clean Ch0 CJK response passes");
+    assert!(clean_ok.answer.content.contains("清晨江面"));
 
     server.await.expect("mock server completed");
 }

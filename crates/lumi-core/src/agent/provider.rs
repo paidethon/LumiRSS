@@ -5,13 +5,13 @@
 //! every call), `OpenAiCompatible`, and `Anthropic`. All responses are fully buffered in memory
 //! and scanned by `OutputFenceGuard` before any byte is returned.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::{
-    dns::{Addrs, Name, Resolve, Resolving},
     header::{HeaderValue, AUTHORIZATION},
     redirect::Policy,
     Client,
@@ -21,19 +21,30 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::agent::chat::deterministic_answer_from_bundle;
+use crate::agent::citation::quote_sha256_and_prefix;
 use crate::agent::raw_access::FencedStoreView;
 use crate::agent::FencedContextBundle;
-use crate::db::now_ms;
 use crate::error::{ErrorCode, LumiError, LumiResult, PUBLIC_SSRF_BLOCKED_MESSAGE};
-use crate::models::{AiProviderConfig, AiProviderKind};
-use crate::net::{normalize_host_str, AllowlistPolicy, SsrfGuard};
+use crate::intelligence::tokenize_mixed;
+use crate::models::{
+    now_ms, AiProviderConfig, AiProviderKind, CitationAnchor, CitationState, CitedStatement,
+    FencedSpan,
+};
+use crate::net::{
+    normalize_host_str, validate_ip_for_dns_policy, AllowlistPolicy, DnsIpPolicy, SsrfGuard,
+    SsrfSafeDnsResolver,
+};
 use crate::secrets::SecretVault;
 
 pub const LOCAL_AI_PROVIDER_ID: &str = "local_deterministic";
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REMOTE_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_REMOTE_RESPONSE_BYTES: usize = 512 * 1024;
+const TEXTRANK_DAMPING: f64 = 0.85;
+const TEXTRANK_ITERATIONS: usize = 16;
+const TEXTRANK_MAX_NODES: usize = 160;
+const NO_VISIBLE_CONTEXT_MSG: &str = "No visible content is currently inside your spoiler fence. Open a chapter and set your reading position first.";
+const NO_MATCH_REFUSAL_MSG: &str = "Based on your reading progress so far, no matching passage was found inside the current spoiler fence.";
 
 const SPOILER_FENCE_SYSTEM_PREAMBLE: &str = "\
 You are a strict spoiler-safe reading assistant. \
@@ -95,43 +106,6 @@ pub(crate) fn ai_provider_origin_key(provider_id: &str, url: &Url) -> String {
     )
 }
 
-/// Always blocks cloud metadata / link-local / transition tunnel IP addresses even when
-/// `allow_private_endpoint` is enabled for local Ollama.
-pub(crate) fn is_metadata_ip(ip: IpAddr) -> bool {
-    fn blocked_v4(v4: Ipv4Addr) -> bool {
-        v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200)
-    }
-    match ip {
-        IpAddr::V4(v4) => blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let nat64_v4 = (segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]).then(|| {
-                let [a, b] = segs[6].to_be_bytes();
-                let [c, d] = segs[7].to_be_bytes();
-                Ipv4Addr::new(a, b, c, d)
-            });
-            v6.is_unicast_link_local()
-                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                || v6.to_ipv4_mapped().is_some_and(blocked_v4)
-                || v6.to_ipv4().is_some_and(blocked_v4)
-                || nat64_v4.is_some_and(blocked_v4)
-                || segs[..3] == [0x0064, 0xff9b, 1]
-                || segs[0] == 0x2002
-                || segs[..2] == [0x2001, 0]
-        }
-    }
-}
-
-fn validate_provider_ip(ip: IpAddr, permit_nonpublic: bool) -> LumiResult<()> {
-    if is_metadata_ip(ip) {
-        return Err(ssrf_blocked());
-    }
-    if !permit_nonpublic {
-        SsrfGuard::ensure_public_ip(ip).map_err(|_| ssrf_blocked())?;
-    }
-    Ok(())
-}
-
 fn ssrf_blocked() -> LumiError {
     LumiError::new(ErrorCode::SsrfBlocked, PUBLIC_SSRF_BLOCKED_MESSAGE)
 }
@@ -154,36 +128,10 @@ pub(crate) fn redact_secret(msg: &str, secret: Option<&str>) -> String {
     }
 }
 
-struct SsrfSafeDnsResolver {
-    expected_host: String,
-    permit_nonpublic: bool,
-}
-
-impl Resolve for SsrfSafeDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host_ok = self.expected_host == normalize_host_str(name.as_str());
-        let permit_nonpublic = self.permit_nonpublic;
-        Box::pin(async move {
-            if !host_ok {
-                return Err(ssrf_blocked().into());
-            }
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addrs.is_empty() {
-                return Err(network_failed().into());
-            }
-            for addr in &addrs {
-                validate_provider_ip(addr.ip(), permit_nonpublic)?;
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
 struct CheckedEndpoint {
     url: Url,
     host: String,
-    permit_nonpublic: bool,
+    dns_policy: DnsIpPolicy,
 }
 
 /// Stateless async client wrapper for spoiler-fenced AI completions.
@@ -207,7 +155,40 @@ impl AiProviderService {
         bundle: &FencedContextBundle,
         system_instruction: &str,
         user_prompt: &str,
+        trusted_user_query: Option<&str>,
         session_id: Option<&str>,
+    ) -> LumiResult<String> {
+        self.complete_fenced_with_egress_policy(
+            view,
+            vault,
+            caller_allows_private,
+            provider_id,
+            bundle,
+            system_instruction,
+            user_prompt,
+            trusted_user_query,
+            session_id,
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Completes a fenced request whose prompt may have additional body provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_fenced_with_egress_policy(
+        &self,
+        view: &FencedStoreView<'_>,
+        vault: &SecretVault,
+        caller_allows_private: bool,
+        provider_id: &str,
+        bundle: &FencedContextBundle,
+        system_instruction: &str,
+        user_prompt: &str,
+        trusted_user_query: Option<&str>,
+        session_id: Option<&str>,
+        force_needs_body: bool,
+        allow_public_dns_upgrade: bool,
     ) -> LumiResult<String> {
         let pid = provider_id.trim();
         let provider = view
@@ -223,7 +204,7 @@ impl AiProviderService {
         // Offline zero-network deterministic path.
         if provider.kind == AiProviderKind::LocalDeterministic {
             let (answer, _) = deterministic_answer_from_bundle(bundle, user_prompt);
-            let guard = view.build_output_fence_guard(bundle.anchor(), Some(user_prompt))?;
+            let guard = view.build_output_fence_guard(bundle.anchor(), trusted_user_query)?;
             if !guard.scan(&answer).clean {
                 return Err(LumiError::new(
                     ErrorCode::SpoilerFenceViolation,
@@ -276,34 +257,31 @@ impl AiProviderService {
         let span_count = bundle.spans().len();
 
         // Enforce most-specific-match-is-final egress grant for cloud or public-endpoint providers.
+        // Private Ollama uses non-public DNS unless the caller permits an upgrade and
+        // a body grant covers the request. Metadata-only permission never upgrades DNS.
+        let needs_body = force_needs_body || span_count > 0;
         let requires_grant = provider.kind.requires_egress_grant()
             || (provider.kind == AiProviderKind::Ollama && !provider.allow_private_endpoint);
-        let grant_id = if requires_grant {
-            let needs_body = span_count > 0;
-            let allowed = view.check_egress_allowed(&provider.id, doc_id_opt, needs_body)?;
-            let Some(gid) = allowed else {
-                let _ = view.record_ai_egress_log(
-                    &provider.id,
-                    doc_id_opt,
-                    session_id,
-                    fp,
-                    None,
-                    span_count,
-                    prompt_chars,
-                    &prompt_sha256,
-                    0,
-                    "skipped",
-                    "egress_denied",
-                );
-                return Err(LumiError::new(
-                    ErrorCode::Forbidden,
-                    "Cloud AI egress denied: grant explicit permission for this scope first",
-                ));
-            };
-            Some(gid)
-        } else {
-            None
-        };
+        let grant_id = view.check_egress_allowed(&provider.id, doc_id_opt, needs_body)?;
+        if requires_grant && grant_id.is_none() {
+            let _ = view.record_ai_egress_log(
+                &provider.id,
+                doc_id_opt,
+                session_id,
+                fp,
+                None,
+                span_count,
+                prompt_chars,
+                &prompt_sha256,
+                0,
+                "skipped",
+                "egress_denied",
+            );
+            return Err(LumiError::new(
+                ErrorCode::Forbidden,
+                "Cloud AI egress denied: grant explicit permission for this scope first",
+            ));
+        }
 
         if provider.backoff_until.is_some_and(|until| until > now_ms()) {
             return Err(LumiError::retryable(
@@ -322,25 +300,33 @@ impl AiProviderService {
                     "AI provider endpoint is missing",
                 )
             })?;
-        let checked = match self.checked_endpoint(raw_endpoint, effective_private) {
-            Ok(ep) => ep,
-            Err(err) => {
-                let _ = view.record_ai_egress_log(
-                    &provider.id,
-                    doc_id_opt,
-                    session_id,
-                    fp,
-                    grant_id.as_deref(),
-                    span_count,
-                    prompt_chars,
-                    &prompt_sha256,
-                    0,
-                    "skipped",
-                    "ssrf_blocked",
-                );
-                return Err(err);
-            }
-        };
+        let public_dns_granted = effective_private
+            && grant_id.is_some()
+            && allow_public_dns_upgrade
+            && (needs_body
+                || view
+                    .check_egress_allowed(&provider.id, doc_id_opt, true)?
+                    .is_some());
+        let checked =
+            match self.checked_endpoint(raw_endpoint, effective_private, public_dns_granted) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    let _ = view.record_ai_egress_log(
+                        &provider.id,
+                        doc_id_opt,
+                        session_id,
+                        fp,
+                        grant_id.as_deref(),
+                        span_count,
+                        prompt_chars,
+                        &prompt_sha256,
+                        0,
+                        "skipped",
+                        "ssrf_blocked",
+                    );
+                    return Err(err);
+                }
+            };
 
         let secret = vault
             .get(&ai_provider_origin_key(&provider.id, &checked.url))?
@@ -370,10 +356,10 @@ impl AiProviderService {
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
-            .dns_resolver(Arc::new(SsrfSafeDnsResolver {
-                expected_host: checked.host.clone(),
-                permit_nonpublic: checked.permit_nonpublic,
-            }))
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(
+                Some(checked.host.clone()),
+                checked.dns_policy,
+            )))
             .timeout(REMOTE_TIMEOUT)
             .build()
             .map_err(|_| {
@@ -465,7 +451,7 @@ impl AiProviderService {
         };
 
         // Full buffered output scan BEFORE returning a single byte to any caller.
-        let guard = view.build_output_fence_guard(bundle.anchor(), Some(user_prompt))?;
+        let guard = view.build_output_fence_guard(bundle.anchor(), trusted_user_query)?;
         let scan = guard.scan(&assistant_text);
         let resp_chars = assistant_text.chars().count();
         if !scan.clean {
@@ -507,7 +493,12 @@ impl AiProviderService {
         Ok(assistant_text)
     }
 
-    fn checked_endpoint(&self, raw: &str, effective_private: bool) -> LumiResult<CheckedEndpoint> {
+    fn checked_endpoint(
+        &self,
+        raw: &str,
+        effective_private: bool,
+        public_dns_granted: bool,
+    ) -> LumiResult<CheckedEndpoint> {
         if raw.len() > 2048 {
             return Err(LumiError::new(
                 ErrorCode::ValidationFailed,
@@ -544,6 +535,17 @@ impl AiProviderService {
         {
             return Err(ssrf_blocked());
         }
+        let dns_policy = if effective_private {
+            if public_dns_granted {
+                DnsIpPolicy::PermitPrivateAndPublicNonMetadata
+            } else {
+                DnsIpPolicy::NonPublicOnly
+            }
+        } else if allowlisted {
+            DnsIpPolicy::PermitPrivateAndPublicNonMetadata
+        } else {
+            DnsIpPolicy::PublicOnly
+        };
         if !effective_private {
             self.ssrf_guard
                 .validate_url_syntax_with_policy(
@@ -553,12 +555,12 @@ impl AiProviderService {
                 .map_err(|_| ssrf_blocked())?;
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            validate_provider_ip(ip, permit_nonpublic)?;
+            validate_ip_for_dns_policy(ip, dns_policy)?;
         }
         Ok(CheckedEndpoint {
             url,
             host,
-            permit_nonpublic,
+            dns_policy,
         })
     }
 }
@@ -655,9 +657,269 @@ fn build_bounded_user_message(
     format!("{bounded_ctx}\n\nQuestion:\n{trimmed_q}")
 }
 
+/// Deterministic `TF-IDF + TextRank` span selector. Returns indices sorted in reading order.
+pub(crate) fn deterministic_rank_spans_textrank(spans: &[FencedSpan], limit: usize) -> Vec<usize> {
+    if spans.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    if spans.len() <= limit {
+        return (0..spans.len()).collect();
+    }
+
+    // Evenly subsample when span count exceeds TEXTRANK_MAX_NODES so complexity stays bounded.
+    let node_indices: Vec<usize> = if spans.len() <= TEXTRANK_MAX_NODES {
+        (0..spans.len()).collect()
+    } else {
+        (0..TEXTRANK_MAX_NODES)
+            .map(|i| i * spans.len() / TEXTRANK_MAX_NODES)
+            .collect()
+    };
+    let n = node_indices.len();
+
+    let token_lists: Vec<Vec<String>> = node_indices
+        .iter()
+        .map(|&idx| tokenize_mixed(&spans[idx].text))
+        .collect();
+    let idf = compute_idf(&token_lists);
+    let vectors: Vec<BTreeMap<String, f64>> = token_lists
+        .iter()
+        .map(|toks| build_tfidf_unit_vec(toks, &idf))
+        .collect();
+
+    // Build symmetric cosine similarity adjacency matrix.
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut weight_sum = vec![0.0f64; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let sim = cosine_sim(&vectors[i], &vectors[j]);
+            if sim > 0.02 {
+                adj[i].push((j, sim));
+                adj[j].push((i, sim));
+                weight_sum[i] += sim;
+                weight_sum[j] += sim;
+            }
+        }
+    }
+
+    let init = 1.0 / (n as f64);
+    let mut scores = vec![init; n];
+    let mut next = vec![0.0f64; n];
+    for _ in 0..TEXTRANK_ITERATIONS {
+        for (i, slot) in next.iter_mut().enumerate() {
+            let mut sum = 0.0f64;
+            for &(j, w) in &adj[i] {
+                if weight_sum[j] > 0.0 {
+                    sum += (w / weight_sum[j]) * scores[j];
+                }
+            }
+            *slot = (1.0 - TEXTRANK_DAMPING) / (n as f64) + TEXTRANK_DAMPING * sum;
+        }
+        scores.copy_from_slice(&next);
+    }
+
+    // Blend with mild TF-IDF richness & lead-position bias so short stubs don't dominate.
+    let mut scored: Vec<(usize, f64)> = (0..n)
+        .map(|i| {
+            let orig_idx = node_indices[i];
+            let richness = (vectors[i].len().min(20) as f64) / 20.0;
+            let lead_bonus = if orig_idx < 3 { 0.05 } else { 0.0 };
+            let total = scores[i] + 0.15 * richness / (n as f64).max(1.0) + lead_bonus;
+            (orig_idx, if total.is_finite() { total } else { 0.0 })
+        })
+        .collect();
+
+    scored.sort_by(|&(ia, sa), &(ib, sb)| {
+        sb.total_cmp(&sa).then_with(|| {
+            let a = &spans[ia];
+            let b = &spans[ib];
+            (a.chapter_index, a.block_index, a.sentence_index).cmp(&(
+                b.chapter_index,
+                b.block_index,
+                b.sentence_index,
+            ))
+        })
+    });
+
+    let mut picked: Vec<usize> = scored.into_iter().take(limit).map(|(idx, _)| idx).collect();
+    picked.sort_by_key(|&idx| {
+        let s = &spans[idx];
+        (s.chapter_index, s.block_index, s.sentence_index, idx)
+    });
+    picked
+}
+
+/// Deterministic offline answer synthesis strictly from `bundle.spans()`.
+pub(crate) fn deterministic_answer_from_bundle(
+    bundle: &FencedContextBundle,
+    question: &str,
+) -> (String, Vec<CitedStatement>) {
+    if !bundle.anchor().is_enabled() {
+        return (NO_VISIBLE_CONTEXT_MSG.to_string(), Vec::new());
+    }
+    let spans = bundle.spans();
+    if spans.is_empty() {
+        return (NO_MATCH_REFUSAL_MSG.to_string(), Vec::new());
+    }
+
+    if looks_like_summary_intent(question) {
+        let picked = deterministic_rank_spans_textrank(spans, 5);
+        return format_spans_as_answer(spans, &picked);
+    }
+
+    let q_tokens = tokenize_mixed(question);
+    let q_lower = question.trim().to_lowercase();
+    let span_tokens: Vec<Vec<String>> = spans.iter().map(|s| tokenize_mixed(&s.text)).collect();
+    let idf = compute_idf(&span_tokens);
+    let q_vec = build_tfidf_unit_vec(&q_tokens, &idf);
+
+    let mut scored: Vec<(usize, f64)> = spans
+        .iter()
+        .enumerate()
+        .map(|(idx, sp)| {
+            let s_vec = build_tfidf_unit_vec(&span_tokens[idx], &idf);
+            let mut score = cosine_sim(&q_vec, &s_vec);
+            let s_lower = sp.text.to_lowercase();
+            if !q_lower.is_empty() && s_lower.contains(&q_lower) {
+                score += 2.0;
+            }
+            if sp.score.is_finite() && sp.score > 0.0 && score == 0.0 && q_tokens.is_empty() {
+                score = sp.score * 0.1;
+            }
+            (idx, score)
+        })
+        .collect();
+
+    scored.sort_by(|&(ia, sa), &(ib, sb)| {
+        sb.total_cmp(&sa).then_with(|| {
+            let a = &spans[ia];
+            let b = &spans[ib];
+            (a.chapter_index, a.block_index, a.sentence_index).cmp(&(
+                b.chapter_index,
+                b.block_index,
+                b.sentence_index,
+            ))
+        })
+    });
+
+    let top: Vec<usize> = scored
+        .into_iter()
+        .filter(|&(_, s)| s > 0.0)
+        .take(5)
+        .map(|(i, _)| i)
+        .collect();
+
+    if top.is_empty() {
+        return (NO_MATCH_REFUSAL_MSG.to_string(), Vec::new());
+    }
+
+    format_spans_as_answer(spans, &top)
+}
+
+fn format_spans_as_answer(
+    spans: &[FencedSpan],
+    indices: &[usize],
+) -> (String, Vec<CitedStatement>) {
+    let mut lines = Vec::with_capacity(indices.len());
+    let mut statements = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let sp = &spans[idx];
+        let (quote_sha256, quote_prefix) = quote_sha256_and_prefix(&sp.text);
+        let anchor = CitationAnchor {
+            document_id: sp.document_id.clone(),
+            revision_id: sp.revision_id.clone(),
+            chapter_index: sp.chapter_index,
+            block_index: sp.block_index,
+            sentence_index: sp.sentence_index,
+            char_start: sp.char_start,
+            char_end: sp.char_end,
+            quote_sha256,
+            quote_prefix,
+        };
+        lines.push(format!("- {} {}", sp.text, anchor.bracket_tag()));
+        statements.push(CitedStatement {
+            text: sp.text.clone(),
+            anchors: vec![anchor],
+            state: CitationState::Verified,
+        });
+    }
+    (lines.join("\n"), statements)
+}
+
+fn looks_like_summary_intent(question: &str) -> bool {
+    let lc = question.to_lowercase();
+    lc.contains("summarize")
+        || lc.contains("summary")
+        || lc.contains("recap")
+        || lc.contains("overview")
+        || lc.contains("what happened so far")
+        || lc.contains("key points")
+        || question.contains("总结")
+        || question.contains("摘要")
+        || question.contains("概括")
+        || question.contains("回顾")
+        || question.contains("讲了什么")
+}
+
+fn compute_idf(docs: &[Vec<String>]) -> BTreeMap<String, f64> {
+    let n = docs.len() as f64;
+    let mut df: BTreeMap<String, usize> = BTreeMap::new();
+    for toks in docs {
+        let unique: BTreeSet<&str> = toks.iter().map(String::as_str).collect();
+        for t in unique {
+            *df.entry(t.to_string()).or_insert(0) += 1;
+        }
+    }
+    df.into_iter()
+        .map(|(t, c)| (t, ((n + 1.0) / ((c as f64) + 1.0)).ln() + 1.0))
+        .collect()
+}
+
+fn build_tfidf_unit_vec(tokens: &[String], idf: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    if tokens.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut tf: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in tokens {
+        *tf.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let mut vec = BTreeMap::new();
+    let mut norm_sq = 0.0f64;
+    for (tok, count) in tf {
+        let w = (1.0 + (count as f64).ln()) * idf.get(tok).copied().unwrap_or(1.0);
+        norm_sq += w * w;
+        vec.insert(tok.to_string(), w);
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        for val in vec.values_mut() {
+            *val /= norm;
+        }
+    }
+    vec
+}
+
+fn cosine_sim(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut dot = 0.0f64;
+    for (k, &v) in small {
+        if let Some(&u) = large.get(k) {
+            dot += v * u;
+        }
+    }
+    if dot.is_finite() {
+        dot
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::is_metadata_ip;
 
     #[test]
     fn redacts_secrets_and_blocks_metadata_ips() {

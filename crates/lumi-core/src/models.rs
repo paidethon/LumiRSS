@@ -1,10 +1,15 @@
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
 
 use crate::error::ErrorCode;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u32 = 2;
+
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
 
 fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION
@@ -779,34 +784,49 @@ pub struct Annotation {
     pub quote_text: String,
     pub note_text: String,
     pub color: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub revision_id: Option<String>,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, TS)]
+#[ts(type = "\"user\" | \"sync\" | \"scheduler\" | \"agent\" | \"plugin\" | (string & {})")]
 pub enum EventActor {
     User,
     Sync,
     Scheduler,
     Agent,
     Plugin,
-    #[serde(other)]
-    #[ts(skip)]
-    Unknown,
+    Unknown(String),
 }
 
 impl EventActor {
-    pub fn as_str(self) -> &'static str {
+    pub fn unknown() -> Self {
+        Self::Unknown("unknown".to_string())
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown(_))
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
             Self::User => "user",
             Self::Sync => "sync",
             Self::Scheduler => "scheduler",
             Self::Agent => "agent",
             Self::Plugin => "plugin",
-            Self::Unknown => "unknown",
+            Self::Unknown(raw) => {
+                if raw.is_empty() {
+                    "unknown"
+                } else {
+                    raw.as_str()
+                }
+            }
         }
     }
 
@@ -821,8 +841,52 @@ impl EventActor {
         }
     }
 
+    pub fn is_valid_unknown_identifier(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > 64 {
+            return false;
+        }
+        bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
+    }
+
     pub fn parse(raw: &str) -> Self {
-        Self::try_parse_known(raw).unwrap_or(Self::Unknown)
+        if let Some(known) = Self::try_parse_known(raw) {
+            return known;
+        }
+        if Self::is_valid_unknown_identifier(raw) {
+            Self::Unknown(raw.to_string())
+        } else {
+            Self::unknown()
+        }
+    }
+
+    /// Normalizes a deserialized remote wire actor so valid unknown identifiers (`1..=64` safe ASCII)
+    /// are preserved verbatim in `domain_events.actor`, while malformed/oversized unknown strings
+    /// fall back inertly to `"unknown"` without breaking sync batches.
+    pub fn normalize_for_remote_storage(&self) -> Self {
+        match self {
+            Self::Unknown(raw) => Self::parse(raw),
+            known => known.clone(),
+        }
+    }
+}
+
+impl Serialize for EventActor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EventActor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if let Some(known) = Self::try_parse_known(&raw) {
+            Ok(known)
+        } else {
+            Ok(Self::Unknown(raw))
+        }
     }
 }
 
@@ -937,6 +1001,9 @@ pub enum DomainCommand {
         quote_text: String,
         note_text: String,
         color: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        revision_id: Option<String>,
     },
     DeleteAnnotation {
         id: String,
@@ -2622,6 +2689,8 @@ pub enum AgentProposalKind {
     Entity,
     Edge,
     Note,
+    Annotation,
+    VocabCard,
 }
 
 impl AgentProposalKind {
@@ -2630,6 +2699,8 @@ impl AgentProposalKind {
             Self::Entity => "entity",
             Self::Edge => "edge",
             Self::Note => "note",
+            Self::Annotation => "annotation",
+            Self::VocabCard => "vocab_card",
         }
     }
 
@@ -2637,9 +2708,113 @@ impl AgentProposalKind {
         match raw {
             "edge" => Self::Edge,
             "note" => Self::Note,
+            "annotation" => Self::Annotation,
+            "vocab_card" => Self::VocabCard,
             _ => Self::Entity,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProposerKind {
+    #[default]
+    Synthesis,
+    Plugin,
+    Mcp,
+}
+
+impl AgentProposerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Synthesis => "synthesis",
+            Self::Plugin => "plugin",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "plugin" => Self::Plugin,
+            "mcp" => Self::Mcp,
+            _ => Self::Synthesis,
+        }
+    }
+}
+
+fn default_proposer_id() -> String {
+    "lumi-synthesis".to_string()
+}
+
+/// Closed, overwrite-safe whitelist of domain mutations an Agent, WASM Plugin, or MCP PAT may propose.
+/// Server-minted UUIDs are generated on confirmation for notes, annotations, and vocab cards;
+/// FSRS scheduling overrides and `SetDocumentState` / `FilterRule` / `Delete*` operations are unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ProposedDomainCommand {
+    ProposeKnowledgeEntity {
+        entity_kind: KnowledgeEntityKind,
+        canonical_name: String,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        base_updated_hlc: Option<i64>,
+    },
+    ProposeKnowledgeEdge {
+        relation: KnowledgeRelation,
+        from_entity_id: String,
+        to_entity_id: String,
+        strength_milli: u32,
+        #[serde(default)]
+        evidence: Vec<CitationAnchor>,
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        base_updated_hlc: Option<i64>,
+    },
+    ProposeSynthesisNote {
+        title: String,
+        note_kind: SynthesisNoteKind,
+        markdown: String,
+        #[serde(default)]
+        entity_ids: Vec<String>,
+        #[serde(default)]
+        anchors: Vec<CitationAnchor>,
+    },
+    ProposeAnnotation {
+        document_id: String,
+        chapter_index: u32,
+        start_block: u32,
+        start_sentence: u32,
+        end_block: u32,
+        end_sentence: u32,
+        quote_text: String,
+        note_text: String,
+        color: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        revision_id: Option<String>,
+    },
+    ProposeVocabCard {
+        word: String,
+        #[serde(default)]
+        normalized_lemma: String,
+        #[serde(default)]
+        phonetic: Option<String>,
+        definition: String,
+        #[serde(default)]
+        translation: Option<String>,
+        #[serde(default)]
+        document_id: Option<String>,
+        chapter_index: u32,
+        block_index: u32,
+        sentence_index: u32,
+        context_sentence: String,
+        #[serde(default)]
+        source_title: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2679,6 +2854,10 @@ pub struct AgentProposal {
     pub fence_fingerprint: String,
     pub scan_scope: ScanScope,
     pub state: AgentProposalState,
+    #[serde(default)]
+    pub proposer_kind: AgentProposerKind,
+    #[serde(default = "default_proposer_id")]
+    pub proposer_id: String,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
@@ -3007,15 +3186,149 @@ pub struct PluginRecord {
     pub manifest_sha256: String,
     pub enabled: bool,
     pub granted_capabilities: Vec<Capability>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub publisher_key_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub publisher_pubkey_fingerprint: Option<String>,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    #[ts(optional = nullable)]
+    pub signed_at: Option<i64>,
     #[ts(type = "number")]
     pub installed_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginSignatureEnvelopeV1 {
+    pub alg: String,
+    pub publisher_key_id: String,
+    pub pubkey_hex: String,
+    pub signature_hex: String,
+    #[ts(type = "number")]
+    pub signed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginPackageV1 {
+    pub package_version: u32,
+    pub manifest_raw_json: String,
+    pub manifest_sha256: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wasm_base64: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub signature: Option<PluginSignatureEnvelopeV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginTrustRoot {
+    pub key_id: String,
+    pub label: String,
+    pub pubkey_hex: String,
+    pub fingerprint_sha256: String,
+    #[ts(type = "number")]
+    pub added_at: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AddPluginTrustRootRequest {
+    pub key_id: String,
+    pub label: String,
+    pub pubkey_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginRegistryEntryV1 {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub runtime: PluginRuntime,
+    pub package_url: String,
+    pub manifest_sha256: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub entry_sha256: Option<String>,
+    pub publisher_key_id: String,
+    pub min_core_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PluginRegistryIndexV1 {
+    pub registry_version: u32,
+    pub registry_name: String,
+    #[ts(type = "number")]
+    pub sequence: u64,
+    #[ts(type = "number")]
+    pub issued_at: i64,
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    pub plugins: Vec<PluginRegistryEntryV1>,
+    pub signature: PluginSignatureEnvelopeV1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct FetchPluginRegistryRequest {
+    pub registry_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct InstallPluginFromRegistryRequest {
+    pub registry_url: String,
+    pub plugin_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_downgrade: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_publisher_change: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct InstallPluginPackageRequest {
+    pub package: PluginPackageV1,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_unsigned_dev: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_downgrade: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_publisher_change: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PutPluginSecretRequest {
+    pub secret_key: String,
+    pub secret_value: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct InstallPluginRequest {
     pub manifest: PluginManifestV1,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub package: Option<PluginPackageV1>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_unsigned_dev: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_downgrade: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_publisher_change: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -3035,6 +3348,16 @@ pub struct EvaluatePluginRequest {
     pub contribution_id: Option<String>,
     #[serde(default)]
     pub invoke_capability: Option<Capability>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub user_input: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub selection_text: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    #[ts(optional = nullable)]
+    pub fuel_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -3045,6 +3368,13 @@ pub struct EvaluatePluginResponse {
     pub rendered_output: String,
     #[serde(default)]
     pub manifest: Option<FenceManifest>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    #[ts(optional = nullable)]
+    pub fuel_consumed: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime: Option<PluginRuntime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3081,4 +3411,143 @@ pub struct PluginCapabilityAuditEntry {
     pub payload_sha256: Option<String>,
     #[ts(type = "number")]
     pub created_at: i64,
+}
+
+// ==================== M5 Pillar 3 & 4: Spoiler-Fenced MCP, Scoped PATs & Hot Backup ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ReadingContextResponse {
+    pub document_id: String,
+    pub manifest: FenceManifest,
+    pub spans: Vec<FencedSpan>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccessScope {
+    #[default]
+    ReadFencedOnly,
+    ReadAndPropose,
+}
+
+impl McpAccessScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadFencedOnly => "read_fenced_only",
+            Self::ReadAndPropose => "read_and_propose",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "read_fenced_only" => Some(Self::ReadFencedOnly),
+            "read_and_propose" => Some(Self::ReadAndPropose),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct McpTokenSummary {
+    pub id: String,
+    pub user_id: String,
+    pub label: String,
+    pub token_prefix: String,
+    pub scope: McpAccessScope,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_used_at: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct CreateMcpTokenRequest {
+    pub label: String,
+    #[serde(default)]
+    pub scope: McpAccessScope,
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct CreateMcpTokenResponse {
+    pub token: McpTokenSummary,
+    pub plaintext_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct McpKnowledgeGraphView {
+    pub entities: Vec<KnowledgeEntity>,
+    pub edges: Vec<KnowledgeEdge>,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct McpSubmitProposalRequest {
+    pub proposal_kind: AgentProposalKind,
+    pub title: String,
+    pub summary_md: String,
+    #[serde(default)]
+    pub document_id: Option<String>,
+    #[serde(default)]
+    pub max_cursor: Option<ReadingCursor>,
+    #[serde(default)]
+    pub citations: Vec<CitationAnchor>,
+    pub command: ProposedDomainCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BackupBlobEntry {
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BackupManifestV1 {
+    pub format_version: u32,
+    pub app_version: String,
+    pub store_epoch: String,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+    #[ts(type = "number")]
+    pub events_count: i64,
+    #[ts(type = "number")]
+    pub documents_count: usize,
+    pub sqlite_sha256: String,
+    #[ts(type = "number")]
+    pub sqlite_byte_length: u64,
+    pub blobs: Vec<BackupBlobEntry>,
+    #[serde(default)]
+    pub uncached_remote_blobs: Vec<String>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BackupVerifyReport {
+    pub ok: bool,
+    pub store_epoch: String,
+    #[ts(type = "number")]
+    pub head_seq: i64,
+    #[ts(type = "number")]
+    pub events_count: i64,
+    #[ts(type = "number")]
+    pub documents_count: usize,
+    pub sqlite_sha256: String,
+    #[ts(type = "number")]
+    pub sqlite_byte_length: u64,
+    #[ts(type = "number")]
+    pub verified_blobs: usize,
+    #[serde(default)]
+    pub uncached_remote_blobs: Vec<String>,
+    #[ts(type = "number")]
+    pub elapsed_ms: u64,
 }

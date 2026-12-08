@@ -189,11 +189,11 @@ export type E2eeSyncReport = { pushed_packs: number, pushed_events: number, pull
 
 export type DocumentView = { id: string, source_id: string | null, kind: DocumentKind, canonical_url: string | null, title: string, author: string | null, summary: string, content_html: string, plain_text: string, has_extracted_content: boolean, published_at: number, created_at: number, state: DocumentState, coordinates: DocumentCoordinates | null, attachments?: Array<MediaAttachment> | null, thread_parent_id?: string | null, thread_root_id?: string | null, view_mode_override?: ViewMode | null, library_meta?: LibraryDocumentMeta | null, chapters?: Array<DocumentChapterSummary> | null, };
 
-export type Annotation = { id: string, document_id: string, chapter_index: number, start_block: number, start_sentence: number, end_block: number, end_sentence: number, quote_text: string, note_text: string, color: string, created_at: number, updated_at: number, };
+export type Annotation = { id: string, document_id: string, chapter_index: number, start_block: number, start_sentence: number, end_block: number, end_sentence: number, quote_text: string, note_text: string, color: string, revision_id?: string | null, created_at: number, updated_at: number, };
 
-export type EventActor = "user" | "sync" | "scheduler" | "agent" | "plugin";
+export type EventActor = "user" | "sync" | "scheduler" | "agent" | "plugin" | (string & {});
 
-export type DomainCommand = { "op": "upsert_source", id: string, kind: SourceKind, title: string, site_url: string | null, feed_url: string | null, } | { "op": "upsert_source_capture_rule", source_id: string, rule: SiteCaptureRule, catalog_id: string | null, } | { "op": "delete_source_capture_rule", source_id: string, } | { "op": "upsert_subscription", id: string, source_id: string, folder: string, title_override: string | null, view_mode: ViewMode, is_muted: boolean, is_paused: boolean, sort_order: number, } | { "op": "remove_subscription", id: string, } | { "op": "ingest_document", id: string, source_id: string | null, kind: DocumentKind, canonical_url: string | null, title: string, author: string | null, summary: string, content_html: string, plain_text: string, published_at: number, published_at_estimated?: boolean | null, attachments?: Array<MediaAttachment> | null, thread_parent_id?: string | null, } | { "op": "attach_extracted_content", document_id: string, title: string | null, author: string | null, summary: string | null, content_html: string, plain_text: string, extractor_version: number, } | { "op": "set_document_state", document_id: string, is_read: boolean | null, is_starred: boolean | null, read_later: boolean | null, progress_observed_at: number | null, cursor: ReadingCursor | null, rule_id?: string | null, } | { "op": "set_document_view_mode", document_id: string, view_mode_override: ViewMode | null, rule_id?: string | null, } | { "op": "upsert_filter_rule", id: string, name: string, enabled: boolean, priority: number, scope: FilterScope, match_mode: FilterMatchMode, conditions: Array<FilterCondition>, actions: FilterRuleActions, } | { "op": "delete_filter_rule", id: string, } | { "op": "promote_to_library", document_id: string, } | { "op": "save_annotation", id: string, document_id: string, chapter_index: number, start_block: number, start_sentence: number, end_block: number, end_sentence: number, quote_text: string, note_text: string, color: string, } | { "op": "delete_annotation", id: string, } | { "op": "import_library_document", document_id: string, source_id: string | null, format: LibraryFormat, title: string, author: string | null, summary: string, published_at: number, blob_sha256: string | null, blob_mime: string | null, blob_bytes: number | null, total_chapters: number, linear_chapters: number, toc: Array<TocEntry>, language: string | null, isbn: string | null, publisher: string | null, revision_id: string, } | { "op": "attach_library_chapter", document_id: string, revision_id: string, chapter_index: number, part_index: number, total_parts: number, title: string, content_html_part: string, plain_text_part: string, is_nonlinear: boolean, source_href: string | null, chapter_key: string | null, expected_chapter_sha256: string | null, expected_char_count: number | null, } | { "op": "upsert_vocab_card", id: string, word: string, normalized_lemma: string, phonetic: string | null, definition: string, translation: string | null, document_id: string | null, chapter_index: number, block_index: number, sentence_index: number, context_sentence: string, source_title: string | null, fsrs: FsrsMemoryState, } | { "op": "delete_vocab_card", id: string, } | { "op": "record_vocab_review", review_id: string, card_id: string, rating: VocabReviewRating, reviewed_at: number, next_fsrs: FsrsMemoryState, } | { "op": "upsert_knowledge_entity", id: string, entity_kind: KnowledgeEntityKind, canonical_name: string, name_norm: string, aliases: Array<string>, description: string, } | { "op": "delete_knowledge_entity", id: string, } | { "op": "upsert_knowledge_edge", id: string, relation: KnowledgeRelation, from_entity_id: string, to_entity_id: string, strength_milli: number, evidence: Array<CitationAnchor>, } | { "op": "delete_knowledge_edge", id: string, relation: KnowledgeRelation, from_entity_id: string, to_entity_id: string, } | { "op": "save_synthesis_note", id: string, title: string, note_kind: SynthesisNoteKind, markdown: string, entity_ids: Array<string>, anchors: Array<CitationAnchor>, provenance: AgentProvenance | null, } | { "op": "delete_synthesis_note", id: string, };
+export type DomainCommand = { "op": "upsert_source", id: string, kind: SourceKind, title: string, site_url: string | null, feed_url: string | null, } | { "op": "upsert_source_capture_rule", source_id: string, rule: SiteCaptureRule, catalog_id: string | null, } | { "op": "delete_source_capture_rule", source_id: string, } | { "op": "upsert_subscription", id: string, source_id: string, folder: string, title_override: string | null, view_mode: ViewMode, is_muted: boolean, is_paused: boolean, sort_order: number, } | { "op": "remove_subscription", id: string, } | { "op": "ingest_document", id: string, source_id: string | null, kind: DocumentKind, canonical_url: string | null, title: string, author: string | null, summary: string, content_html: string, plain_text: string, published_at: number, published_at_estimated?: boolean | null, attachments?: Array<MediaAttachment> | null, thread_parent_id?: string | null, } | { "op": "attach_extracted_content", document_id: string, title: string | null, author: string | null, summary: string | null, content_html: string, plain_text: string, extractor_version: number, } | { "op": "set_document_state", document_id: string, is_read: boolean | null, is_starred: boolean | null, read_later: boolean | null, progress_observed_at: number | null, cursor: ReadingCursor | null, rule_id?: string | null, } | { "op": "set_document_view_mode", document_id: string, view_mode_override: ViewMode | null, rule_id?: string | null, } | { "op": "upsert_filter_rule", id: string, name: string, enabled: boolean, priority: number, scope: FilterScope, match_mode: FilterMatchMode, conditions: Array<FilterCondition>, actions: FilterRuleActions, } | { "op": "delete_filter_rule", id: string, } | { "op": "promote_to_library", document_id: string, } | { "op": "save_annotation", id: string, document_id: string, chapter_index: number, start_block: number, start_sentence: number, end_block: number, end_sentence: number, quote_text: string, note_text: string, color: string, revision_id?: string | null, } | { "op": "delete_annotation", id: string, } | { "op": "import_library_document", document_id: string, source_id: string | null, format: LibraryFormat, title: string, author: string | null, summary: string, published_at: number, blob_sha256: string | null, blob_mime: string | null, blob_bytes: number | null, total_chapters: number, linear_chapters: number, toc: Array<TocEntry>, language: string | null, isbn: string | null, publisher: string | null, revision_id: string, } | { "op": "attach_library_chapter", document_id: string, revision_id: string, chapter_index: number, part_index: number, total_parts: number, title: string, content_html_part: string, plain_text_part: string, is_nonlinear: boolean, source_href: string | null, chapter_key: string | null, expected_chapter_sha256: string | null, expected_char_count: number | null, } | { "op": "upsert_vocab_card", id: string, word: string, normalized_lemma: string, phonetic: string | null, definition: string, translation: string | null, document_id: string | null, chapter_index: number, block_index: number, sentence_index: number, context_sentence: string, source_title: string | null, fsrs: FsrsMemoryState, } | { "op": "delete_vocab_card", id: string, } | { "op": "record_vocab_review", review_id: string, card_id: string, rating: VocabReviewRating, reviewed_at: number, next_fsrs: FsrsMemoryState, } | { "op": "upsert_knowledge_entity", id: string, entity_kind: KnowledgeEntityKind, canonical_name: string, name_norm: string, aliases: Array<string>, description: string, } | { "op": "delete_knowledge_entity", id: string, } | { "op": "upsert_knowledge_edge", id: string, relation: KnowledgeRelation, from_entity_id: string, to_entity_id: string, strength_milli: number, evidence: Array<CitationAnchor>, } | { "op": "delete_knowledge_edge", id: string, relation: KnowledgeRelation, from_entity_id: string, to_entity_id: string, } | { "op": "save_synthesis_note", id: string, title: string, note_kind: SynthesisNoteKind, markdown: string, entity_ids: Array<string>, anchors: Array<CitationAnchor>, provenance: AgentProvenance | null, } | { "op": "delete_synthesis_note", id: string, };
 
 export type DomainEvent = { seq: number, event_id: string, hlc_ts: number, actor: EventActor, command: DomainCommand, };
 
@@ -254,6 +254,8 @@ export type UpdateFenceSettingsRequest = { strictness: FenceStrictness, anchor_p
 export type ContextPurpose = "instant_summary" | "spoiler_safe_chat" | "character_cards" | "daily_digest" | "entity_extraction" | "plugin_contribution";
 
 export type ReadingContextRequest = { document_id: string, purpose: ContextPurpose, query: string | null, max_spans: number, max_chars: number, include_footnotes: boolean, max_cursor: ReadingCursor | null, };
+
+export type ReadingContextResponse = { document_id: string, manifest: FenceManifest, spans: Array<FencedSpan>, };
 
 export type FencedSpan = { span_id: string, document_id: string, revision_id: string, chapter_index: number, block_index: number, sentence_index: number, char_start: number, char_end: number, text: string, chapter_title: string | null, injection_flagged: boolean, score: number, };
 
@@ -317,11 +319,15 @@ export type KnowledgeEdge = { id: string, relation: KnowledgeRelation, from_enti
 
 export type SynthesisNote = { id: string, title: string, note_kind: SynthesisNoteKind, markdown: string, entity_ids: Array<string>, anchors: Array<CitationAnchor>, provenance: AgentProvenance | null, updated_hlc: number, };
 
-export type AgentProposalKind = "entity" | "edge" | "note";
+export type AgentProposalKind = "entity" | "edge" | "note" | "annotation" | "vocab_card";
+
+export type AgentProposerKind = "synthesis" | "plugin" | "mcp";
+
+export type ProposedDomainCommand = { "op": "propose_knowledge_entity", entity_kind: KnowledgeEntityKind, canonical_name: string, aliases: Array<string>, description: string, base_updated_hlc: number | null, } | { "op": "propose_knowledge_edge", relation: KnowledgeRelation, from_entity_id: string, to_entity_id: string, strength_milli: number, evidence: Array<CitationAnchor>, base_updated_hlc: number | null, } | { "op": "propose_synthesis_note", title: string, note_kind: SynthesisNoteKind, markdown: string, entity_ids: Array<string>, anchors: Array<CitationAnchor>, } | { "op": "propose_annotation", document_id: string, chapter_index: number, start_block: number, start_sentence: number, end_block: number, end_sentence: number, quote_text: string, note_text: string, color: string, revision_id?: string | null, } | { "op": "propose_vocab_card", word: string, normalized_lemma: string, phonetic: string | null, definition: string, translation: string | null, document_id: string | null, chapter_index: number, block_index: number, sentence_index: number, context_sentence: string, source_title: string | null, };
 
 export type AgentProposalState = "draft" | "needs_confirmation" | "confirmed" | "discarded";
 
-export type AgentProposal = { id: string, proposal_kind: AgentProposalKind, payload_json: string, fence_fingerprint: string, scan_scope: ScanScope, state: AgentProposalState, created_at: number, updated_at: number, };
+export type AgentProposal = { id: string, proposal_kind: AgentProposalKind, payload_json: string, fence_fingerprint: string, scan_scope: ScanScope, state: AgentProposalState, proposer_kind: AgentProposerKind, proposer_id: string, created_at: number, updated_at: number, };
 
 export type TopicClusterView = { cluster_id: string, label: string, entity_ids: Array<string>, cohesion: number, size: number, };
 
@@ -367,17 +373,55 @@ export type PluginServiceDescriptor = { id: string, domain: PluginDomain, descri
 
 export type PluginManifestV1 = { schema_version: number, id: string, name: string, version: string, runtime: PluginRuntime, domains: Array<PluginDomain>, capabilities: Array<CapabilityRequest>, contributions: Array<PluginContribution>, services: Array<PluginServiceDescriptor>, entry_sha256: string | null, min_core_version: number, };
 
-export type PluginRecord = { plugin_id: string, manifest: PluginManifestV1, manifest_sha256: string, enabled: boolean, granted_capabilities: Array<Capability>, installed_at: number, updated_at: number, };
+export type PluginSignatureEnvelopeV1 = { alg: string, publisher_key_id: string, pubkey_hex: string, signature_hex: string, signed_at: number, };
 
-export type InstallPluginRequest = { manifest: PluginManifestV1, };
+export type PluginPackageV1 = { package_version: number, manifest_raw_json: string, manifest_sha256: string, wasm_base64?: string | null, signature?: PluginSignatureEnvelopeV1 | null, };
+
+export type PluginTrustRoot = { key_id: string, label: string, pubkey_hex: string, fingerprint_sha256: string, added_at: number, revoked_at: number | null, };
+
+export type AddPluginTrustRootRequest = { key_id: string, label: string, pubkey_hex: string, };
+
+export type PluginRegistryEntryV1 = { id: string, name: string, version: string, description: string, runtime: PluginRuntime, package_url: string, manifest_sha256: string, entry_sha256?: string | null, publisher_key_id: string, min_core_version: number, };
+
+export type PluginRegistryIndexV1 = { registry_version: number, registry_name: string, sequence: number, issued_at: number, expires_at: number, plugins: Array<PluginRegistryEntryV1>, signature: PluginSignatureEnvelopeV1, };
+
+export type FetchPluginRegistryRequest = { registry_url: string, };
+
+export type InstallPluginFromRegistryRequest = { registry_url: string, plugin_id: string, allow_downgrade?: boolean | null, allow_publisher_change?: boolean | null, };
+
+export type InstallPluginPackageRequest = { package: PluginPackageV1, allow_unsigned_dev?: boolean | null, allow_downgrade?: boolean | null, allow_publisher_change?: boolean | null, };
+
+export type PutPluginSecretRequest = { secret_key: string, secret_value: string, };
+
+export type PluginRecord = { plugin_id: string, manifest: PluginManifestV1, manifest_sha256: string, enabled: boolean, granted_capabilities: Array<Capability>, publisher_key_id?: string | null, publisher_pubkey_fingerprint?: string | null, signature_verified: boolean, signed_at?: number | null, installed_at: number, updated_at: number, };
+
+export type InstallPluginRequest = { manifest: PluginManifestV1, package?: PluginPackageV1 | null, allow_unsigned_dev?: boolean | null, allow_downgrade?: boolean | null, allow_publisher_change?: boolean | null, };
 
 export type GrantPluginCapabilitiesRequest = { capabilities: Array<Capability>, enabled: boolean, expires_in_days: number | null, };
 
-export type EvaluatePluginRequest = { document_id: string | null, contribution_id: string | null, invoke_capability: Capability | null, };
+export type EvaluatePluginRequest = { document_id: string | null, contribution_id: string | null, invoke_capability: Capability | null, user_input?: string | null, selection_text?: string | null, fuel_limit?: number | null, };
 
-export type EvaluatePluginResponse = { plugin_id: string, contribution_id: string | null, rendered_output: string, manifest: FenceManifest | null, };
+export type EvaluatePluginResponse = { plugin_id: string, contribution_id: string | null, rendered_output: string, manifest: FenceManifest | null, fuel_consumed?: number | null, runtime?: PluginRuntime | null, };
 
 export type PluginAuditDecision = "allow" | "deny";
 
 export type PluginCapabilityAuditEntry = { id: string, plugin_id: string, capability: string, decision: PluginAuditDecision, reason: string, payload_sha256: string | null, created_at: number, };
+
+export type McpAccessScope = "read_fenced_only" | "read_and_propose";
+
+export type McpTokenSummary = { id: string, user_id: string, label: string, token_prefix: string, scope: McpAccessScope, created_at: number, expires_at: number, last_used_at: number | null, revoked_at: number | null, };
+
+export type CreateMcpTokenRequest = { label: string, scope: McpAccessScope, expires_in_days: number | null, };
+
+export type CreateMcpTokenResponse = { token: McpTokenSummary, plaintext_token: string, };
+
+export type McpKnowledgeGraphView = { entities: Array<KnowledgeEntity>, edges: Array<KnowledgeEdge>, head_seq: number, };
+
+export type McpSubmitProposalRequest = { proposal_kind: AgentProposalKind, title: string, summary_md: string, document_id: string | null, max_cursor: ReadingCursor | null, citations: Array<CitationAnchor>, command: ProposedDomainCommand, };
+
+export type BackupBlobEntry = { sha256: string, byte_length: number, };
+
+export type BackupManifestV1 = { format_version: number, app_version: string, store_epoch: string, head_seq: number, events_count: number, documents_count: number, sqlite_sha256: string, sqlite_byte_length: number, blobs: Array<BackupBlobEntry>, uncached_remote_blobs: Array<string>, created_at: number, };
+
+export type BackupVerifyReport = { ok: boolean, store_epoch: string, head_seq: number, events_count: number, documents_count: number, sqlite_sha256: string, sqlite_byte_length: number, verified_blobs: number, uncached_remote_blobs: Array<string>, elapsed_ms: number, };
 

@@ -1,7 +1,9 @@
 use std::collections::{hash_map::RandomState, HashMap};
 use std::fmt::Write as _;
+use std::fs;
 use std::hash::BuildHasher;
-use std::net::{IpAddr, SocketAddr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,12 +13,13 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use lumi_core::{
-    agent::AiProviderService,
+    agent::{AiProviderService, FencedStoreView},
     blobs::CasBlobStore,
     db::control::sha256_hex,
     e2ee::E2eeSyncCoordinator,
     fetcher::{FetchConfig, DEFAULT_POLL_INTERVAL_MS},
     ingest::IngestionCoordinator,
+    models::PluginTrustRoot,
     net::SsrfGuard,
     secrets::SecretVault,
     translation::TranslationService,
@@ -27,6 +30,8 @@ const MAX_CONCURRENT_HEAVY_PARSES: usize = 4;
 const MAX_TENANT_HEAVY_PARSES: usize = 2;
 const MAX_CONCURRENT_BLOB_STREAMS: usize = 16;
 const MAX_TENANT_BLOB_STREAMS: usize = 4;
+const MAX_CONCURRENT_MCP_REQUESTS: usize = 16;
+const MAX_TENANT_MCP_REQUESTS: usize = 4;
 const MAX_CONCURRENT_ARGON2: usize = 4;
 const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -40,6 +45,8 @@ const CLIENT_ACCOUNT_BUCKET_CAPACITY: f64 = 6.0;
 const CLIENT_ACCOUNT_REFILL_PER_SEC: f64 = 0.2;
 const USER_E2EE_BUCKET_CAPACITY: f64 = 5.0;
 const USER_E2EE_REFILL_PER_SEC: f64 = 0.2;
+const MCP_TOKEN_REQUESTS_PER_WINDOW: u32 = 60;
+const MCP_TOKEN_WINDOW: Duration = Duration::from_secs(60);
 
 type TokenBucket = (f64, Instant);
 
@@ -159,21 +166,14 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 
 fn parse_header_ip(raw: &str) -> Option<IpAddr> {
     let trimmed = raw.trim().trim_matches('"').trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return Some(sock.ip());
-    }
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Ok(ip) = inner.parse::<IpAddr>() {
-            return Some(ip);
-        }
+        return inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
     }
-    None
+    // SocketAddr also handles a port on bracketed IPv6 addresses.
+    trimmed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
 }
 
 fn format_client_bucket_key(ip: IpAddr) -> String {
@@ -210,6 +210,22 @@ fn generate_boot_secret() -> [u8; 16] {
     secret[..8].copy_from_slice(&lo.to_le_bytes());
     secret[8..].copy_from_slice(&hi.to_le_bytes());
     secret
+}
+
+pub(crate) fn backup_selfcheck_name() -> String {
+    // The name is not an authentication secret; create_dir rejects any collision.
+    let mut bytes = generate_boot_secret();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // UUIDv4 version
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 9562 variant
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    format!(
+        ".selfcheck-{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 fn new_bucket_array<const N: usize>(capacity: f64) -> Box<[Mutex<TokenBucket>; N]> {
@@ -251,10 +267,208 @@ pub struct TenantContext {
     pub vault: Arc<SecretVault>,
     pub heavy_parse_semaphore: Arc<Semaphore>,
     pub blob_stream_semaphore: Arc<Semaphore>,
+    pub mcp_semaphore: Arc<Semaphore>,
+}
+
+struct McpRateWindow {
+    started: Instant,
+    counts: HashMap<String, u32>,
+}
+
+impl McpRateWindow {
+    fn charge(&mut self, token_id: &str, now: Instant) -> LumiResult<()> {
+        if now.duration_since(self.started) >= MCP_TOKEN_WINDOW {
+            self.started = now;
+            self.counts = HashMap::new();
+        }
+        let count = self.counts.entry(token_id.to_owned()).or_default();
+        if *count >= MCP_TOKEN_REQUESTS_PER_WINDOW {
+            return Err(LumiError::retryable(
+                ErrorCode::RateLimited,
+                "Too many requests for this MCP token; please retry shortly",
+            ));
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+pub struct TenantRegistry {
+    data_dir: PathBuf,
+    opened: RwLock<HashMap<String, TenantContext>>,
+    mcp_rate_window: Mutex<McpRateWindow>,
+    mcp_global_semaphore: Arc<Semaphore>,
+}
+
+impl TenantRegistry {
+    fn new(data_dir: PathBuf) -> LumiResult<Self> {
+        fs::create_dir_all(data_dir.join("users"))?;
+        let registry = Self {
+            data_dir,
+            opened: RwLock::new(HashMap::new()),
+            mcp_rate_window: Mutex::new(McpRateWindow {
+                started: Instant::now(),
+                counts: HashMap::new(),
+            }),
+            mcp_global_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_REQUESTS)),
+        };
+        for entry in fs::read_dir(registry.backups_staging_root()?)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".selfcheck-")
+                && entry.file_type()?.is_dir()
+            {
+                if let Err(error) = fs::remove_dir_all(entry.path()) {
+                    tracing::warn!(%error, path = %entry.path().display(), "Could not remove stale backup self-check");
+                }
+            }
+        }
+        Ok(registry)
+    }
+
+    /// Counts only authenticated MCP token IDs, with independent quotas in each fixed window.
+    pub fn check_mcp_token_rate_limit(&self, token_id: &str) -> LumiResult<()> {
+        self.mcp_rate_window.lock().charge(token_id, Instant::now())
+    }
+
+    /// Acquires per-tenant (4 max) ahead of global (16 max) MCP execution permits within 5s.
+    pub async fn acquire_mcp_permits(
+        &self,
+        tenant: &TenantContext,
+    ) -> LumiResult<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        acquire_two_permits(
+            &tenant.mcp_semaphore,
+            &self.mcp_global_semaphore,
+            SEMAPHORE_ACQUIRE_TIMEOUT,
+            "MCP concurrency limit reached; please retry shortly",
+        )
+        .await
+    }
+
+    pub fn tenant_db_path(&self, user_id: &str) -> LumiResult<PathBuf> {
+        if user_id.is_empty()
+            || !user_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(LumiError::new(
+                ErrorCode::Unauthorized,
+                "Invalid server-derived user identifier",
+            ));
+        }
+        Ok(self
+            .data_dir
+            .join("users")
+            .join(user_id)
+            .join("lumi.sqlite"))
+    }
+
+    pub fn backups_staging_root(&self) -> LumiResult<PathBuf> {
+        let path = self.data_dir.join("backups");
+        fs::create_dir_all(&path)?;
+        if !fs::symlink_metadata(&path)?.file_type().is_dir() {
+            return Err(LumiError::new(
+                ErrorCode::StorageError,
+                "Backup staging root is not a regular directory",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn load_tenant(&self, user_id: &str, control: &ControlStore) -> LumiResult<TenantContext> {
+        let db_path = self.tenant_db_path(user_id)?;
+        if let Some(existing) = self.opened.read().get(user_id) {
+            return Ok(existing.clone());
+        }
+
+        let mut opened = self.opened.write();
+        if let Some(existing) = opened.get(user_id) {
+            return Ok(existing.clone());
+        }
+
+        let user_root = self.data_dir.join("users").join(user_id);
+        fs::create_dir_all(&user_root)?;
+        let store = Arc::new(UserStore::open(db_path)?);
+        let cas = Arc::new(CasBlobStore::new(user_root.join("blobs"))?);
+        let vault = Arc::new(SecretVault::new(user_root.join("secrets.json")));
+        let roots = control.list_plugin_trust_roots()?;
+        reconcile_tenant_trust_roots(&store, &vault, &roots)?;
+
+        let ctx = TenantContext {
+            store,
+            cas,
+            vault,
+            heavy_parse_semaphore: Arc::new(Semaphore::new(MAX_TENANT_HEAVY_PARSES)),
+            blob_stream_semaphore: Arc::new(Semaphore::new(MAX_TENANT_BLOB_STREAMS)),
+            mcp_semaphore: Arc::new(Semaphore::new(MAX_TENANT_MCP_REQUESTS)),
+        };
+        opened.insert(user_id.to_owned(), ctx.clone());
+        Ok(ctx)
+    }
+
+    pub fn sweep_revoked_trust_roots_across_tenants(&self, roots: &[PluginTrustRoot]) {
+        let entries = match fs::read_dir(self.data_dir.join("users")) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "Could not enumerate tenants for plugin trust reconciliation");
+                return;
+            }
+        };
+        for entry in entries {
+            let result = (|| -> LumiResult<()> {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    return Ok(());
+                }
+                let name = entry.file_name();
+                let Some(user_id) = name.to_str() else {
+                    return Ok(());
+                };
+                let Ok(db_path) = self.tenant_db_path(user_id) else {
+                    return Ok(());
+                };
+                // Reuse a live vault's lock, and exclude concurrent opens/sweeps while
+                // temporarily opening an unloaded store. Don't cache every user at boot.
+                let opened = self.opened.upgradable_read();
+                if let Some(ctx) = opened.get(user_id) {
+                    return reconcile_tenant_trust_roots(&ctx.store, &ctx.vault, roots);
+                }
+                match fs::symlink_metadata(&db_path) {
+                    Ok(meta) if !meta.file_type().is_file() => return Ok(()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {}
+                }
+                let store = UserStore::open(&db_path)?;
+                let vault = SecretVault::new(db_path.with_file_name("secrets.json"));
+                reconcile_tenant_trust_roots(&store, &vault, roots)
+            })();
+            if let Err(error) = result {
+                tracing::warn!(%error, "Plugin trust reconciliation failed for a tenant");
+            }
+        }
+    }
+}
+
+fn reconcile_tenant_trust_roots(
+    store: &UserStore,
+    vault: &SecretVault,
+    roots: &[PluginTrustRoot],
+) -> LumiResult<()> {
+    let disabled = FencedStoreView::new(store).reconcile_revoked_trust_roots(roots)?;
+    let mut result = Ok(());
+    for plugin_id in disabled {
+        if let Err(error) = vault.remove_prefix(&format!("plugin/{plugin_id}/secret/")) {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 pub struct AppState {
-    data_dir: PathBuf,
+    pub tenants: TenantRegistry,
     pub control: ControlStore,
     pub ingestor: Arc<IngestionCoordinator>,
     pub ssrf_guard: SsrfGuard,
@@ -266,7 +480,6 @@ pub struct AppState {
     pub argon2_semaphore: Arc<Semaphore>,
     trusted_proxies: Vec<IpPrefix>,
     boot_secret: [u8; 16],
-    tenants: RwLock<HashMap<String, TenantContext>>,
     client_auth_buckets: Box<[Mutex<TokenBucket>; CLIENT_AUTH_STRIPES]>,
     client_account_buckets: Box<[Mutex<TokenBucket>; CLIENT_ACCOUNT_STRIPES]>,
     user_e2ee_buckets: Box<[Mutex<TokenBucket>; USER_E2EE_STRIPES]>,
@@ -315,9 +528,10 @@ impl AppState {
         poll_interval_ms: i64,
         trusted_proxies: Vec<IpPrefix>,
     ) -> LumiResult<Arc<Self>> {
-        let root = data_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(root.join("users"))?;
+        let root = data_dir.as_ref();
+        let tenants = TenantRegistry::new(root.to_path_buf())?;
         let control = ControlStore::open(root.join("control.sqlite"))?;
+        tenants.sweep_revoked_trust_roots_across_tenants(&control.list_plugin_trust_roots()?);
         let ingestor = IngestionCoordinator::with_poll_interval_ms(
             guard.clone(),
             fetch_config,
@@ -327,7 +541,7 @@ impl AppState {
         let ai = Arc::new(AiProviderService::new(guard.clone()));
         let e2ee = Arc::new(E2eeSyncCoordinator::new(guard.clone()));
         Ok(Arc::new(Self {
-            data_dir: root,
+            tenants,
             control,
             ingestor,
             ssrf_guard: guard,
@@ -339,7 +553,6 @@ impl AppState {
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
             trusted_proxies,
             boot_secret: generate_boot_secret(),
-            tenants: RwLock::new(HashMap::new()),
             client_auth_buckets: new_bucket_array(CLIENT_AUTH_BUCKET_CAPACITY),
             client_account_buckets: new_bucket_array(CLIENT_ACCOUNT_BUCKET_CAPACITY),
             user_e2ee_buckets: new_bucket_array(USER_E2EE_BUCKET_CAPACITY),
@@ -411,8 +624,11 @@ impl AppState {
                 .get("x-real-ip")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_header_ip)
+                .map(canonicalize_ip)
             {
-                return format_client_bucket_key(real_ip);
+                if !self.is_trusted_proxy(real_ip) {
+                    return format_client_bucket_key(real_ip);
+                }
             }
         }
         format_client_bucket_key(peer_ip)
@@ -530,46 +746,13 @@ impl AppState {
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        &self.tenants.data_dir
     }
 
     /// Resolves the isolated SQLite store, CAS blob directory, SecretVault, and per-tenant
     /// semaphores for a server-verified `user_id`. Rejects path-unsafe characters as defense in depth.
     pub fn tenant(&self, verified_user_id: &str) -> LumiResult<TenantContext> {
-        if verified_user_id.is_empty()
-            || !verified_user_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err(LumiError::new(
-                ErrorCode::Unauthorized,
-                "Invalid server-derived user identifier",
-            ));
-        }
-
-        if let Some(existing) = self.tenants.read().get(verified_user_id) {
-            return Ok(existing.clone());
-        }
-
-        let mut guard = self.tenants.write();
-        if let Some(existing) = guard.get(verified_user_id) {
-            return Ok(existing.clone());
-        }
-
-        let user_root = self.data_dir.join("users").join(verified_user_id);
-        std::fs::create_dir_all(&user_root)?;
-        let store = Arc::new(UserStore::open(user_root.join("lumi.sqlite"))?);
-        let cas = Arc::new(CasBlobStore::new(user_root.join("blobs"))?);
-        let vault = Arc::new(SecretVault::new(user_root.join("secrets.json")));
-        let ctx = TenantContext {
-            store,
-            cas,
-            vault,
-            heavy_parse_semaphore: Arc::new(Semaphore::new(MAX_TENANT_HEAVY_PARSES)),
-            blob_stream_semaphore: Arc::new(Semaphore::new(MAX_TENANT_BLOB_STREAMS)),
-        };
-        guard.insert(verified_user_id.to_string(), ctx.clone());
-        Ok(ctx)
+        self.tenants.load_tenant(verified_user_id, &self.control)
     }
 
     pub fn user_store(&self, verified_user_id: &str) -> LumiResult<Arc<UserStore>> {
@@ -663,5 +846,68 @@ mod tests {
             trusted.extract_client_bucket_key(&v6_hdrs, Some(peer)),
             "v6:2001:db8:12:34::/64"
         );
+    }
+
+    #[test]
+    fn x_real_ip_cannot_select_another_trusted_proxy_bucket() {
+        let dir = tempdir().unwrap();
+        let state = AppState::open_with_trusted_proxies(
+            dir.path(),
+            SsrfGuard::default(),
+            FetchConfig::default(),
+            60_000,
+            parse_trusted_proxies("127.0.0.1, 10.0.0.0/8"),
+        )
+        .unwrap();
+        let peer = Some("10.1.2.3:41234".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        for raw in ["::ffff:127.0.0.1", "[::ffff:127.0.0.1]:8080", "127.0.0.1"] {
+            headers.insert("x-real-ip", HeaderValue::from_static(raw));
+            assert_eq!(
+                state.extract_client_bucket_key(&headers, peer),
+                "v4:10.1.2.3/32"
+            );
+        }
+        for raw in ["[2001:db8::1]", "[2001:db8::1]:8080"] {
+            headers.insert("x-real-ip", HeaderValue::from_static(raw));
+            assert_eq!(
+                state.extract_client_bucket_key(&headers, peer),
+                "v6:2001:db8:0:0::/64"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_token_rate_limit_is_per_token_and_resets_after_one_minute() {
+        let dir = tempdir().unwrap();
+        let registry = TenantRegistry::new(dir.path().to_path_buf()).unwrap();
+        for _ in 0..60 {
+            registry.check_mcp_token_rate_limit("first").unwrap();
+        }
+        assert_eq!(
+            registry
+                .check_mcp_token_rate_limit("first")
+                .unwrap_err()
+                .code(),
+            ErrorCode::RateLimited
+        );
+        registry.check_mcp_token_rate_limit("second").unwrap();
+        let mut window = registry.mcp_rate_window.lock();
+        let next_window_start = window.started + MCP_TOKEN_WINDOW;
+        window.charge("first", next_window_start).unwrap();
+    }
+
+    #[test]
+    fn startup_removes_stale_selfcheck_directories_only() {
+        let dir = tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let stale = backups.join(".selfcheck-interrupted");
+        let saved = backups.join("saved");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("partial.sqlite"), b"incomplete").unwrap();
+        fs::create_dir(&saved).unwrap();
+        TenantRegistry::new(dir.path().to_path_buf()).unwrap();
+        assert!(!stale.exists());
+        assert!(saved.is_dir());
     }
 }

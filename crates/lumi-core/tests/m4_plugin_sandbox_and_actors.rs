@@ -266,6 +266,7 @@ fn event_actor_command_matrix_enforces_agent_plugin_and_scheduler_boundaries() {
         quote_text: "Body text.".to_owned(),
         note_text: "Note".to_owned(),
         color: "amber".to_owned(),
+        revision_id: None,
     };
     let cmd_note = DomainCommand::SaveSynthesisNote {
         id: "note-matrix-1".to_owned(),
@@ -510,7 +511,7 @@ fn event_actor_command_matrix_enforces_agent_plugin_and_scheduler_boundaries() {
     // Local origination with `EventActor::Unknown` is also strictly forbidden.
     let unknown_local_err = env
         .store
-        .commit_events(EventActor::Unknown, &[cmd_ent_a])
+        .commit_events(EventActor::unknown(), &[cmd_ent_a])
         .expect_err("local commit as Unknown actor must fail");
     assert_eq!(unknown_local_err.code(), ErrorCode::Forbidden);
 }
@@ -631,8 +632,18 @@ async fn zero_privilege_default_denies_and_audits_ungranted_fenced_context() {
         }],
     );
 
-    let installed = install_plugin(&view, &env.ssrf, &InstallPluginRequest { manifest })
-        .expect("install plugin");
+    let installed = install_plugin(
+        &view,
+        &env.ssrf,
+        &InstallPluginRequest {
+            manifest,
+            package: None,
+            allow_unsigned_dev: Some(true),
+            allow_downgrade: None,
+            allow_publisher_change: None,
+        },
+    )
+    .expect("install plugin");
     assert!(
         !installed.enabled,
         "newly installed plugin must start disabled"
@@ -654,6 +665,7 @@ async fn zero_privilege_default_denies_and_audits_ungranted_fenced_context() {
             document_id: Some("book-zp-1".to_owned()),
             contribution_id: Some("panel_main".to_owned()),
             invoke_capability: Some(Capability::ReadFencedContext { max_spans: 4 }),
+            ..Default::default()
         },
     )
     .await
@@ -685,6 +697,7 @@ async fn zero_privilege_default_denies_and_audits_ungranted_fenced_context() {
             document_id: Some("book-zp-1".to_owned()),
             contribution_id: Some("panel_main".to_owned()),
             invoke_capability: Some(Capability::ReadFencedContext { max_spans: 4 }),
+            ..Default::default()
         },
     )
     .await
@@ -773,6 +786,10 @@ fn cross_plugin_secret_isolation_and_audit_trails() {
         &env.ssrf,
         &InstallPluginRequest {
             manifest: alpha_manifest,
+            package: None,
+            allow_unsigned_dev: Some(true),
+            allow_downgrade: None,
+            allow_publisher_change: None,
         },
     )
     .expect("install alpha");
@@ -781,6 +798,10 @@ fn cross_plugin_secret_isolation_and_audit_trails() {
         &env.ssrf,
         &InstallPluginRequest {
             manifest: alpha_ext_manifest,
+            package: None,
+            allow_unsigned_dev: Some(true),
+            allow_downgrade: None,
+            allow_publisher_change: None,
         },
     )
     .expect("install alpha_ext");
@@ -879,6 +900,10 @@ async fn granted_reader_panel_is_spoiler_fenced_and_manifest_upgrade_clears_gran
         &env.ssrf,
         &InstallPluginRequest {
             manifest: manifest_v1,
+            package: None,
+            allow_unsigned_dev: Some(true),
+            allow_downgrade: None,
+            allow_publisher_change: None,
         },
     )
     .expect("install v1");
@@ -908,6 +933,7 @@ async fn granted_reader_panel_is_spoiler_fenced_and_manifest_upgrade_clears_gran
             document_id: Some("book-panel-1".to_owned()),
             contribution_id: Some("fenced_preview".to_owned()),
             invoke_capability: None,
+            ..Default::default()
         },
     )
     .await
@@ -941,6 +967,7 @@ async fn granted_reader_panel_is_spoiler_fenced_and_manifest_upgrade_clears_gran
             document_id: Some("book-panel-1".to_owned()),
             contribution_id: Some("fenced_preview".to_owned()),
             invoke_capability: Some(Capability::ReadFencedContext { max_spans: 16 }),
+            ..Default::default()
         },
     )
     .await
@@ -962,6 +989,10 @@ async fn granted_reader_panel_is_spoiler_fenced_and_manifest_upgrade_clears_gran
         &env.ssrf,
         &InstallPluginRequest {
             manifest: manifest_v2,
+            package: None,
+            allow_unsigned_dev: Some(true),
+            allow_downgrade: None,
+            allow_publisher_change: None,
         },
     )
     .expect("upgrade to v2");
@@ -992,6 +1023,7 @@ async fn granted_reader_panel_is_spoiler_fenced_and_manifest_upgrade_clears_gran
             document_id: Some("book-panel-1".to_owned()),
             contribution_id: Some("fenced_preview".to_owned()),
             invoke_capability: None,
+            ..Default::default()
         },
     )
     .await

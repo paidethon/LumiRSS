@@ -2069,6 +2069,7 @@ fn annotation(
         quote_text: "Pinned quote".into(),
         note_text: note_text.into(),
         color: color.into(),
+        revision_id: None,
     }
 }
 

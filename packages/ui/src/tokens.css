@@ -17,6 +17,12 @@
   --lumi-radius-sm: 4px;
   --lumi-radius-md: 6px;
   --lumi-radius-lg: 8px;
+  --lumi-safe-top: env(safe-area-inset-top, 0px);
+  --lumi-safe-right: env(safe-area-inset-right, 0px);
+  --lumi-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --lumi-safe-left: env(safe-area-inset-left, 0px);
+  --lumi-touch-min: 44px;
+  --lumi-mobile-nav-height: 58px;
   --lumi-font-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   --lumi-font-serif: "Source Serif 4", "Noto Serif SC", "Songti SC", Georgia, serif;
 }

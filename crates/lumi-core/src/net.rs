@@ -1,10 +1,167 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 use ipnet::{Ipv4Net, Ipv6Net};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 
-use crate::error::{ErrorCode, LumiError, LumiResult};
+use crate::error::{ErrorCode, LumiError, LumiResult, PUBLIC_SSRF_BLOCKED_MESSAGE};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsIpPolicy {
+    PublicOnly,
+    NonPublicOnly,
+    PermitPrivateAndPublicNonMetadata,
+}
+
+/// Returns true for cloud metadata, link-local, and transition tunnel addresses that must
+/// always be rejected even when private/local endpoints are permitted (e.g. local Ollama).
+pub fn is_metadata_ip(ip: IpAddr) -> bool {
+    fn blocked_v4(v4: Ipv4Addr) -> bool {
+        let octs = v4.octets();
+        v4.is_link_local()
+            || v4 == Ipv4Addr::new(100, 100, 100, 200)
+            || (octs[0] == 192 && octs[1] == 88 && octs[2] == 99)
+    }
+    match ip {
+        IpAddr::V4(v4) => blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let nat64_v4 = (segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]).then(|| {
+                let [a, b] = segs[6].to_be_bytes();
+                let [c, d] = segs[7].to_be_bytes();
+                Ipv4Addr::new(a, b, c, d)
+            });
+            let compat_v4 =
+                (segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback())
+                    .then(|| {
+                        let [a, b] = segs[6].to_be_bytes();
+                        let [c, d] = segs[7].to_be_bytes();
+                        Ipv4Addr::new(a, b, c, d)
+                    });
+            v6.is_unicast_link_local()
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || v6.to_ipv4_mapped().is_some_and(blocked_v4)
+                || compat_v4.is_some_and(blocked_v4)
+                || nat64_v4.is_some_and(blocked_v4)
+                || segs[..3] == [0x0064, 0xff9b, 1]
+                || segs[0] == 0x2002
+                || segs[..2] == [0x2001, 0]
+        }
+    }
+}
+
+/// Explicit positive allowlist for strictly local/private endpoints (used for ungranted local
+/// Ollama with `DnsIpPolicy::NonPublicOnly`):
+/// - IPv4 loopback `127.0.0.0/8`
+/// - RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+/// - RFC 6598 CGNAT `100.64.0.0/10` (excluding `100.100.100.200` metadata)
+/// - IPv6 loopback `::1` and ULA `fc00::/7` (excluding `fd00:ec2::254` metadata)
+/// - IPv4-mapped IPv6 `::ffff:a.b.c.d` where `a.b.c.d` satisfies the IPv4 allowlist
+///
+/// Explicitly excludes metadata (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`,
+/// `fd00:ec2::254`), `192.88.99.0/24` 6to4 relay, `2002::/16` 6to4, `2001::/32` Teredo,
+/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), unspecified, multicast, documentation, and public IPs.
+pub fn is_strictly_local_or_private_ip(ip: IpAddr) -> bool {
+    if is_metadata_ip(ip) {
+        return false;
+    }
+    fn allow_v4(v4: Ipv4Addr) -> bool {
+        let [a, b, ..] = v4.octets();
+        a == 127
+            || a == 10
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 100 && (64..=127).contains(&b))
+    }
+    match ip {
+        IpAddr::V4(v4) => allow_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return allow_v4(mapped);
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+pub fn validate_ip_for_dns_policy(ip: IpAddr, policy: DnsIpPolicy) -> LumiResult<()> {
+    if is_metadata_ip(ip) {
+        return Err(LumiError::new(
+            ErrorCode::SsrfBlocked,
+            PUBLIC_SSRF_BLOCKED_MESSAGE,
+        ));
+    }
+    match policy {
+        DnsIpPolicy::PublicOnly => SsrfGuard::ensure_public_ip(ip)
+            .map_err(|_| LumiError::new(ErrorCode::SsrfBlocked, PUBLIC_SSRF_BLOCKED_MESSAGE)),
+        DnsIpPolicy::NonPublicOnly => {
+            if is_strictly_local_or_private_ip(ip) {
+                Ok(())
+            } else {
+                Err(LumiError::new(
+                    ErrorCode::SsrfBlocked,
+                    PUBLIC_SSRF_BLOCKED_MESSAGE,
+                ))
+            }
+        }
+        DnsIpPolicy::PermitPrivateAndPublicNonMetadata => Ok(()),
+    }
+}
+
+/// Connect-time tri-mode DNS resolver enforcing SSRF and egress IP policies during the single
+/// socket connection lookup (eliminating DNS-rebinding TOCTOU windows).
+#[derive(Debug, Clone)]
+pub struct SsrfSafeDnsResolver {
+    expected_host: Option<String>,
+    policy: DnsIpPolicy,
+}
+
+impl SsrfSafeDnsResolver {
+    pub fn new(expected_host: Option<String>, policy: DnsIpPolicy) -> Self {
+        Self {
+            expected_host: expected_host.map(|h| normalize_host_str(&h)),
+            policy,
+        }
+    }
+
+    pub fn public_only() -> Self {
+        Self {
+            expected_host: None,
+            policy: DnsIpPolicy::PublicOnly,
+        }
+    }
+}
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host_ok = match &self.expected_host {
+            Some(expected) => expected == &normalize_host_str(name.as_str()),
+            None => true,
+        };
+        let policy = self.policy;
+        Box::pin(async move {
+            if !host_ok {
+                return Err(
+                    LumiError::new(ErrorCode::SsrfBlocked, PUBLIC_SSRF_BLOCKED_MESSAGE).into(),
+                );
+            }
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(LumiError::retryable(
+                    ErrorCode::FetchFailed,
+                    "Host resolved to zero addresses",
+                )
+                .into());
+            }
+            for addr in &addrs {
+                validate_ip_for_dns_policy(addr.ip(), policy)?;
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AllowlistPolicy {
@@ -467,5 +624,82 @@ mod tests {
                 .code(),
             ErrorCode::SsrfBlocked
         );
+    }
+
+    #[test]
+    fn enforces_tri_mode_dns_ip_policy_and_metadata_exclusions() {
+        assert!(is_metadata_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_metadata_ip("100.100.100.200".parse().unwrap()));
+        assert!(is_metadata_ip("192.88.99.1".parse().unwrap()));
+        assert!(is_metadata_ip("fe80::1".parse().unwrap()));
+        assert!(is_metadata_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_metadata_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));
+        assert!(is_metadata_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_metadata_ip("2002:0a00:0001::1".parse().unwrap()));
+        assert!(is_metadata_ip("2001::1".parse().unwrap()));
+        assert!(is_metadata_ip("::ffff:169.254.169.254".parse().unwrap()));
+
+        for private_ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+        ] {
+            let ip: IpAddr = private_ip.parse().unwrap();
+            assert!(is_strictly_local_or_private_ip(ip), "{private_ip}");
+            assert!(validate_ip_for_dns_policy(ip, DnsIpPolicy::NonPublicOnly).is_ok());
+            assert!(
+                validate_ip_for_dns_policy(ip, DnsIpPolicy::PermitPrivateAndPublicNonMetadata)
+                    .is_ok()
+            );
+            assert!(validate_ip_for_dns_policy(ip, DnsIpPolicy::PublicOnly).is_err());
+        }
+
+        for excluded in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "100.100.100.200",
+            "192.88.99.1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:0a00:0001::1",
+            "2001::1",
+            "::ffff:1.1.1.1",
+            "::ffff:100.100.100.200",
+            "192.0.2.1",
+            "172.15.255.255",
+            "172.32.0.1",
+        ] {
+            let ip: IpAddr = excluded.parse().unwrap();
+            assert!(!is_strictly_local_or_private_ip(ip), "{excluded}");
+            assert!(validate_ip_for_dns_policy(ip, DnsIpPolicy::NonPublicOnly).is_err());
+        }
+
+        let public_ip: IpAddr = "1.1.1.1".parse().unwrap();
+        assert!(validate_ip_for_dns_policy(public_ip, DnsIpPolicy::PublicOnly).is_ok());
+        assert!(validate_ip_for_dns_policy(
+            public_ip,
+            DnsIpPolicy::PermitPrivateAndPublicNonMetadata
+        )
+        .is_ok());
+        let meta_ip: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(validate_ip_for_dns_policy(
+            meta_ip,
+            DnsIpPolicy::PermitPrivateAndPublicNonMetadata
+        )
+        .is_err());
     }
 }

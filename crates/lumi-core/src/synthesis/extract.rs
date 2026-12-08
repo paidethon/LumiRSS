@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 
 use chrono::Utc;
 use regex::Regex;
+use uuid::Uuid;
 
+use crate::agent::raw_access::{knowledge_edge_strength, ProposalTargetCas};
 use crate::agent::{
     deterministic_knowledge_edge_id, deterministic_knowledge_entity_id, normalize_entity_name,
     FencedContextBundle, FencedStoreView,
@@ -12,13 +14,17 @@ use crate::error::{ErrorCode, LumiError, LumiResult};
 use crate::intelligence::tokenize_mixed;
 use crate::models::{
     AgentCardsRequest, AgentCardsResponse, AgentProposal, AgentProposalKind, AgentProposalState,
-    AgentProvenance, CharacterConceptCard, CitationAnchor, CommitBatchResponse, ContextPurpose,
-    DomainCommand, ExtractKnowledgeRequest, ExtractKnowledgeResponse, KnowledgeEdge,
-    KnowledgeEntity, KnowledgeEntityKind, KnowledgeRelation, MergeKnowledgeEntityRequest,
-    ReadingContextRequest, ScanScope, SynthesisNote, SynthesisNoteKind,
+    AgentProposerKind, AgentProvenance, CharacterConceptCard, CitationAnchor, CitationState,
+    CitedStatement, CommitBatchResponse, ContextPurpose, DomainCommand, ExtractKnowledgeRequest,
+    ExtractKnowledgeResponse, KnowledgeEdge, KnowledgeEntity, KnowledgeEntityKind,
+    KnowledgeRelation, MergeKnowledgeEntityRequest, ProposedDomainCommand, ReadingContextRequest,
+    ScanScope, SynthesisNote, SynthesisNoteKind,
 };
+use crate::vocab::initial_fsrs_state;
 
-use super::summarize::matching_highlight_span;
+use super::summarize::{
+    check_completion_authorization, matching_highlight_span, scan_or_block, CompletionCheck,
+};
 use super::{bounded_context, evidence_bytes, markdown_inline, sha256, LOCAL_PROVIDER};
 
 const MAX_DOCS: usize = 50;
@@ -80,6 +86,32 @@ pub fn build_character_concept_cards(
     view: &FencedStoreView<'_>,
     req: &AgentCardsRequest,
 ) -> LumiResult<AgentCardsResponse> {
+    build_character_concept_cards_with_options(view, req, true)
+}
+
+pub fn build_character_concept_cards_with_options(
+    view: &FencedStoreView<'_>,
+    req: &AgentCardsRequest,
+    persist_proposals: bool,
+) -> LumiResult<AgentCardsResponse> {
+    build_character_concept_cards_attributed(
+        view,
+        req,
+        persist_proposals,
+        AgentProposerKind::Synthesis,
+        "lumi-synthesis",
+        None,
+    )
+}
+
+pub(crate) fn build_character_concept_cards_attributed(
+    view: &FencedStoreView<'_>,
+    req: &AgentCardsRequest,
+    persist_proposals: bool,
+    proposer_kind: AgentProposerKind,
+    proposer_id: &str,
+    before_write: Option<CompletionCheck<'_>>,
+) -> LumiResult<AgentCardsResponse> {
     let bundle = view.assemble_reading_context(&ReadingContextRequest {
         document_id: req.document_id.clone(),
         purpose: ContextPurpose::CharacterCards,
@@ -100,6 +132,7 @@ pub fn build_character_concept_cards(
         return Ok(response);
     }
 
+    let guard = view.build_output_fence_guard(bundle.anchor(), None)?;
     let highlights = view.fenced_highlights(&req.document_id, req.max_cursor.as_ref())?;
     let mut samples = samples_from_bundle(view, &bundle);
     for item in highlights {
@@ -147,35 +180,66 @@ pub fn build_character_concept_cards(
                 .collect(),
             anchors: info.anchors.iter().cloned().collect(),
         };
-        let entity_id = deterministic_knowledge_entity_id(key.0, &key.1);
-        let note_key = sha256(format!("{}\0{entity_id}", req.document_id));
-        let note = SynthesisNote {
-            id: format!("card_{}", &note_key[..24]),
-            title: name,
-            note_kind: if key.0 == KnowledgeEntityKind::Person {
+        scan_or_block(
+            &guard,
+            &format!("{}\n{}", card.canonical_name, card.summary),
+        )?;
+        if persist_proposals {
+            let entity_id = deterministic_knowledge_entity_id(key.0, &key.1);
+            let note_kind = if key.0 == KnowledgeEntityKind::Person {
                 SynthesisNoteKind::CharacterCard
             } else {
                 SynthesisNoteKind::ThesisCard
-            },
-            markdown: markdown_inline(&card.summary),
-            entity_ids: vec![entity_id],
-            anchors: card.anchors.clone(),
-            provenance: Some(AgentProvenance {
-                agent_id: AGENT_ID.into(),
-                model_id: LOCAL_PROVIDER.into(),
-                fence_fingerprint: fingerprint.to_owned(),
-                generated_at: now,
-                confirmed_at: None,
-            }),
-            updated_hlc: 0,
-        };
-        view.insert_agent_proposal(
-            AgentProposalKind::Note,
-            &serde_json::to_string(&note)?,
-            fingerprint,
-            ScanScope::Full,
-        )?;
-        response.proposals_created += 1;
+            };
+            let body_md = markdown_inline(&card.summary);
+            if proposer_kind == AgentProposerKind::Synthesis {
+                let note_key = sha256(format!("{}\0{entity_id}", req.document_id));
+                let note = SynthesisNote {
+                    id: format!("card_{}", &note_key[..24]),
+                    title: name,
+                    note_kind,
+                    markdown: body_md,
+                    entity_ids: vec![entity_id],
+                    anchors: card.anchors.clone(),
+                    provenance: Some(AgentProvenance {
+                        agent_id: AGENT_ID.into(),
+                        model_id: LOCAL_PROVIDER.into(),
+                        fence_fingerprint: fingerprint.to_owned(),
+                        generated_at: now,
+                        confirmed_at: None,
+                    }),
+                    updated_hlc: 0,
+                };
+                let payload_json = serde_json::to_string(&note)?;
+                check_completion_authorization(before_write)?;
+                view.insert_agent_proposal(
+                    AgentProposalKind::Note,
+                    &payload_json,
+                    fingerprint,
+                    ScanScope::Full,
+                )?;
+            } else {
+                let proposed = ProposedDomainCommand::ProposeSynthesisNote {
+                    title: name,
+                    note_kind,
+                    markdown: body_md,
+                    entity_ids: vec![entity_id],
+                    anchors: card.anchors.clone(),
+                };
+                let payload_json = serde_json::to_string(&proposed)?;
+                check_completion_authorization(before_write)?;
+                view.insert_attributed_agent_proposal(
+                    AgentProposalKind::Note,
+                    &payload_json,
+                    fingerprint,
+                    ScanScope::Full,
+                    AgentProposalState::NeedsConfirmation,
+                    proposer_kind,
+                    proposer_id,
+                )?;
+            }
+            response.proposals_created += 1;
+        }
         response.cards.push(card);
     }
     Ok(response)
@@ -246,24 +310,23 @@ pub fn extract_knowledge(
                 description: info.summary,
                 updated_hlc: 0,
             };
-            (key, (entity, info.count))
+            (key, entity)
         })
         .collect();
     let mut pairs: Vec<_> = pairs.into_iter().collect();
     pairs.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
     let mut edges = Vec::new();
     for ((lhs, rhs), pair) in pairs.into_iter().take(MAX_EDGES) {
-        let (from, lhs_count) = &entities[&lhs];
-        let (to, rhs_count) = &entities[&rhs];
+        let from = &entities[&lhs];
+        let to = &entities[&rhs];
         let relation = KnowledgeRelation::CoOccursWith;
         let (relation, from, to) = canonical_edge_key(relation, from.id.clone(), to.id.clone());
-        let strength = (pair.count * 1_000 / (*lhs_count).min(*rhs_count).max(1)).min(1_000);
         edges.push(KnowledgeEdge {
             id: deterministic_knowledge_edge_id(relation, &from, &to),
             relation,
             from_entity_id: from,
             to_entity_id: to,
-            strength_milli: strength,
+            strength_milli: knowledge_edge_strength(pair.anchors.len()),
             evidence: pair.anchors.into_iter().collect(),
             updated_hlc: 0,
         });
@@ -289,7 +352,7 @@ pub fn extract_knowledge(
     };
     let entity_count = entities.len();
     let edge_count = edges.len();
-    for (mut entity, _) in entities.into_values() {
+    for mut entity in entities.into_values() {
         proposals.push(view.insert_agent_proposal(
             AgentProposalKind::Entity,
             &serde_json::to_string(&entity)?,
@@ -614,6 +677,236 @@ fn collect_mentions(mut samples: Vec<Sample>) -> (EntityRank, PairMap) {
     (ranked, pairs)
 }
 
+pub fn validate_and_compile_proposed_command(
+    view: &FencedStoreView<'_>,
+    proposal_kind: AgentProposalKind,
+    cmd: &ProposedDomainCommand,
+    fence_fingerprint: &str,
+    proposer_id: &str,
+) -> LumiResult<ProposedDomainCommand> {
+    validate_proposed_command(
+        view,
+        proposal_kind,
+        cmd,
+        fence_fingerprint,
+        proposer_id,
+        true,
+    )
+}
+
+fn validate_proposed_command(
+    view: &FencedStoreView<'_>,
+    proposal_kind: AgentProposalKind,
+    cmd: &ProposedDomainCommand,
+    fence_fingerprint: &str,
+    proposer_id: &str,
+    validate_target_version: bool,
+) -> LumiResult<ProposedDomainCommand> {
+    if fence_fingerprint.trim().is_empty() || proposer_id.trim().is_empty() {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Proposal requires non-empty fence_fingerprint and proposer_id",
+        ));
+    }
+
+    match (proposal_kind, cmd) {
+        (
+            AgentProposalKind::Entity,
+            ProposedDomainCommand::ProposeKnowledgeEntity {
+                entity_kind,
+                canonical_name,
+                aliases,
+                description,
+                base_updated_hlc,
+            },
+        ) => {
+            let clean_name = canonical_name.trim();
+            if clean_name.is_empty()
+                || clean_name.chars().count() > 160
+                || clean_name.chars().any(char::is_control)
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed entity canonical_name must be 1 to 160 printable characters",
+                ));
+            }
+            let name_norm = normalize_entity_name(clean_name);
+            if name_norm.is_empty() {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed entity canonical_name normalizes to empty string",
+                ));
+            }
+            if description.len() > 8_192 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed entity description exceeds 8192 bytes",
+                ));
+            }
+            let mut clean_aliases = BTreeSet::new();
+            for alias in aliases {
+                let a = alias.trim();
+                if a.is_empty() || a == clean_name {
+                    continue;
+                }
+                if a.chars().count() > 160 || a.chars().any(char::is_control) {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "Proposed entity alias must be printable and at most 160 characters",
+                    ));
+                }
+                clean_aliases.insert(a.to_owned());
+                if clean_aliases.len() > 32 {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "Proposed entity cannot include more than 32 aliases",
+                    ));
+                }
+            }
+            if validate_target_version && base_updated_hlc.is_some() {
+                let id = deterministic_knowledge_entity_id(*entity_kind, &name_norm);
+                let current = view.knowledge_entity_updated_hlc(&id)?;
+                check_optimistic_hlc("Knowledge entity", *base_updated_hlc, current)?;
+            }
+
+            Ok(ProposedDomainCommand::ProposeKnowledgeEntity {
+                entity_kind: *entity_kind,
+                canonical_name: clean_name.to_owned(),
+                aliases: clean_aliases.into_iter().collect(),
+                description: description.trim().to_owned(),
+                base_updated_hlc: *base_updated_hlc,
+            })
+        }
+        (
+            AgentProposalKind::Edge,
+            ProposedDomainCommand::ProposeKnowledgeEdge {
+                relation,
+                from_entity_id,
+                to_entity_id,
+                strength_milli,
+                evidence,
+                base_updated_hlc,
+            },
+        ) => {
+            let from_raw = from_entity_id.trim();
+            let to_raw = to_entity_id.trim();
+            if from_raw.is_empty()
+                || to_raw.is_empty()
+                || from_raw.len() > 128
+                || to_raw.len() > 128
+                || from_raw == to_raw
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed edge requires two distinct non-empty entity IDs",
+                ));
+            }
+            if *strength_milli > 1_000 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed edge strength_milli must be within 0..=1000",
+                ));
+            }
+            if evidence.len() > 32 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed edge cannot include more than 32 evidence anchors",
+                ));
+            }
+            let verified_evidence = verify_proposed_anchors(view, evidence)?;
+            let (canon_rel, canon_from, canon_to) =
+                canonical_edge_key(*relation, from_raw.to_owned(), to_raw.to_owned());
+            if validate_target_version && base_updated_hlc.is_some() {
+                let id = deterministic_knowledge_edge_id(canon_rel, &canon_from, &canon_to);
+                let current = view.knowledge_edge_updated_hlc(&id)?;
+                check_optimistic_hlc("Knowledge edge", *base_updated_hlc, current)?;
+            }
+
+            Ok(ProposedDomainCommand::ProposeKnowledgeEdge {
+                relation: canon_rel,
+                from_entity_id: canon_from,
+                to_entity_id: canon_to,
+                strength_milli: *strength_milli,
+                evidence: verified_evidence,
+                base_updated_hlc: *base_updated_hlc,
+            })
+        }
+        (
+            AgentProposalKind::Note,
+            ProposedDomainCommand::ProposeSynthesisNote {
+                title,
+                note_kind,
+                markdown,
+                entity_ids,
+                anchors,
+            },
+        ) => {
+            let clean_title = title.trim();
+            if clean_title.is_empty()
+                || clean_title.chars().count() > 200
+                || clean_title.chars().any(char::is_control)
+            {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed synthesis note title must be 1 to 200 printable characters",
+                ));
+            }
+            let clean_md = markdown.trim();
+            if clean_md.is_empty() || clean_md.len() > 65_536 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed synthesis note markdown must be 1 to 65536 bytes",
+                ));
+            }
+            let mut clean_entities = BTreeSet::new();
+            for eid in entity_ids {
+                let t = eid.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.len() > 128 || t.chars().any(char::is_control) {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "Proposed synthesis note contains invalid entity_id",
+                    ));
+                }
+                clean_entities.insert(t.to_owned());
+                if clean_entities.len() > 64 {
+                    return Err(LumiError::new(
+                        ErrorCode::ValidationFailed,
+                        "Proposed synthesis note cannot reference more than 64 entities",
+                    ));
+                }
+            }
+            if anchors.len() > 64 {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Proposed synthesis note cannot include more than 64 citation anchors",
+                ));
+            }
+            let verified_anchors = verify_proposed_anchors(view, anchors)?;
+
+            Ok(ProposedDomainCommand::ProposeSynthesisNote {
+                title: clean_title.to_owned(),
+                note_kind: *note_kind,
+                markdown: clean_md.to_owned(),
+                entity_ids: clean_entities.into_iter().collect(),
+                anchors: verified_anchors,
+            })
+        }
+        (AgentProposalKind::Annotation, ProposedDomainCommand::ProposeAnnotation { .. }) => {
+            view.validate_proposed_annotation(cmd, None)
+        }
+        (AgentProposalKind::VocabCard, ProposedDomainCommand::ProposeVocabCard { .. }) => {
+            view.validate_proposed_vocab_card(cmd, None)
+        }
+        _ => Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Proposal payload has an incompatible command type",
+        )),
+    }
+}
+
 pub fn confirm_agent_proposal(
     view: &FencedStoreView<'_>,
     proposal_id: &str,
@@ -636,51 +929,299 @@ pub fn confirm_agent_proposal(
         }
         AgentProposalState::Draft | AgentProposalState::NeedsConfirmation => {}
     }
-    let command = proposal_command(&proposal)?;
-    let result = view.commit_user_commands(&[command])?;
-    view.set_agent_proposal_state(proposal_id, AgentProposalState::Confirmed)?;
-    Ok(result)
+    let (command, target_cas) = proposal_command(view, &proposal)?;
+    view.confirm_agent_proposal_atomic(proposal_id, &command, target_cas)
 }
 
-fn proposal_command(proposal: &AgentProposal) -> LumiResult<DomainCommand> {
+fn decode_typed_proposed_command(
+    proposal_kind: AgentProposalKind,
+    payload: serde_json::Value,
+) -> LumiResult<ProposedDomainCommand> {
+    let cmd: ProposedDomainCommand = serde_json::from_value(payload).map_err(|_| {
+        LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Unsupported or invalid proposed command payload",
+        )
+    })?;
+    let kind_matches = matches!(
+        (proposal_kind, &cmd),
+        (
+            AgentProposalKind::Entity,
+            ProposedDomainCommand::ProposeKnowledgeEntity { .. }
+        ) | (
+            AgentProposalKind::Edge,
+            ProposedDomainCommand::ProposeKnowledgeEdge { .. }
+        ) | (
+            AgentProposalKind::Note,
+            ProposedDomainCommand::ProposeSynthesisNote { .. }
+        ) | (
+            AgentProposalKind::Annotation,
+            ProposedDomainCommand::ProposeAnnotation { .. }
+        ) | (
+            AgentProposalKind::VocabCard,
+            ProposedDomainCommand::ProposeVocabCard { .. }
+        )
+    );
+    if !kind_matches {
+        return Err(LumiError::new(
+            ErrorCode::ValidationFailed,
+            "Proposal payload has an incompatible command type",
+        ));
+    }
+    Ok(cmd)
+}
+
+fn proposal_command(
+    view: &FencedStoreView<'_>,
+    proposal: &AgentProposal,
+) -> LumiResult<(DomainCommand, ProposalTargetCas)> {
     let mut payload: serde_json::Value = serde_json::from_str(&proposal.payload_json)?;
-    let mut command = if payload.get("op").is_some() {
-        serde_json::from_value(payload)?
-    } else if proposal.proposal_kind == AgentProposalKind::Note
+    if payload.get("op").is_some() {
+        let proposed = decode_typed_proposed_command(proposal.proposal_kind, payload)?;
+        // Revalidate the content without rebasing the target version. The pending state and
+        // target are checked in the same transaction as the domain write.
+        let validated = validate_proposed_command(
+            view,
+            proposal.proposal_kind,
+            &proposed,
+            &proposal.fence_fingerprint,
+            &proposal.proposer_id,
+            false,
+        )?;
+        let now = Utc::now().timestamp_millis();
+        return match validated {
+            ProposedDomainCommand::ProposeKnowledgeEntity {
+                entity_kind,
+                canonical_name,
+                aliases,
+                description,
+                base_updated_hlc,
+            } => {
+                let name_norm = normalize_entity_name(&canonical_name);
+                let id = deterministic_knowledge_entity_id(entity_kind, &name_norm);
+                let target_cas = base_updated_hlc.map_or(ProposalTargetCas::None, |expected_hlc| {
+                    ProposalTargetCas::Entity {
+                        id: id.clone(),
+                        expected_hlc,
+                    }
+                });
+                Ok((
+                    DomainCommand::UpsertKnowledgeEntity {
+                        id,
+                        entity_kind,
+                        canonical_name,
+                        name_norm,
+                        aliases,
+                        description,
+                    },
+                    target_cas,
+                ))
+            }
+            ProposedDomainCommand::ProposeKnowledgeEdge {
+                relation,
+                from_entity_id,
+                to_entity_id,
+                strength_milli,
+                evidence,
+                base_updated_hlc,
+            } => {
+                let (rel, from, to) = canonical_edge_key(relation, from_entity_id, to_entity_id);
+                let id = deterministic_knowledge_edge_id(rel, &from, &to);
+                let target_cas = base_updated_hlc.map_or(ProposalTargetCas::None, |expected_hlc| {
+                    ProposalTargetCas::Edge {
+                        id: id.clone(),
+                        expected_hlc,
+                    }
+                });
+                Ok((
+                    DomainCommand::UpsertKnowledgeEdge {
+                        id,
+                        relation: rel,
+                        from_entity_id: from,
+                        to_entity_id: to,
+                        strength_milli,
+                        evidence,
+                    },
+                    target_cas,
+                ))
+            }
+            ProposedDomainCommand::ProposeSynthesisNote {
+                title,
+                note_kind,
+                markdown,
+                entity_ids,
+                anchors,
+            } => Ok((
+                DomainCommand::SaveSynthesisNote {
+                    id: format!("sn_{}", Uuid::now_v7()),
+                    title,
+                    note_kind,
+                    markdown,
+                    entity_ids,
+                    anchors,
+                    provenance: Some(AgentProvenance {
+                        agent_id: proposal.proposer_id.clone(),
+                        model_id: proposal.proposer_kind.as_str().to_owned(),
+                        fence_fingerprint: proposal.fence_fingerprint.clone(),
+                        generated_at: proposal.created_at,
+                        confirmed_at: Some(now),
+                    }),
+                },
+                ProposalTargetCas::None,
+            )),
+            cmd @ ProposedDomainCommand::ProposeAnnotation { .. } => {
+                let minted_id = format!("ann_{}", Uuid::now_v7());
+                let command = view.compile_proposed_annotation_to_domain(cmd, minted_id)?;
+                Ok((command, ProposalTargetCas::None))
+            }
+            cmd @ ProposedDomainCommand::ProposeVocabCard { .. } => {
+                let minted_id = format!("vc_{}", Uuid::now_v7());
+                let fsrs = initial_fsrs_state(now);
+                let command = view.compile_proposed_vocab_to_domain(cmd, minted_id, fsrs)?;
+                Ok((command, ProposalTargetCas::None))
+            }
+        };
+    }
+
+    // Legacy M4 proposal payloads (no `"op"` tag): entity/edge/synthesis-note & declarative plugin note.
+    let (mut command, target_cas) = if proposal.proposal_kind == AgentProposalKind::Note
         && payload.get("source").and_then(serde_json::Value::as_str) == Some("plugin")
     {
-        plugin_note_command(proposal, payload)?
+        (
+            plugin_note_command(proposal, payload)?,
+            ProposalTargetCas::None,
+        )
     } else {
         if let Some(record) = payload.as_object_mut() {
             record.entry("updated_hlc").or_insert(0.into());
         }
         match proposal.proposal_kind {
-            AgentProposalKind::Entity => entity_upsert(serde_json::from_value(payload)?),
-            AgentProposalKind::Edge => edge_upsert(serde_json::from_value(payload)?),
-            AgentProposalKind::Note => note_upsert(serde_json::from_value(payload)?),
+            AgentProposalKind::Entity => {
+                let entity: KnowledgeEntity = serde_json::from_value(payload)?;
+                let target_cas = if entity.updated_hlc == 0 {
+                    ProposalTargetCas::LegacyUnversioned {
+                        created_at: proposal.created_at,
+                    }
+                } else {
+                    ProposalTargetCas::Entity {
+                        id: entity.id.clone(),
+                        expected_hlc: entity.updated_hlc,
+                    }
+                };
+                (entity_upsert(entity), target_cas)
+            }
+            AgentProposalKind::Edge => {
+                let edge: KnowledgeEdge = serde_json::from_value(payload)?;
+                let target_cas = if edge.updated_hlc == 0 {
+                    ProposalTargetCas::LegacyUnversioned {
+                        created_at: proposal.created_at,
+                    }
+                } else {
+                    ProposalTargetCas::Edge {
+                        id: edge.id.clone(),
+                        expected_hlc: edge.updated_hlc,
+                    }
+                };
+                (edge_upsert(edge), target_cas)
+            }
+            AgentProposalKind::Note => {
+                let mut note: SynthesisNote = serde_json::from_value(payload)?;
+                if proposal.proposer_kind != AgentProposerKind::Synthesis {
+                    // Never allow non-synthesis legacy note payloads to choose an existing note ID.
+                    note.id = format!("sn_{}", Uuid::now_v7());
+                }
+                (note_upsert(note), ProposalTargetCas::None)
+            }
+            AgentProposalKind::Annotation | AgentProposalKind::VocabCard => {
+                return Err(LumiError::new(
+                    ErrorCode::ValidationFailed,
+                    "Annotation and VocabCard proposals require typed ProposedDomainCommand payload",
+                ))
+            }
         }
     };
-    match (proposal.proposal_kind, &mut command) {
-        (AgentProposalKind::Entity, DomainCommand::UpsertKnowledgeEntity { .. })
-        | (AgentProposalKind::Edge, DomainCommand::UpsertKnowledgeEdge { .. }) => {}
-        (AgentProposalKind::Note, DomainCommand::SaveSynthesisNote { provenance, .. }) => {
-            let provenance = provenance.get_or_insert_with(|| AgentProvenance {
-                agent_id: AGENT_ID.into(),
-                model_id: LOCAL_PROVIDER.into(),
-                fence_fingerprint: proposal.fence_fingerprint.clone(),
-                generated_at: proposal.created_at,
-                confirmed_at: None,
-            });
-            provenance.confirmed_at = Some(Utc::now().timestamp_millis());
-        }
-        _ => {
+
+    if let (AgentProposalKind::Note, DomainCommand::SaveSynthesisNote { provenance, .. }) =
+        (proposal.proposal_kind, &mut command)
+    {
+        let provenance = provenance.get_or_insert_with(|| AgentProvenance {
+            agent_id: AGENT_ID.into(),
+            model_id: LOCAL_PROVIDER.into(),
+            fence_fingerprint: proposal.fence_fingerprint.clone(),
+            generated_at: proposal.created_at,
+            confirmed_at: None,
+        });
+        provenance.confirmed_at = Some(Utc::now().timestamp_millis());
+    }
+    Ok((command, target_cas))
+}
+
+fn check_optimistic_hlc(
+    label: &str,
+    expected: Option<i64>,
+    current: Option<i64>,
+) -> LumiResult<()> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    match current {
+        Some(cur) if exp > 0 && cur == exp => Ok(()),
+        Some(cur) => Err(LumiError::new(
+            ErrorCode::Conflict,
+            format!("{label} was modified concurrently (expected updated_hlc {exp}, found {cur})"),
+        )),
+        None if exp == 0 => Ok(()),
+        None => Err(LumiError::new(
+            ErrorCode::Conflict,
+            format!("{label} does not exist for expected updated_hlc {exp}"),
+        )),
+    }
+}
+
+fn verify_proposed_anchors(
+    view: &FencedStoreView<'_>,
+    anchors: &[CitationAnchor],
+) -> LumiResult<Vec<CitationAnchor>> {
+    let mut cache = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for cit in anchors {
+        let doc_id = cit.document_id.trim();
+        if doc_id.is_empty() || cit.char_start > cit.char_end {
             return Err(LumiError::new(
                 ErrorCode::ValidationFailed,
-                "Proposal payload has an incompatible command type",
-            ))
+                "Citation anchor requires non-empty document_id and char_start <= char_end",
+            ));
         }
+        if !cache.contains_key(doc_id) {
+            let resolved = view.resolve_anchor(doc_id, None).map_err(|_| {
+                LumiError::new(
+                    ErrorCode::SpoilerFenceViolation,
+                    "Citation anchor is outside the current spoiler fence or could not be verified",
+                )
+            })?;
+            cache.insert(doc_id.to_owned(), resolved);
+        }
+        let fence = &cache[doc_id];
+        let mut stmts = vec![CitedStatement {
+            text: cit.quote_prefix.clone(),
+            anchors: vec![cit.clone()],
+            state: CitationState::Unresolvable,
+        }];
+        view.verify_citations(fence, true, &mut stmts)?;
+        let Some(verified) = stmts
+            .into_iter()
+            .next()
+            .filter(|s| s.state == CitationState::Verified)
+            .and_then(|s| s.anchors.into_iter().next())
+        else {
+            return Err(LumiError::new(
+                ErrorCode::SpoilerFenceViolation,
+                "Citation anchor is outside the current spoiler fence or could not be verified",
+            ));
+        };
+        out.insert(verified);
     }
-    Ok(command)
+    Ok(out.into_iter().collect())
 }
 
 fn plugin_note_command(
@@ -717,16 +1258,7 @@ fn plugin_note_command(
 }
 
 pub fn discard_agent_proposal(view: &FencedStoreView<'_>, proposal_id: &str) -> LumiResult<bool> {
-    let Some(proposal) = view.get_agent_proposal(proposal_id)? else {
-        return Ok(false);
-    };
-    if !matches!(
-        proposal.state,
-        AgentProposalState::Draft | AgentProposalState::NeedsConfirmation
-    ) {
-        return Ok(false);
-    }
-    view.set_agent_proposal_state(proposal_id, AgentProposalState::Discarded)
+    view.discard_agent_proposal_cas(proposal_id)
 }
 
 pub fn merge_knowledge_entity(
@@ -909,19 +1441,20 @@ mod tests {
 
     #[test]
     fn confirmation_payload_cannot_dispatch_an_unrelated_operation() {
-        let proposal = AgentProposal {
-            id: "proposal".into(),
-            proposal_kind: AgentProposalKind::Note,
-            payload_json: r#"{"op":"delete_knowledge_entity","id":"entity"}"#.into(),
-            fence_fingerprint: "basis".into(),
-            scan_scope: ScanScope::Full,
-            state: AgentProposalState::NeedsConfirmation,
-            created_at: 0,
-            updated_at: 0,
-        };
-        assert_eq!(
-            proposal_command(&proposal).unwrap_err().code(),
-            ErrorCode::ValidationFailed
-        );
+        for raw in [
+            r#"{"op":"delete_knowledge_entity","id":"entity"}"#,
+            r#"{"op":"set_document_state","document_id":"doc-1","is_read":true}"#,
+            r#"{"op":"save_synthesis_note","id":"user_note","title":"hijack","note_kind":"synthesis","markdown":"x"}"#,
+            r#"{"op":"save_annotation","id":"user_ann","document_id":"doc-1","chapter_index":0}"#,
+        ] {
+            let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                decode_typed_proposed_command(AgentProposalKind::Note, payload)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::ValidationFailed,
+                "must reject raw domain op: {raw}"
+            );
+        }
     }
 }
